@@ -8,6 +8,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 - PhoeCord's page in Discord's settings has more settings, as Vencord's: "Block Discord's analytics" (NoTrack on or off), "Install PhoeCord's updates automatically" (`[update] auto`, as the installer window's switch) and "How PhoeCord reaches Discord" (automatic, through the proxy, inside Discord: `[phoenix] transport`, from the next start).
 - A plugin's settings window shows Vencord's tags (network, on screen, theme), its authors with round initial badges, and links to the plugin's page on phoecord.dev and to its source.
+- P.21: CustomRPC's preview and the rest of its settings. The settings tab now also lists the large image link and the small image, its tooltip and link. Phoenix's settings page is not located, so a "Rich Presence" button under Home in the server list opens a preview window of the activity the settings build (kind and name, the images, details, state and party, elapsed or remaining time, tooltips, buttons with links); "Show now" does what `/phoecord rpc` does. Strings in English and Russian, tested on stand-ins; the live run is 2.5.1.
 
 ### Changed
 
