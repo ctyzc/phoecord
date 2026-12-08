@@ -8,6 +8,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 - PhoeCord's page in Discord's settings has more settings, as Vencord's: "Block Discord's analytics" (NoTrack on or off), "Install PhoeCord's updates automatically" (`[update] auto`, as the installer window's switch) and "How PhoeCord reaches Discord" (automatic, through the proxy, inside Discord: `[phoenix] transport`, from the next start).
 - A plugin's settings window shows Vencord's tags (network, on screen, theme), its authors with round initial badges, and links to the plugin's page on phoecord.dev and to its source.
+- P.19: PauseInvitesForever's "Pause Indefinitely" in a window. Phoenix's invites dialog is not located, so "Pause Invites" in a server's menu shows whether its invites are open or paused and offers "Pause Indefinitely" (or "Resume Invites"), making the same calls as `/phoecord pauseinvites`; the outcome is a notification, and Discord refuses without the Manage Server permission. Strings in English and Russian (new `i18n/{en,ru}/pause_invites_forever.ftl`), tested on stand-ins; the live run is 2.5.1.
 
 ### Changed
 
