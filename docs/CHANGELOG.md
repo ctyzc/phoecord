@@ -8,6 +8,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 - PhoeCord's page in Discord's settings has more settings, as Vencord's: "Block Discord's analytics" (NoTrack on or off), "Install PhoeCord's updates automatically" (`[update] auto`, as the installer window's switch) and "How PhoeCord reaches Discord" (automatic, through the proxy, inside Discord: `[phoenix] transport`, from the next start).
 - A plugin's settings window shows Vencord's tags (network, on screen, theme), its authors with round initial badges, and links to the plugin's page on phoecord.dev and to its source.
+- P.20: BetterRoleContext's role entries in a window. Phoenix's role menu is not located, so "Member Roles" in a member's menu (in a server) shows their roles one at a time, highest first, with the role's icon, name, colour and id and Vencord's "Copy Role Color", "View Role Icon" and "Copy Role ID" as buttons, plus Previous and Next. The server's roles are kept from the gateway and the member's come from the profile the client also asks for. Without a window the roles come as a notification. Strings in English and Russian, tested on stand-ins; the live run is 2.5.1.
 
 ### Changed
 
