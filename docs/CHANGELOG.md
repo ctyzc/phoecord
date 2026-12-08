@@ -8,6 +8,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 - PhoeCord's page in Discord's settings has more settings, as Vencord's: "Block Discord's analytics" (NoTrack on or off), "Install PhoeCord's updates automatically" (`[update] auto`, as the installer window's switch) and "How PhoeCord reaches Discord" (automatic, through the proxy, inside Discord: `[phoenix] transport`, from the next start).
 - A plugin's settings window shows Vencord's tags (network, on screen, theme), its authors with round initial badges, and links to the plugin's page on phoecord.dev and to its source.
+- P.23: BetterSessions' sessions list in a window. Phoenix's devices page is not located, so a "Sessions" button under Home in the server list opens a window listing every session with a platform mark (desktop, phone or browser glyph), its name, location and exact last-used time; sessions first seen since the window was last closed carry the "NEW" badge, and Previous / Next / Save name give the picked session a custom name (kept in the plugin's store, also shown by `/phoecord sessions`). Strings in English and Russian, tested on stand-ins; the live run is 2.5.1.
 
 ### Changed
 
