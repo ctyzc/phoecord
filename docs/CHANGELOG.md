@@ -8,7 +8,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 - PhoeCord's page in Discord's settings has more settings, as Vencord's: "Block Discord's analytics" (NoTrack on or off), "Install PhoeCord's updates automatically" (`[update] auto`, as the installer window's switch) and "How PhoeCord reaches Discord" (automatic, through the proxy, inside Discord: `[phoenix] transport`, from the next start).
 - A plugin's settings window shows Vencord's tags (network, on screen, theme), its authors with round initial badges, and links to the plugin's page on phoecord.dev and to its source.
-- P.18 (part): FollowUser's user menu entry. "Follow / Unfollow User" in a user's menu follows that user into voice channels (joining them at once with `executeOnFollow`), or stops following them when they are the one followed; a notification says which, because a menu entry's label is fixed. The choice lives until the proxy restarts, as the command's does. Strings in English and Russian, tested on stand-ins; the header icon and the live run (2.5.1) are still to come.
+- P.18: FollowUser's user menu entry. "Follow / Unfollow User" in a user's menu follows that user into voice channels (joining them at once with `executeOnFollow`), or stops following them when they are the one followed; a notification says which, because a menu entry's label is fixed. The choice lives until the proxy restarts, as the command's does. Strings in English and Russian, tested on stand-ins; the live run is 2.5.1. The header icon is left out: the channel header's icon row is not located.
 
 ### Changed
 
