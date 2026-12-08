@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Changed
+
+- Website (phoecord.dev) redesigned (3.3.2): the installer's palette (read from its `theme.rs` when the site is built) and the logo's flame, the Onest font (self-hosted, no third-party requests), a hero with fig. 1, a live diagram of what the local proxy does with four real requests, and a new About page (`/about`, `/ru/about`) that explains PhoeCord in six steps. The catalogue has a filter sidebar with counts on desktop and a sticky search bar with Filters on phones; phones get a bottom tab bar (Home, Plugins, Download, Wiki), and the wiki a reading-progress line. Motion is CSS only and stops under reduced motion. All texts in English and Russian.
+
 ## [0.9.5] - 2026-12-08
 
 PhoeCord's pages in Discord's settings, fixed after 0.9.4: the plugin cards are two to a row in equal halves and nothing is cut off, a plugin's settings and info open again (in sight, near the top), and PhoeCord's page opens with a Vencord-style banner. On Windows, PhoeCord started from its shortcut or at sign-in no longer leaves a console window open. Not yet run on Phoenix (task 2.5.1).
