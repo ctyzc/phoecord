@@ -160,6 +160,7 @@ plugin-desc-one_ping_per_dm = Только первое непрочитанно
 plugin-desc-sort_friend_requests = Запросы в друзья от новых к старым и окно со списком и датами
 plugin-desc-preview_message = Предпросмотр сообщения в канале, видимый только вам, до отправки
 plugin-desc-better_search = Больше фильтров поиска сообщений: includeNsfw:, repliedToUserId:, mentionsRoleId:, embedType:, slop: и другие
+plugin-desc-jump_to_top = Кнопка и пункт меню канала со ссылкой на первое сообщение канала
 plugin-desc-better_gif_alt_text = Альт-текст GIF-вложений из имени файла
 plugin-desc-replace_google_search = Поиск текста сообщения в выбранном поисковике
 plugin-desc-open_in_app = Открытие ссылок Spotify, Steam, Epic Games, Tidal и Apple Music из сообщения в их приложениях
