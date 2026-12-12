@@ -314,7 +314,7 @@ Each task is one plugin (or the named rest of one). One task per PR; commit as y
 
 **Left:** everything. **Where:** search, settings, the rest. **From:** 3.2.6.
 
-### P.76. BetterSettings (owner: not assigned; 1.x)
+### P.76. BetterSettings (owner: ctyzc; 1.x)
 
 **Left:** everything. **Where:** search, settings, the rest. **From:** 3.2.6.
 
