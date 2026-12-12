@@ -260,3 +260,170 @@ impl Plugin for BetterSettings {
         Verdict::Pass
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Rec;
+    use phoecord_core::CloseReason;
+
+    fn host() -> Rec {
+        let mut h = Rec {
+            draws_modals: true,
+            ..Rec::default()
+        };
+        h.plugins.insert("jump_to_top".into(), true);
+        h.plugins.insert("better_search".into(), true);
+        h
+    }
+
+    fn open(p: &BetterSettings, h: &mut Rec) {
+        p.on_event(
+            h,
+            Event::Ui(UiEvent::TitleBarAction {
+                entry: BUTTON,
+                channel_id: None,
+            }),
+        );
+    }
+
+    fn click(p: &BetterSettings, h: &mut Rec, action: &str) {
+        p.on_event(
+            h,
+            Event::Ui(UiEvent::ModalAction {
+                modal: WINDOW,
+                action,
+            }),
+        );
+    }
+
+    fn search(p: &BetterSettings, h: &mut Rec, value: &str) {
+        p.on_event(
+            h,
+            Event::Ui(UiEvent::ModalField {
+                modal: WINDOW,
+                field: FIELD_SEARCH,
+                value,
+            }),
+        );
+        click(p, h, SEARCH);
+    }
+
+    /// The window's body as it reads: section lines and plugin lines with a mark when on.
+    fn lines(m: &Modal) -> Vec<String> {
+        m.body
+            .iter()
+            .filter_map(|i| match i {
+                ModalItem::Text(t) => Some(t.clone()),
+                ModalItem::Entry { label, color, .. } => Some(format!(
+                    "{}{label}",
+                    if color.is_some() { "+ " } else { "- " }
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_list_is_every_builtin_plugin_once_sorted_by_name() {
+        let list = plugins();
+        assert!(list.len() > 100);
+        assert!(list.iter().any(|(id, _)| id == PLUGIN_ID));
+        let names: Vec<String> = list.iter().map(|(_, n)| n.to_lowercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        let mut ids: Vec<&String> = list.iter().map(|(id, _)| id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), list.len());
+    }
+
+    #[test]
+    fn a_search_matches_names_and_ids_in_any_case() {
+        assert!(matches("", "jump_to_top", "JumpToTop"));
+        assert!(matches("jumpto", "jump_to_top", "JumpToTop"));
+        assert!(matches("jump to", "jump_to_top", "JumpToTop"));
+        assert!(!matches("search", "jump_to_top", "JumpToTop"));
+    }
+
+    #[test]
+    fn the_window_lists_the_plugins_that_are_on_first() {
+        let p = BetterSettings::new();
+        let mut h = host();
+        open(&p, &mut h);
+        let m = h.modals.last().unwrap();
+        assert_eq!(m.title, "PhoeCord plugins (2 on)");
+        let l = lines(m);
+        assert_eq!(l[0], "On (2)");
+        assert_eq!(l[1], "+ BetterSearch");
+        assert_eq!(l[2], "+ JumpToTop");
+        assert!(l[3].starts_with("Off ("));
+        assert!(l[4..].iter().all(|x| x.starts_with("- ")));
+    }
+
+    #[test]
+    fn a_click_turns_a_plugin_on_or_off_in_the_config() {
+        let p = BetterSettings::new();
+        let mut h = host();
+        open(&p, &mut h);
+        click(&p, &mut h, "toggle:permissions_viewer");
+        assert_eq!(h.plugins.get("permissions_viewer"), Some(&true));
+        let m = h.modals.last().unwrap();
+        assert_eq!(m.title, "PhoeCord plugins (3 on)");
+        assert!(lines(m).contains(&"PermissionsViewer is on.".into()));
+        click(&p, &mut h, "toggle:jump_to_top");
+        assert_eq!(h.plugins.get("jump_to_top"), Some(&false));
+        // An id that is not a built-in plugin changes nothing.
+        click(&p, &mut h, "toggle:nope");
+        assert!(!h.plugins.contains_key("nope"));
+    }
+
+    #[test]
+    fn the_search_narrows_the_list_and_show_all_clears_it() {
+        let p = BetterSettings::new();
+        let mut h = host();
+        open(&p, &mut h);
+        search(&p, &mut h, "jump");
+        let l = lines(h.modals.last().unwrap());
+        assert_eq!(l, vec!["On (1)", "+ JumpToTop"]);
+        search(&p, &mut h, "no plugin is called this");
+        let m = h.modals.last().unwrap();
+        assert!(
+            m.body
+                .contains(&ModalItem::Muted("No plugin matches.".into()))
+        );
+        click(&p, &mut h, CLEAR);
+        assert!(lines(h.modals.last().unwrap()).len() > 100);
+    }
+
+    #[test]
+    fn a_closed_window_ignores_late_clicks() {
+        let p = BetterSettings::new();
+        let mut h = host();
+        open(&p, &mut h);
+        p.on_event(
+            &mut h,
+            Event::Ui(UiEvent::ModalClosed {
+                modal: WINDOW,
+                reason: CloseReason::Escape,
+            }),
+        );
+        click(&p, &mut h, "toggle:permissions_viewer");
+        assert!(!h.plugins.contains_key("permissions_viewer"));
+    }
+
+    #[test]
+    fn without_a_window_it_says_so_and_it_speaks_russian() {
+        let p = BetterSettings::new();
+        let mut h = Rec::default();
+        open(&p, &mut h);
+        assert_eq!(h.notes[0].1, "This build cannot draw the window.");
+        let mut h = host();
+        h.lang = "ru";
+        open(&p, &mut h);
+        let m = h.modals.last().unwrap();
+        assert_eq!(m.title, "Плагины PhoeCord (включено: 2)");
+        assert_eq!(lines(m)[0], "Включены (2)");
+    }
+}
