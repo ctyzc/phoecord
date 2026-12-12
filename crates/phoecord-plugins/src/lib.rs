@@ -19,6 +19,7 @@ pub mod better_gif_alt_text;
 pub mod better_role_context;
 pub mod better_search;
 pub mod better_sessions;
+pub mod better_settings;
 pub mod better_youtube_embeds;
 pub mod bigger_stream_preview;
 pub mod block_keywords;
@@ -494,6 +495,16 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "jump_to_top",
         "ru",
         include_str!("../i18n/ru/jump_to_top.ftl"),
+    ),
+    (
+        "better_settings",
+        "en",
+        include_str!("../i18n/en/better_settings.ftl"),
+    ),
+    (
+        "better_settings",
+        "ru",
+        include_str!("../i18n/ru/better_settings.ftl"),
     ),
     (
         "hide_media",
@@ -1503,6 +1514,7 @@ fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
         Box::new(preview_message::PreviewMessage::new()),
         Box::new(better_search::BetterSearch::new()),
         Box::new(jump_to_top::JumpToTop::new()),
+        Box::new(better_settings::BetterSettings::new()),
         Box::new(better_gif_alt_text::BetterGifAltText::new()),
         Box::new(replace_google_search::ReplaceGoogleSearch::new()),
         Box::new(open_in_app::OpenInApp::new()),
