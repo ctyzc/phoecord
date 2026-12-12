@@ -316,7 +316,9 @@ Each task is one plugin (or the named rest of one). One task per PR; commit as y
 
 ### P.76. BetterSettings (owner: ctyzc; 1.x)
 
-**Left:** everything. **Where:** search, settings, the rest. **From:** 3.2.6.
+**Done:** `better_settings`, the part of Vencord's port a plugin can reach: a "Plugins" title bar button opens a window with the built-in plugins (on first, then off, searchable) and a click turns one on or off (`Host::set_plugin_enabled`), Vencord's plugin submenu of `organizeMenu`. Stand-in tests.
+
+**Left:** the live run (2.5.1); `disableFade` and `eagerLoad` (to find in RE: the settings layer's open and close animation and its page loading) and the cog menu's sorted sections (to find in RE: the settings cog's context menu and the call that opens a settings page). **Where:** search, settings, the rest. **From:** 3.2.6.
 
 ### P.77. FullSearchContext (owner: not assigned; 1.x)
 

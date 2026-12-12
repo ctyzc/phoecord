@@ -110,7 +110,7 @@ Every task here is independent: no task waits on another task, on another develo
 | **P.73** | StreamerModeOnStream | a live check (2.5.1): starting your own stream turns streamer mode on, ending it turns it off; ken checks that `locate::streamer_mode` (found on 0.1.0.2498 and 0.1.0.2208) finds its target on Stable 2.0.101321 (2.5.1, ruling 2026-12-10) | voice, calls, sounds | ken | 1.x | 3.2.5 | ✅ merged: the plugin and `Host::set_streamer_mode` (#487, in 0.10.0), the client's own switch (#502, 2026-12-10, after the v0.10.0 tag) |
 | **P.74** | VoiceChatDoubleClick | everything | voice, calls, sounds | — | 1.x | 3.2.5 | ⏳ |
 | **P.75** | BetterSearch | everything | search, settings, the rest | ctyzc | 1.x | 3.2.6 | ✅ |
-| **P.76** | BetterSettings | everything | search, settings, the rest | ctyzc (ruling 2026-12-12) | 1.x | 3.2.6 | ⏳ |
+| **P.76** | BetterSettings | a live check (2.5.1): "Plugins" in the title bar opens the window and a click turns a plugin on or off. Only the plugin menu of `organizeMenu`, as a window; left out: `disableFade` and `eagerLoad` (the client's settings layer and page loading are not located) and the cog menu's sections (the client's settings pages cannot be opened) | search, settings, the rest | ctyzc (ruling 2026-12-12) | 1.x | 3.2.6 | ✅ |
 | **P.77** | FullSearchContext | everything | search, settings, the rest | ctyzc (ruling 2026-12-12) | 1.x | 3.2.6 | ⏳ |
 | **P.78** | LoadingQuotes | everything | search, settings, the rest | — | 1.x | 3.2.6 | ⏳ |
 | **P.79** | oneko | a live check (2.5.1): the cat follows the cursor over the client, sleeps when it catches it, hides with the window | search, settings, the rest | ken | 1.x | 3.2.6 | ✅ merged (#499, in 0.10.0) |
