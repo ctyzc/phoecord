@@ -307,6 +307,10 @@ impl Host for Rec {
     fn plugin_enabled(&self, id: &str) -> Option<bool> {
         self.plugins.get(id).copied()
     }
+    fn set_plugin_enabled(&mut self, id: &str, on: bool) -> Result<(), String> {
+        self.plugins.insert(id.to_string(), on);
+        Ok(())
+    }
     fn fetch_with(
         &mut self,
         method: &str,
