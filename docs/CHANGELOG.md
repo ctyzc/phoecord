@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- macOS UI (P.89): PhoeCord now carries Phoenix's sign-in path past the "No Access" screen on Apple Silicon, the same screen the Windows build hooks for a gated account. The `access gate` structural locator already found the read on the macOS Mach-O; the loader now patches it to answer "no gate" at start, so an account Discord has gated reaches the client in the re-signed copy. `[phoenix] access_gate = false` leaves the read as it is. `loader.log` records the read's address and whether the patch went in.
+
 ## [1.1.1] - 2026-12-15
 
 BetterGifPicker and HideNitroClutter; MessageLogger on Linux draws its marks under the message, as on Windows.
