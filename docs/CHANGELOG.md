@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- macOS UI (P.89): PhoeCord now carries Phoenix's sign-in path past the "No Access" screen on Apple Silicon, the same screen the Windows build hooks for a gated account. The `access gate` structural locator already found the read on the macOS Mach-O; the loader now patches it to answer "no gate" at start, so an account Discord has gated reaches the client in the re-signed copy. `[phoenix] access_gate = false` leaves the read as it is. `loader.log` records the read's address and whether the patch went in.
+
 ### Fixed
 
 - ComposerSelect (P.88): the first Ctrl+Up in the message box crashed Discord (Stable 2.0.101321). The keys it sends are copies of your key-down, and it wrote what it took for "no typed character" into them; on this build that value is `u64::MAX`, so the client freed a string that was never there. The copies now keep the client's own value, read at start from the client's key-down destructor (a key-down laid out otherwise leaves the plugin off, `loader.log` says why), and a key-down whose character or key string does not check out is left to the client. This is also why Ctrl+Shift+Up/Down did nothing before.
