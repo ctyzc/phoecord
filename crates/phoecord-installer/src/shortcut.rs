@@ -6,9 +6,12 @@
 //!
 //! * Windows: `<Start Menu>\Programs\Discord Canary (PhoeCord).lnk`, made through [`System`].
 //! * Linux: `$XDG_DATA_HOME/applications/Discord Canary (PhoeCord).desktop`.
-//! * macOS: skipped; `phoecord launch --channel <c>` is the way.
+//! * macOS: `~/Applications/Discord Canary (PhoeCord).app`, a tiny bundle whose executable runs
+//!   `phoecord launch --channel <c>`, so the user starts Discord through PhoeCord from Launchpad,
+//!   Spotlight or the Dock without a Terminal. `LSUIElement` keeps it out of the Dock while it runs.
 //!
-//! The file is logged as a `File` step, so `uninstall` removes it like any other file.
+//! The file (on macOS, the `.app` folder) is logged as a `File` step, so `uninstall` removes it like
+//! any other file.
 
 use crate::Channel;
 use crate::ca::create_dir_logged;
@@ -51,8 +54,74 @@ pub fn path(env: &Env, channel: Channel) -> Option<PathBuf> {
     match env.os {
         Os::Windows => Some(env.start_menu.join(format!("{name}.lnk"))),
         Os::Linux => Some(env.applications_dir.join(format!("{name}.desktop"))),
-        Os::MacOs => None,
+        Os::MacOs => Some(macos_bundle(env, channel)),
     }
+}
+
+/// macOS: `~/Applications/Discord Canary (PhoeCord).app`. The per-user `Applications` folder needs
+/// no admin rights and still shows in Launchpad and Spotlight.
+pub(crate) fn macos_bundle(env: &Env, channel: Channel) -> PathBuf {
+    env.home
+        .join("Applications")
+        .join(format!("{}.app", name(channel)))
+}
+
+/// The `Info.plist` of the macOS launcher bundle. `LSUIElement` keeps it out of the Dock: it only
+/// spawns `phoecord launch` and exits.
+pub(crate) fn plist_text(channel: Channel) -> String {
+    let name = name(channel);
+    let id = format!("dev.phoecord.launcher.{}", channel.name());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \t<key>CFBundleName</key>\n\t<string>{name}</string>\n\
+         \t<key>CFBundleDisplayName</key>\n\t<string>{name}</string>\n\
+         \t<key>CFBundleIdentifier</key>\n\t<string>{id}</string>\n\
+         \t<key>CFBundleExecutable</key>\n\t<string>launch</string>\n\
+         \t<key>CFBundlePackageType</key>\n\t<string>APPL</string>\n\
+         \t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\
+         \t<key>CFBundleShortVersionString</key>\n\t<string>1.0</string>\n\
+         \t<key>LSUIElement</key>\n\t<true/>\n\
+         </dict>\n</plist>\n"
+    )
+}
+
+/// The executable shell script of the macOS launcher bundle: start Discord through PhoeCord with no
+/// Terminal. The path to `phoecord` is single-quoted, so nothing in it is interpreted.
+pub(crate) fn launcher_script(exe: &Path, channel: Channel) -> String {
+    let quoted = exe.display().to_string().replace('\'', "'\\''");
+    format!("#!/bin/sh\nexec '{quoted}' launch --channel {}\n", channel.name())
+}
+
+/// Build the macOS launcher `.app` at `bundle`: `Contents/Info.plist` and an executable
+/// `Contents/MacOS/launch` script. Repeating setup rewrites both in place.
+fn write_macos_bundle(bundle: &Path, exe: &Path, channel: Channel) -> Result<()> {
+    let macos = bundle.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).with_context(|| format!("creating {}", macos.display()))?;
+    let plist = bundle.join("Contents/Info.plist");
+    std::fs::write(&plist, plist_text(channel))
+        .with_context(|| format!("writing {}", plist.display()))?;
+    let script = macos.join("launch");
+    std::fs::write(&script, launcher_script(exe, channel))
+        .with_context(|| format!("writing {}", script.display()))?;
+    make_executable(&script)
+}
+
+/// Mark `path` runnable (the launcher script). A no-op off Unix, so the Windows build and its tests
+/// still compile.
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).with_context(|| format!("chmod {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 pub(crate) fn desktop_text(exe: &Path, channel: Channel) -> String {
@@ -91,7 +160,8 @@ pub fn install_shortcut(
             &arguments(channel),
             &format!("Start {} through PhoeCord", name(channel)),
         )?,
-        _ => std::fs::write(&file, desktop_text(&env.proxy_exe, channel))
+        Os::MacOs => write_macos_bundle(&file, &env.proxy_exe, channel)?,
+        Os::Linux => std::fs::write(&file, desktop_text(&env.proxy_exe, channel))
             .with_context(|| format!("writing {}", file.display()))?,
     }
     if !existed {
@@ -218,11 +288,35 @@ mod tests {
     }
 
     #[test]
-    fn macos_skips_it_and_says_so() {
+    fn macos_makes_a_launcher_bundle_that_runs_launch() {
         let t = tempfile::tempdir().unwrap();
-        let e = env(Os::MacOs, t.path());
-        let r = install_with(&e, &FakeSystem::default(), Some(Channel::Canary)).unwrap();
-        assert_eq!(r.shortcut, Outcome::Unsupported(Os::MacOs));
+        let mut e = env(Os::MacOs, t.path());
+        e.proxy_exe = "/Applications/PhoeCord.app/Contents/MacOS/phoecord".into();
+        let sys = FakeSystem::default();
+        let r = install_with(&e, &sys, Some(Channel::Phoenix)).unwrap();
+        let app = e.home.join("Applications/Discord Phoenix (PhoeCord).app");
+        assert_eq!(
+            r.shortcut,
+            Outcome::Created {
+                name: "Discord Phoenix (PhoeCord)".into(),
+                path: app.clone()
+            }
+        );
+        let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+        assert!(
+            plist.contains("<string>Discord Phoenix (PhoeCord)</string>"),
+            "{plist}"
+        );
+        assert!(plist.contains("<key>LSUIElement</key>"), "{plist}");
+        let script = std::fs::read_to_string(app.join("Contents/MacOS/launch")).unwrap();
+        assert!(
+            script.contains(
+                "exec '/Applications/PhoeCord.app/Contents/MacOS/phoecord' launch --channel phoenix"
+            ),
+            "{script}"
+        );
+        // No Terminal, no Discord shortcut touched.
+        assert!(!sys.calls().iter().any(|c| c.starts_with("shortcut_create")));
     }
 
     #[test]
@@ -253,7 +347,7 @@ mod tests {
 
     #[test]
     fn uninstall_removes_the_shortcut_on_every_os() {
-        for os in [Os::Windows, Os::Linux] {
+        for os in [Os::Windows, Os::Linux, Os::MacOs] {
             let t = tempfile::tempdir().unwrap();
             let e = env(os, t.path());
             let sys = FakeSystem::default();
@@ -261,7 +355,8 @@ mod tests {
             let Outcome::Created { path, .. } = r.shortcut else {
                 panic!("{os:?}")
             };
-            assert!(path.is_file());
+            // Windows/Linux write a file; macOS writes a `.app` folder.
+            assert!(path.exists());
             let u = uninstall_all(&e, &sys).unwrap();
             assert!(u.is_clean(), "{os:?}: {:?}", u.failed);
             assert!(!path.exists(), "{os:?}: shortcut left");
