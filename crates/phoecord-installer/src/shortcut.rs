@@ -92,7 +92,10 @@ pub(crate) fn plist_text(channel: Channel) -> String {
 /// Terminal. The path to `phoecord` is single-quoted, so nothing in it is interpreted.
 pub(crate) fn launcher_script(exe: &Path, channel: Channel) -> String {
     let quoted = exe.display().to_string().replace('\'', "'\\''");
-    format!("#!/bin/sh\nexec '{quoted}' launch --channel {}\n", channel.name())
+    format!(
+        "#!/bin/sh\nexec '{quoted}' launch --channel {}\n",
+        channel.name()
+    )
 }
 
 /// Build the macOS launcher `.app` at `bundle`: `Contents/Info.plist` and an executable
