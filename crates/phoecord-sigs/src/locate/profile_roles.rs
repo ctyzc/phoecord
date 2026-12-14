@@ -21,7 +21,8 @@ use crate::{
 /// ([`expand_roles`]) has no such single builder and misses.
 pub fn roles_section(ix: &Index<'_>) -> Found<usize> {
     let func = ix.literal(b"Collapse Roles").one("profile roles")?;
-    if matches!(ix.isa, Isa::X86_64 { .. }) && func.size() < SPLIT_TOGGLE {
+    // macOS arm64 2.0.101321 splits the toggle off too: its 0x298-byte toggle is no builder.
+    if matches!(ix.isa, Isa::X86_64 { .. } | Isa::Aarch64) && func.size() < SPLIT_TOGGLE {
         return Err("the roles section's toggle is split off its builder".to_owned());
     }
     Ok(func.start)
