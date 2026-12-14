@@ -6,6 +6,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ### Added
 
+- macOS UI (P.89): PhoeCord's settings page is now styled on Apple Silicon. The page already rendered, but as a flat list of unstyled text because the macOS worker never applied the element styling; it now wires `with_styling`/`with_layout` the same way as Linux, calling `StyleRefinement::default` (which returns through the slot) via the arm64 thunk, so the cards, spacing and filled layout are drawn.
 - macOS UI (P.89): PhoeCord now carries Phoenix's sign-in path past the "No Access" screen on Apple Silicon, the same screen the Windows build hooks for a gated account. The loader patches `ClientAccessGate`'s read to answer "no gate" and `client_access::enforced` to answer false at start, so an account Discord has gated reaches the client in the re-signed copy and still gets its message alerts. Both reads were already found by the `access gate` and `access enforced` structural locators on the macOS Mach-O. `[phoenix] access_gate = false` leaves them as they are. `loader.log` records each read's address and whether its patch went in.
 
 ### Fixed
