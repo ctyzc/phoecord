@@ -1029,10 +1029,16 @@ fn input_value<'ix>(ix: &'ix Index<'ix>, fields: &TextFields) -> Found<(usize, V
             }
         }
     }
-    let state = ix.isa.arg(1).ok_or("no second argument register")?;
+    // `value(out, state)` returns its `SharedString` through a slot: the state is the argument
+    // past it, the second on x86-64 and `x0` on arm64, whose slot is `x8`.
+    let state = ix.isa.slot_arg(0).ok_or("no state argument register")?;
     let tests_tag = |value: usize| {
         ix.func(value).is_ok_and(|func| {
-            func.steps().iter().take(8).any(|step| {
+            let steps = func.steps();
+            if ix.isa == crate::index::Isa::Aarch64 {
+                return loads_tag(&steps[..steps.len().min(8)], state);
+            }
+            steps.iter().take(8).any(|step| {
                 matches!(
                     step.op,
                     Op::CmpMem {
@@ -1058,6 +1064,43 @@ fn input_value<'ix>(ix: &'ix Index<'ix>, fields: &TextFields) -> Found<(usize, V
             "FieldState::value has no clear winner: {ranked:x?}"
         )),
     }
+}
+
+/// Whether `opening` loads the tag byte of the `SharedString` at `state` and compares it with
+/// [`ARC_STRING`], as `FieldState::value` opens on arm64 (`ldrb w9, [x0, #0x98]!; cmp w9, #0x19`
+/// on macOS 2.0.101321). The `add x0, x1, #0x28` an entity read opens with is no tag test, which
+/// x86-64's looser test would take for one (P.89).
+fn loads_tag(opening: &[Step], state: Reg) -> bool {
+    opening.iter().enumerate().any(|(at, step)| {
+        let loaded = match (step.op, step.native) {
+            (
+                Op::Load {
+                    reg, base, size: 1, ..
+                },
+                _,
+            ) if base == state => Some(reg),
+            // A pre-indexed load (`ldrb w9, [x0, #0x98]!`), which lowers to `Op::Other`.
+            (
+                _,
+                crate::index::Native::Arm64(crate::arm64::Insn::Writeback {
+                    rt,
+                    rn,
+                    imm,
+                    load: true,
+                }),
+            ) if rn == state && imm > 0 => Some(rt),
+            _ => None,
+        };
+        loaded.is_some_and(|reg| {
+            opening[at + 1..].iter().take(2).any(|next| {
+                next.op
+                    == Op::Cmp {
+                        reg,
+                        value: ARC_STRING,
+                    }
+            })
+        })
+    })
 }
 
 /// The first `FieldState` read copy (`element_input_read`) that a small reader calls first, with
@@ -1115,7 +1158,8 @@ fn input_read(ix: &Index<'_>, value: usize, reads: &[Func<'_>]) -> Found<usize> 
         }
     }
     if found.is_empty() {
-        found = handed_reads(ix, value, &starts, ret, second);
+        let state = ix.isa.slot_arg(0).ok_or("no state argument register")?;
+        found = handed_reads(ix, value, &starts, ret, state);
     }
     // The copies are one function compiled many times; any behaves the same. The first in the
     // image is taken, which on 2498 is the AOB table's.
@@ -1125,16 +1169,14 @@ fn input_read(ix: &Index<'_>, value: usize, reads: &[Func<'_>]) -> Found<usize> 
         .ok_or_else(|| "Entity<FieldState>::read matched 0 times".to_owned())
 }
 
-/// The read copies whose result a caller of any size hands straight to `value` as its second
+/// The read copies whose result a caller of any size hands straight to `value` as its state
 /// argument: Canary 2.0.101441 inlines the small readers, and its two read copies left are
 /// called from inside large views.
-fn handed_reads(
-    ix: &Index<'_>,
-    value: usize,
-    reads: &[usize],
-    ret: Reg,
-    second: Reg,
-) -> Vec<usize> {
+///
+/// On arm64 the state argument is `x0`, the register the read returns in, so the result is
+/// handed on by leaving it there: nothing between the two calls writes it (P.89, macOS
+/// 2.0.101321, whose readers open with outlined prologue calls the small-reader shape misses).
+fn handed_reads(ix: &Index<'_>, value: usize, reads: &[usize], ret: Reg, state: Reg) -> Vec<usize> {
     let mut found = Vec::new();
     for &read in reads {
         for site in ix.call_sites(read) {
@@ -1152,13 +1194,18 @@ fn handed_reads(
                 continue;
             };
             let at_value = at_read + 1 + next;
-            let handed = steps[at_read + 1..at_value].iter().any(|step| {
-                step.op
-                    == Op::Move {
-                        dst: second,
-                        src: ret,
-                    }
-            });
+            let between = &steps[at_read + 1..at_value];
+            let handed = if state == ret {
+                between.iter().all(|step| step.writes & (1 << ret) == 0)
+            } else {
+                between.iter().any(|step| {
+                    step.op
+                        == Op::Move {
+                            dst: state,
+                            src: ret,
+                        }
+                })
+            };
             if steps[at_value].op == Op::Call(value) && handed {
                 found.push(read);
             }

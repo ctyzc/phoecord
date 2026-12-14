@@ -1660,9 +1660,9 @@ pub fn prepare_linux_settings(
 }
 
 /// The settings section on macOS (P.89): as [`prepare_linux_settings`], with every client function
-/// that returns through `x8` called through a thunk (`crate::macos::call::sret_thunk`). The
-/// page's extras whose arm64 shapes are not read yet (styling, text fields, frame requests, the
-/// dismiss stack, the pane's title) stay off; the page works without them.
+/// that returns through `x8` called through a thunk (`crate::macos::call::sret_thunk`). An extra
+/// that is not found (text fields, frame requests, the dismiss stack) stays off with a log line;
+/// the page works without it.
 #[cfg(target_os = "macos")]
 pub fn prepare_macos_settings(
     log: &Logger,
@@ -1761,10 +1761,79 @@ pub fn prepare_macos_settings(
             builders
         }
     };
-    log.log(
-        "settings page: without text fields, frame requests or the dismiss stack (their arm64 \
-         shapes are not read yet)",
-    );
+    // Text fields: the field's constructor (`cx.new`, `(app, window)` with the entity out in
+    // `x8`), the element over it, its `into_any_element` and `FieldState::value` all return
+    // through the slot, so each is called through a thunk; `Entity::read` returns a pointer and
+    // `__rust_dealloc` nothing, so they are called as they are.
+    let inputs = crate::hooks::input::bar_len_for_build(build)
+        .ok_or_else(|| "the text field's size is not known on this build".to_owned())
+        .and_then(|len| {
+            scan.element_input()
+                .map(|input| (input, len))
+                .map_err(|e| e.to_string())
+        });
+    let builders = match inputs {
+        // SAFETY: each address is the unique match of that function's locator in this image, or
+        // a thunk calling it the arm64 way.
+        Ok((input, bar_len)) => builders.with_inputs(unsafe {
+            crate::hooks::input::Inputs::at(
+                thunk(input.rva),
+                thunk(input.target.bar_rva),
+                thunk(input.target.into_any_rva),
+                abs(input.target.read_rva),
+                thunk(input.target.value_rva),
+                abs(input.target.dealloc_rva),
+                bar_len,
+            )
+        }),
+        Err(e) => {
+            log.log(&format!("settings page: no text fields ({e})"));
+            builders
+        }
+    };
+    // Frame requests: `frame_schedule(window, word)` and `App::notify(app, index, version)` return
+    // nothing large, so they are called as they are; the boxed closure's `call_once` takes `(data,
+    // window, app)` the same way on arm64.
+    let frames = match scan.frame_requests() {
+        // SAFETY: each address is the unique match of that function's locator in this image.
+        Ok(found) => Some(unsafe {
+            crate::hooks::frames::Frames::at(
+                abs(found.rva),
+                abs(found.target.notify_rva),
+                found.target.callbacks,
+            )
+        }),
+        Err(e) => {
+            log.log(&format!("settings page: no frame requests ({e})"));
+            None
+        }
+    };
+    let transitions =
+        std::sync::Mutex::new(crate::ui::transitions::Transitions::new(frames.is_some()));
+    // The dismiss stack: the entry's builder fills its config through `x8`, so it is called
+    // through a thunk while its code (where the closure's vtable is read) stays its own;
+    // `register(config, window, app)` takes it as it is.
+    let dismiss = match scan.dismiss_stack() {
+        // SAFETY: each address is the unique match of its locator in this image, and the thunk
+        // calls the builder the arm64 way.
+        Ok((build, register)) => unsafe {
+            crate::hooks::dismiss::Dismiss::called_through(
+                &crate::hooks::ProcessMemory,
+                abs(build),
+                thunk(build),
+                abs(register),
+                settings_page::on_dismiss,
+            )
+        }
+        .or_else(|| {
+            log.log("settings page: no dismiss stack (the builder's closure vtable is not read)");
+            None
+        }),
+        Err(e) => {
+            log.log(&format!("settings page: no dismiss stack ({e})"));
+            None
+        }
+    };
     let hook_log: crate::hooks::guard::LogFn =
         std::sync::Arc::new(|l: &str| Logger::from_env().log(l));
     let host = match settings_host_of_process() {
@@ -1776,11 +1845,11 @@ pub fn prepare_macos_settings(
         builders,
         switches,
         host: host.clone(),
-        frames: None,
+        frames,
         escape: crate::hooks::modal::escape_down,
-        dismiss: None,
+        dismiss,
         viewport: crate::hooks::modal::client_height,
-        transitions: std::sync::Mutex::new(crate::ui::transitions::Transitions::new(false)),
+        transitions,
     };
     // SAFETY: each address is the unique match of its locator in this image (or a thunk calling
     // it), and the vtable is the one the row builder loads.
