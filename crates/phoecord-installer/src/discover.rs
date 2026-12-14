@@ -228,6 +228,21 @@ pub fn clients_at(dir: &Path) -> Vec<Client> {
     if phoecord_loader::version::is_early_access_dir(&name) {
         return phoenix_at(dir).into_iter().collect();
     }
+    // macOS Phoenix kept outside Discord's own folders (P.89): a folder that directly holds a
+    // Phoenix `Discord.app` (a copy the user keeps, e.g. to get past the TCC block on
+    // `~/Library/Application Support/discord`), or that `.app` bundle itself. `mac_bundle_client`
+    // takes only a Phoenix bundle (its id, and no Electron framework or updater), so this never
+    // mistakes Electron Discord for Phoenix.
+    if let Some(exe) = crate::discord_build::mac_bundle_client(dir) {
+        return vec![mac_copy_client(dir, exe)];
+    }
+    if dir.extension().is_some_and(|x| x == "app")
+        && let Some(parent) = dir.parent()
+        && let Some(exe) = crate::discord_build::mac_bundle_client(parent)
+        && exe.starts_with(dir)
+    {
+        return vec![mac_copy_client(dir, exe)];
+    }
     // One exact Windows build: `<channel folder>/app-x.y.z`.
     if let Some(version) = name.strip_prefix("app-") {
         let channel_dir = dir.parent().and_then(Path::file_name);
@@ -350,6 +365,18 @@ const PHOENIX_APP: &str = "app";
 /// or the name `discord-packaging.json` gives it (later packages ship `DiscordDevelopment.exe`;
 /// `discord_build::client` picks). The version is read from the executable on every call, so a
 /// build that was updated in place shows its new number.
+/// A [`Client`] for a macOS Phoenix copy found by [`clients_at`] under `root` (the folder the user
+/// pointed `--client` at, or the `.app` bundle itself), with `exe` its executable.
+fn mac_copy_client(root: &Path, exe: PathBuf) -> Client {
+    Client {
+        channel: Channel::Phoenix,
+        source: Source::Native,
+        version: pe_version::file_version(&exe).or_else(|| linux_version(root)),
+        root: root.to_path_buf(),
+        exe,
+    }
+}
+
 fn phoenix_at(app: &Path) -> Option<Client> {
     let exe = crate::discord_build::client(app)?;
     Some(Client {
@@ -759,6 +786,38 @@ mod tests {
                 .ends_with("phoenix-2.0.101321/Discord.app/Contents/MacOS/Discord")
         );
         assert!(is_early_access(&got[0]));
+    }
+
+    #[test]
+    fn macos_clients_at_takes_a_standalone_phoenix_bundle_or_its_folder() {
+        let t = tempfile::tempdir().unwrap();
+        // A Phoenix copy the user keeps outside Discord's own folders (P.89): a folder that holds
+        // `Discord.app`, not a `phoenix-<version>` or `DiscordPhoenix` folder.
+        let folder = t.path().join("phoenix-re");
+        let contents = folder.join("Discord.app/Contents");
+        touch(&contents.join("MacOS/Discord"));
+        write(
+            &contents.join("Info.plist"),
+            "<dict><key>CFBundleExecutable</key><string>Discord</string>\n\
+             <key>CFBundleIdentifier</key><string>com.hnc.Discord</string></dict>",
+        );
+
+        // The folder that holds the bundle.
+        let by_folder = clients_at(&folder);
+        assert_eq!(by_folder.len(), 1, "{by_folder:?}");
+        assert_eq!(by_folder[0].channel, Channel::Phoenix);
+        assert!(
+            by_folder[0]
+                .exe
+                .ends_with("Discord.app/Contents/MacOS/Discord")
+        );
+        assert!(!is_early_access(&by_folder[0]), "a kept copy, not early access");
+
+        // The `.app` bundle itself.
+        let by_bundle = clients_at(&folder.join("Discord.app"));
+        assert_eq!(by_bundle.len(), 1, "{by_bundle:?}");
+        assert_eq!(by_bundle[0].channel, Channel::Phoenix);
+        assert_eq!(by_bundle[0].exe, by_folder[0].exe);
     }
 
     #[test]
