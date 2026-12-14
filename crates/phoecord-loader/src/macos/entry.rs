@@ -234,16 +234,11 @@ fn patch_tweaks(log: &Logger, base: usize, targets: &phoecord_sigs::targets::Tar
 
 /// Whether `base + site` still holds the shipped bytes the locator saw.
 fn shipped_at(base: usize, patch: &phoecord_sigs::targets::Patch) -> Result<(), String> {
-    let at = base + patch.site;
     let len = patch.shipped().len();
-    // Only a write inside one 64-byte cache line is seen whole by another thread; a patch that
-    // crosses one is refused here, before any site is written, rather than written torn (as the
-    // x86/Linux `apply_all` does).
-    if len == 0 || at / 64 != (at + len - 1) / 64 {
-        return Err(format!("rva {:#x} crosses a cache line", patch.site));
-    }
     let mut live = [0u8; 8];
-    if len > live.len() || !crate::macos::memory::ProcessMemory.read(at, &mut live[..len]) {
+    if len > live.len()
+        || !crate::macos::memory::ProcessMemory.read(base + patch.site, &mut live[..len])
+    {
         return Err(format!("rva {:#x} unreadable", patch.site));
     }
     if &live[..len] != patch.shipped() {
