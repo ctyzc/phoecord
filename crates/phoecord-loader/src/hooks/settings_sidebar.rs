@@ -186,18 +186,21 @@ impl PhoeCordPage {
         }
     }
 
-    /// The client page whose row lends its icon: developer, developer options, appearance, data
-    /// and privacy, account, messaging permissions. No icon number is assumed.
-    fn icon_of(self) -> u8 {
+    /// The client pages whose rows lend their icon, the first one the client lists wins: the
+    /// developer pages, appearance, data and privacy, account, messaging permissions. The
+    /// developer pages are listed only to some accounts, so a plain account falls back to the
+    /// later ones (Phoenix 2.0.101321 on macOS lists 17 and 21 for every account). No icon number
+    /// is assumed.
+    fn icon_of(self) -> &'static [u8] {
         match self {
-            PhoeCordPage::Main => CARRIER,
-            PhoeCordPage::Plugins => 23,
-            PhoeCordPage::Themes => 11,
-            PhoeCordPage::Backup => 2,
-            PhoeCordPage::Experiments => CARRIER,
-            PhoeCordPage::Sessions => 1,
-            PhoeCordPage::Implicit => 3,
-            PhoeCordPage::Quests => 11,
+            PhoeCordPage::Main => &[CARRIER, 17],
+            PhoeCordPage::Plugins => &[23, 21],
+            PhoeCordPage::Themes => &[11],
+            PhoeCordPage::Backup => &[2],
+            PhoeCordPage::Experiments => &[CARRIER, 17],
+            PhoeCordPage::Sessions => &[1],
+            PhoeCordPage::Implicit => &[3],
+            PhoeCordPage::Quests => &[11],
         }
     }
 
@@ -442,9 +445,10 @@ impl Sidebar {
             trace(|| format!("pushed: list {}", words(list, 3)));
         }
         for &page in pages {
-            let icon = rows
+            let icon = page
+                .icon_of()
                 .iter()
-                .find(|row| row.page == page.icon_of())
+                .find_map(|wanted| rows.iter().find(|row| row.page == *wanted))
                 .map_or(donor_icon, |row| row.icon);
             // SAFETY: forwarded from the caller's contract; `captures` is a box that passed
             // `looks_like_captures`, and its owner, the client's row, is still in the list.
