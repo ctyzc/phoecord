@@ -520,6 +520,11 @@ impl App {
             Msg::Launched(r) => {
                 self.launching = false;
                 match r {
+                    // macOS: the first-start splash says it already; a toast over the new
+                    // window a moment later only pops up.
+                    #[cfg(target_os = "macos")]
+                    Ok(()) => {}
+                    #[cfg(not(target_os = "macos"))]
                     Ok(()) => {
                         let t = self.tr.t("gui-toast-starting");
                         self.toast(ctx, t, Tone::Ok)

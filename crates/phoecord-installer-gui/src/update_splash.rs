@@ -18,8 +18,11 @@ use phoecord_installer::update_splash::{self as proto, Next};
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// The window, points.
-const SIZE: [f32; 2] = crate::window::DEFAULT;
+/// The window of its own (no PhoeCord window open), points: compact.
+const SIZE: [f32; 2] = [380.0, 300.0];
+/// After the client has started, the first-start splash stays this long (seconds), so Discord's
+/// own start-up (sign-in, friends list, statuses) settles behind it instead of jumping.
+const SETTLE: f32 = 6.0;
 /// Fade in and out, seconds.
 const FADE: f32 = 0.3;
 /// How long the "did not install" line stays, seconds.
@@ -113,7 +116,13 @@ impl Splash {
         match self.closing {
             None => (a_in, false),
             Some((at, failed)) => {
-                let hold = if failed { FAILED_HOLD } else { 0.0 };
+                let hold = if failed {
+                    FAILED_HOLD
+                } else if self.version == proto::PREPARING {
+                    SETTLE
+                } else {
+                    0.0
+                };
                 let out = ((at.elapsed().as_secs_f32() - hold) / FADE).clamp(0.0, 1.0);
                 (a_in * (1.0 - out), out >= 1.0)
             }
@@ -206,7 +215,7 @@ pub fn overlay(ctx: &egui::Context, data: &std::path::Path, tr: &Tr) {
     let (alpha, done) = match st.closing {
         None => (fade_in, false),
         Some(at) => {
-            let out = (at.elapsed().as_secs_f32() / FADE).clamp(0.0, 1.0);
+            let out = ((at.elapsed().as_secs_f32() - SETTLE) / FADE).clamp(0.0, 1.0);
             (fade_in * (1.0 - out), out >= 1.0)
         }
     };
