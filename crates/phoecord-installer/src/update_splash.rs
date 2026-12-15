@@ -147,14 +147,9 @@ pub fn args(version: &str, data: &Path, lang: &str) -> Vec<String> {
     ]
 }
 
-/// Opens the splash for the update to `version`: removes an old [`END_FILE`], writes
-/// [`START_FILE`], starts a copy of `window`. The caller goes on whether this works or not.
-pub fn start(data: &Path, window: &Path, version: &str, lang: &str, now: u64) -> Result<()> {
-    anyhow::ensure!(
-        window.is_file(),
-        "no installer window at {}",
-        window.display()
-    );
+/// Writes [`START_FILE`] (and removes an old [`END_FILE`]) without opening a window: an
+/// installer window that is already open reads it ([`current`]) and shows the splash itself.
+pub fn mark_started(data: &Path, version: &str, now: u64) -> Result<()> {
     let d = dir(data);
     std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
     let _ = std::fs::remove_file(d.join(END_FILE));
@@ -163,6 +158,41 @@ pub fn start(data: &Path, window: &Path, version: &str, lang: &str, now: u64) ->
         at: now,
     };
     std::fs::write(d.join(START_FILE), serde_json::to_vec(&started)?)?;
+    Ok(())
+}
+
+/// The splash that is up now (started less than [`FRESH_SECS`] before `now`), if any.
+pub fn current(data: &Path, now: u64) -> Option<Started> {
+    let s =
+        serde_json::from_slice::<Started>(&std::fs::read(dir(data).join(START_FILE)).ok()?).ok()?;
+    (now.saturating_sub(s.at) < FRESH_SECS).then_some(s)
+}
+
+/// Whether an installer window of this machine is open (macOS: `phoecord-installer` runs; the
+/// splash's own copy has another name). Elsewhere `false`.
+pub fn window_open() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/pgrep")
+            .args(["-x", "phoecord-installer"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Opens the splash for the update to `version`: removes an old [`END_FILE`], writes
+/// [`START_FILE`], starts a copy of `window`. The caller goes on whether this works or not.
+pub fn start(data: &Path, window: &Path, version: &str, lang: &str, now: u64) -> Result<()> {
+    anyhow::ensure!(
+        window.is_file(),
+        "no installer window at {}",
+        window.display()
+    );
+    mark_started(data, version, now)?;
     let exe = copy_for_run(window, std::process::id())?;
     Command::new(&exe)
         .args(args(version, data, lang))

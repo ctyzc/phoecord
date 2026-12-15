@@ -1208,6 +1208,7 @@ impl eframe::App for App {
         self.drop_overlay(ctx);
         self.toasts(ctx);
         crate::splash::show(ctx);
+        crate::update_splash::overlay(ctx, &self.backend.mode.paths().data, &self.tr);
         #[cfg(debug_assertions)]
         crate::devshot::frame(ctx);
     }

@@ -1729,13 +1729,21 @@ fn warm_mac_locators(
     let cache = paths.data.join(locate::CACHE_FILE);
     // A wait of seconds starts: a small window says so, and closes when the client has started.
     let slow = || {
-        if let Err(e) = phoecord_installer::update_splash::start(
-            &paths.data,
-            &upgrade::window_exe(),
-            phoecord_installer::update_splash::PREPARING,
-            l10n.language(),
-            phoecord_installer::update::now(),
-        ) {
+        use phoecord_installer::update_splash as splash;
+        let now = phoecord_installer::update::now();
+        // One window only: an open PhoeCord window shows the splash itself, else one opens.
+        let shown = if splash::window_open() {
+            splash::mark_started(&paths.data, splash::PREPARING, now)
+        } else {
+            splash::start(
+                &paths.data,
+                &upgrade::window_exe(),
+                splash::PREPARING,
+                l10n.language(),
+                now,
+            )
+        };
+        if let Err(e) = shown {
             tracing::warn!("no first-start splash: {e:#}");
         }
     };

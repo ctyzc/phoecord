@@ -156,6 +156,88 @@ impl eframe::App for Splash {
 /// The app's own launch screen, held: the installer window's near-black with its garnet light,
 /// the mark and the name where the opening puts them, and under them what is going on and a bar
 /// that slides in the app's rose.
+/// The first-start splash inside an open PhoeCord window: while `<data>/updates/splash.json` says
+/// PhoeCord is preparing (the loader's scan after an update), the splash covers the window, and
+/// it fades out when the client has started. Call last in `update`.
+pub fn overlay(ctx: &egui::Context, data: &std::path::Path, tr: &Tr) {
+    #[derive(Clone, Copy)]
+    struct State {
+        since: Instant,
+        last_poll: Instant,
+        up: bool,
+        closing: Option<Instant>,
+    }
+    let id = egui::Id::new("first-start-overlay");
+    let now = Instant::now();
+    let mut st = ctx.data(|d| d.get_temp::<State>(id)).unwrap_or(State {
+        since: now,
+        last_poll: now - std::time::Duration::from_secs(10),
+        up: false,
+        closing: None,
+    });
+    if now.duration_since(st.last_poll).as_secs_f32() >= POLL {
+        st.last_poll = now;
+        let on = proto::current(data, phoecord_installer::update::now())
+            .is_some_and(|s| s.version == proto::PREPARING);
+        if on && !st.up {
+            st = State {
+                since: now,
+                last_poll: now,
+                up: true,
+                closing: None,
+            };
+        }
+        if st.up && st.closing.is_none() {
+            let over = proto::read_end(data).is_some() || !on;
+            if over {
+                st.closing = Some(now);
+                proto::clear(data);
+            }
+        }
+    }
+    if !st.up {
+        ctx.data_mut(|d| d.insert_temp(id, st));
+        // Poll slowly while idle: a launch is rare.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        return;
+    }
+    let fade_in = out_cubic((st.since.elapsed().as_secs_f32() / FADE).clamp(0.0, 1.0));
+    let (alpha, done) = match st.closing {
+        None => (fade_in, false),
+        Some(at) => {
+            let out = (at.elapsed().as_secs_f32() / FADE).clamp(0.0, 1.0);
+            (fade_in * (1.0 - out), out >= 1.0)
+        }
+    };
+    if done {
+        st.up = false;
+        st.closing = None;
+        ctx.data_mut(|d| d.insert_temp(id, st));
+        return;
+    }
+    ctx.request_repaint();
+    let screen = ctx.content_rect();
+    let line = tr.t("gui-splash-preparing");
+    egui::Area::new(egui::Id::new("first-start-layer"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            // Takes the clicks while it is up, so nothing hidden under it is pressed.
+            ui.allocate_rect(screen, egui::Sense::click_and_drag());
+            let mut painter = ui.painter().clone();
+            painter.set_opacity(alpha);
+            paint(
+                &painter,
+                screen,
+                &line,
+                st.since.elapsed().as_secs_f32(),
+                1.0,
+                false,
+            );
+        });
+    ctx.data_mut(|d| d.insert_temp(id, st));
+}
+
 fn paint(p: &egui::Painter, area: Rect, line: &str, t: f32, a: f32, failed: bool) {
     crate::backdrop::paint_at(p, area, crate::backdrop::Light::new(0.5, 0.42, 0.9));
     let c = area.center() - vec2(0.0, 18.0);
