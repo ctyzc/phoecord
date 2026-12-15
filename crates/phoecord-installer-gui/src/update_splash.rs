@@ -55,13 +55,19 @@ pub fn maybe_run(args: &[String]) -> Option<eframe::Result<()>> {
             .with_app_id("dev.phoecord.update-splash")
             .with_inner_size(SIZE)
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(false)
             .with_resizable(false)
             .with_always_on_top()
             .with_taskbar(false)
             .with_icon(theme::icon_data()),
         centered: true,
         persist_window: false,
+        // macOS: an accessory app has no Dock icon and no menu bar of its own.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+        })),
         ..Default::default()
     };
     Some(eframe::run_native(
@@ -172,11 +178,15 @@ fn paint(
     a: f32,
     failed: bool,
 ) {
-    let card = area.shrink(2.0);
-    p.rect_filled(card, 20.0, theme::fade(color::BG, a));
+    // The installer window's own background: near-black with the garnet light.
+    let card = area;
+    crate::backdrop::paint_at(p, card, crate::backdrop::Light::new(0.5, 0.3, 0.9));
+    if a < 1.0 {
+        p.rect_filled(card, 0.0, Color32::BLACK.gamma_multiply(1.0 - a));
+    }
     p.rect_stroke(
         card,
-        20.0,
+        0.0,
         Stroke::new(1.0_f32, theme::fade(color::LINE_STRONG, a)),
         egui::StrokeKind::Inside,
     );
