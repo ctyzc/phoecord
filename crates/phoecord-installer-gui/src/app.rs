@@ -1166,6 +1166,8 @@ impl eframe::App for App {
                     None => crate::backdrop::tab_light(self.tab.index()),
                 };
                 crate::backdrop::paint(ctx, ui.painter(), full, "window", light);
+                // Below the strip the traffic lights sit in (macOS).
+                let full = Rect::from_min_max(full.min + vec2(0.0, theme::TOP_INSET), full.max);
                 // Under the opening animation the window comes in after the mark: the header
                 // first, the rest a beat later (`crate::splash`).
                 let entering = |ui: &mut egui::Ui, content: bool| {
