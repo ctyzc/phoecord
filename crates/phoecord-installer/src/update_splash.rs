@@ -168,9 +168,30 @@ pub fn current(data: &Path, now: u64) -> Option<Started> {
     (now.saturating_sub(s.at) < FRESH_SECS).then_some(s)
 }
 
-/// Whether an installer window of this machine is open (macOS: `phoecord-installer` runs; the
-/// splash's own copy has another name). Elsewhere `false`.
-pub fn window_open() -> bool {
+/// File an open PhoeCord window touches about every half second ([`touch_window`]).
+pub const WINDOW_FILE: &str = "window.alive";
+/// A [`WINDOW_FILE`] younger than this (seconds) means the window is open.
+const WINDOW_FRESH_SECS: u64 = 5;
+
+/// The PhoeCord window says it is open (call about twice a second).
+pub fn touch_window(data: &Path, now: u64) {
+    let d = dir(data);
+    if std::fs::create_dir_all(&d).is_ok() {
+        let _ = std::fs::write(d.join(WINDOW_FILE), now.to_string());
+    }
+}
+
+/// Whether a PhoeCord window is open now: it touched [`WINDOW_FILE`] a moment ago, or (macOS) a
+/// `phoecord-installer` process runs (the splash's own copy has another name).
+pub fn window_open(data: &Path, now: u64) -> bool {
+    let alive = std::fs::read_to_string(dir(data).join(WINDOW_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|at| now.saturating_sub(at) < WINDOW_FRESH_SECS);
+    alive || process_running()
+}
+
+fn process_running() -> bool {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("/usr/bin/pgrep")

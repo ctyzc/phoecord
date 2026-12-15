@@ -1732,7 +1732,7 @@ fn warm_mac_locators(
         use phoecord_installer::update_splash as splash;
         let now = phoecord_installer::update::now();
         // One window only: an open PhoeCord window shows the splash itself, else one opens.
-        let shown = if splash::window_open() {
+        let shown = if splash::window_open(&paths.data, now) {
             splash::mark_started(&paths.data, splash::PREPARING, now)
         } else {
             splash::start(

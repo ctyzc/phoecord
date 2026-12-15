@@ -177,6 +177,7 @@ pub fn overlay(ctx: &egui::Context, data: &std::path::Path, tr: &Tr) {
     });
     if now.duration_since(st.last_poll).as_secs_f32() >= POLL {
         st.last_poll = now;
+        proto::touch_window(data, phoecord_installer::update::now());
         let on = proto::current(data, phoecord_installer::update::now())
             .is_some_and(|s| s.version == proto::PREPARING);
         if on && !st.up {
