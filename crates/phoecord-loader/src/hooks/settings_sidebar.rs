@@ -379,6 +379,16 @@ impl Sidebar {
         // Everything is read and checked before anything is written or called.
         trace(|| format!("list {list:#x}: cap/ptr/len {}", words(list, 3)));
         let rows = self.page_rows(mem, list)?;
+        if let Some(log) = LOG.get()
+            && !ROWS_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            let held = rows
+                .iter()
+                .map(|r| format!("{}:{}", r.page, r.icon))
+                .collect::<Vec<_>>()
+                .join(" ");
+            log(&format!("settings sidebar: client rows (page:icon) {held}"));
+        }
         trace(|| {
             format!(
                 "{} client rows; row vtable {:#x}: {}; captures layout {:?}",
@@ -948,6 +958,10 @@ static ENTERED: AtomicBool = AtomicBool::new(false);
 /// uses is written just before it is used, so a crash leaves the last thing tried.
 static TRACE: OnceLock<LogFn> = OnceLock::new();
 
+/// The log, always: the few lines that say what the client's sidebar held.
+static LOG: OnceLock<LogFn> = OnceLock::new();
+static ROWS_LOGGED: AtomicBool = AtomicBool::new(false);
+
 fn trace(line: impl FnOnce() -> String) {
     if let Some(log) = TRACE.get() {
         log(&format!("settings trace: {}", line()));
@@ -967,6 +981,7 @@ fn words(at: usize, count: usize) -> String {
 /// Called with the sidebar's finished list, before the original takes it.
 extern "C" fn on_entry(list: usize) {
     let Some(state) = STATE.get() else { return };
+    let _ = LOG.set(state.log.clone());
     if std::env::var_os("PHOECORD_DIAG_TRACE").is_some() {
         let _ = TRACE.set(state.log.clone());
     }
