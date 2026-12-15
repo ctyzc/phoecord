@@ -39,8 +39,9 @@ positions) by driving Finder with `osascript`. That needs a logged-in desktop se
 Automation permission, so it fails in a background job, over ssh or in an agent's shell, and it
 leaves a half-made `rw.*.dmg` and a mounted volume behind. `scripts/package/build-dmg.sh` cleans up
 after that failure and builds again with `CI=true`, which makes create-dmg skip the Finder step: the
-.dmg is complete and opens, its window just has no background picture. CI sets `CI=true` itself, so
-the released .dmg is built this way. Then run `bash scripts/package/sign-macos.sh` (ad-hoc
+.dmg is complete and opens, and the script then puts the saved window layout
+(`assets/installer/dmg-DS_Store` and the background picture) into it, so the window looks the same.
+CI sets `CI=true` itself, so the released .dmg is built this way. Then run `bash scripts/package/sign-macos.sh` (ad-hoc
 signature) like CI does.
 
 Results land in `target/packages/`. cargo-packager names the `.exe` and `.deb` after the main

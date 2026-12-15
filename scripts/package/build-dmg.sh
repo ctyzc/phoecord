@@ -6,7 +6,8 @@
 # a background job, ssh, a launchd agent or a Claude/CI shell it fails, stops the whole build and
 # leaves a half-made `rw.*.dmg` and a mounted volume behind. This script cleans up after such a
 # failure and builds again with `CI=true`, which makes create-dmg skip the Finder step
-# (`--skip-jenkins`): the .dmg is complete and opens, only its window has no background picture.
+# (`--skip-jenkins`): the .dmg is complete and opens, its window layout comes from a saved
+# template instead (`style_without_finder`).
 # Usage: bash scripts/package/build-dmg.sh [extra cargo-packager args]   (run on macOS)
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -24,6 +25,29 @@ pack() {
   (cd "$root/crates/phoecord-installer-gui" && cargo packager --release -f app -f dmg "$@")
 }
 
+# The window layout lives in the volume's `.DS_Store`: the background picture, the icon positions
+# and the window size. Finder writes it when create-dmg drives it; `assets/installer/dmg-DS_Store`
+# is a copy of one written for the same volume name, background and positions
+# (`[package.metadata.packager.dmg]`), so it can be put into a .dmg built without Finder.
+style_without_finder() {
+  local art="$root/crates/phoecord-installer-gui/assets/installer"
+  local dmg rw mnt
+  dmg="$(ls "$out"/*.dmg | head -n1)"
+  rw="$out/styled-$$.dmg"
+  mnt="$(mktemp -d)"
+  hdiutil convert "$dmg" -format UDRW -o "$rw" -quiet
+  hdiutil attach "$rw" -mountpoint "$mnt" -nobrowse -noverify -quiet
+  mkdir -p "$mnt/.background"
+  cp "$art/dmg-background.png" "$mnt/.background/dmg-background.png"
+  cp "$art/dmg-DS_Store" "$mnt/.DS_Store"
+  chflags hidden "$mnt/.background" "$mnt/.DS_Store"
+  sync
+  hdiutil detach "$mnt" -quiet
+  rm -f "$dmg"
+  hdiutil convert "$rw" -format UDZO -o "$dmg" -quiet
+  rm -f "$rw"
+}
+
 clean
 if pack "$@"; then
   echo "dmg: built with the styled Finder window"
@@ -31,7 +55,8 @@ else
   echo "dmg: the Finder window styling failed; building again without it" >&2
   clean
   CI=true pack "$@"
-  echo "dmg: built without the Finder window styling (no background picture)"
+  style_without_finder
+  echo "dmg: built without Finder; the window layout came from the template"
 fi
 
 dmg="$(ls "$out"/*.dmg 2>/dev/null | head -n1 || true)"
