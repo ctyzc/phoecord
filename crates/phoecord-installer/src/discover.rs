@@ -224,6 +224,12 @@ pub fn clients_at(dir: &Path) -> Vec<Client> {
     if name == PHOENIX_DIR || name == LINUX_PHOENIX_DIR {
         return phoenix_at(&dir.join(PHOENIX_APP)).into_iter().collect();
     }
+    // A channel's data folder (`~/Library/Application Support/discord`): its newest Phoenix.
+    if LINUX_CONFIG_DIRS.contains(&name.as_str())
+        && let Some(c) = early_access_in(dir)
+    {
+        return vec![c];
+    }
     // One early-access build: `Discord/phoenix-x.y.z`.
     if phoecord_loader::version::is_early_access_dir(&name) {
         return phoenix_at(dir).into_iter().collect();
@@ -423,6 +429,23 @@ fn macos_phoenix(roots: &Roots, out: &mut Vec<Client>) {
             out.extend(early_access_in(&base.join(dir)));
         }
     }
+}
+
+/// macOS: whether the system refuses to list a channel folder of Discord's data (`~/Library/
+/// Application Support/discord`, where its early-access Phoenix lives) to this program. macOS
+/// guards other apps' data, so without the user's permission Phoenix is simply not found; the
+/// installer window then says how to allow it (Full Disk Access) instead of showing no Phoenix.
+#[must_use]
+pub fn mac_phoenix_blocked() -> bool {
+    let roots = Roots::system();
+    roots.mac_support_dirs.iter().any(|base| {
+        LINUX_CONFIG_DIRS.iter().any(|dir| {
+            matches!(
+                std::fs::read_dir(base.join(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+            )
+        })
+    })
 }
 
 /// Where PhoeCord installs Phoenix itself on Linux, for a user whose Discord has no early access

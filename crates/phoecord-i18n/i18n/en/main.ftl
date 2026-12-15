@@ -354,6 +354,9 @@ gui-folder-added = Added { $name }. PhoeCord will look in this folder from now o
 gui-folder-already-listed = { $name } from this folder is already in the list. There is no need to add it again.
 gui-folder-save-failed = Could not remember this folder: { $error }. Check that you can write to the settings folder, then try again.
 gui-check-again = Check again
+gui-phoenix-blocked-title = Discord Phoenix is hidden from PhoeCord
+gui-phoenix-blocked = macOS does not let PhoeCord look inside Discord's data folder, which is where Discord Phoenix is installed. Open Privacy & Security, choose Full Disk Access, turn PhoeCord on, then quit and reopen PhoeCord. Or press Choose folder… below and pick a copy of the Phoenix app.
+gui-open-privacy = Open Privacy & Security
 gui-install-anyway = Install without Discord
 gui-fact-adds-title = What it adds
 gui-fact-adds = A certificate that only works for Discord's own sites, a local proxy that starts when you sign in, and a menu shortcut.
@@ -371,7 +374,6 @@ gui-phase-autostart = Start when you sign in
 gui-phase-autostart-sub = The proxy starts with your computer.
 gui-phase-shortcut = Menu shortcut
 gui-phase-shortcut-sub = Opens { $name } through PhoeCord.
-gui-phase-shortcut-mac = Not needed on macOS: open Discord from this window.
 gui-phase-shortcut-none = Skipped: no Discord was picked.
 gui-err-cert-title = The certificate was not trusted
 gui-err-cert = Your system refused or cancelled the certificate. Try again and confirm the system prompt. If no prompt appears, restart your computer and try once more.
@@ -507,7 +509,7 @@ gui-terms-sub = Version { $version }. Read to the end, then accept to continue.
 gui-terms-accept = I accept
 gui-terms-quit = Quit
 gui-terms-scroll = Scroll to the end to accept
-gui-open-hint-mac = Open it from this window each time: macOS has no PhoeCord shortcut.
+gui-open-hint-mac = PhoeCord added a launcher to your Applications: open Discord from Launchpad, Spotlight or this window.
 gui-ready-sub-mac = Open { $name } from this window whenever you want it with PhoeCord.
 
 ## Installer window: first start

@@ -277,6 +277,8 @@ pub struct Status {
     /// Portable mode: nothing is installed on the PC, so every listed client is ready to open
     /// and there is nothing to repair or remove.
     pub portable: bool,
+    /// macOS hides Discord's data folder from this program, so a Phoenix in it is not listed.
+    pub phoenix_blocked: bool,
 }
 
 impl Status {
@@ -355,6 +357,10 @@ pub fn read_status(mode: &Mode) -> Status {
         })
         .collect();
     clients.sort_by_key(|c| channel_rank(c.client.channel));
+    let phoenix_blocked = cfg!(target_os = "macos")
+        && !mode.is_dry()
+        && !clients.iter().any(|c| c.client.channel == Channel::Phoenix)
+        && phoecord_installer::discover::mac_phoenix_blocked();
     let proxy_exe = proxy_exe();
     Status {
         clients,
@@ -369,6 +375,7 @@ pub fn read_status(mode: &Mode) -> Status {
                 .iter()
                 .any(|e| matches!(e.step, Step::DiscordRunKey { .. })),
         portable,
+        phoenix_blocked,
     }
 }
 
@@ -947,27 +954,21 @@ mod tests {
         let s = read_status(&m);
         assert!(s.installed);
         assert_eq!(s.trusted, Some(true));
-        if env.os == phoecord_installer::system::Os::MacOs {
-            // macOS has no per-install shortcut and install records no target: PhoeCord starts
-            // every client through the proxy, so once installed they are all on.
-            assert!(s.clients.iter().all(|c| s.is_client_on(c)));
-        } else {
-            // Windows and Linux: only the install made for Canary has its shortcut.
-            assert!(
-                s.clients
+        // Every OS: only the install made for Canary has its shortcut.
+        assert!(
+            s.clients
+                .iter()
+                .all(|c| !s.is_client_on(c) || c.client.channel == Channel::Canary)
+        );
+        assert!(
+            s.clients
+                .iter()
+                .any(|c| c.client.channel == Channel::Canary && s.is_client_on(c))
+                || !s
+                    .clients
                     .iter()
-                    .all(|c| !s.is_client_on(c) || c.client.channel == Channel::Canary)
-            );
-            assert!(
-                s.clients
-                    .iter()
-                    .any(|c| c.client.channel == Channel::Canary && s.is_client_on(c))
-                    || !s
-                        .clients
-                        .iter()
-                        .any(|c| c.client.channel == Channel::Canary)
-            );
-        }
+                    .any(|c| c.client.channel == Channel::Canary)
+        );
         assert!(!s.needs_repair());
         let r = phoecord_installer::uninstall::uninstall_all(&env, sys.as_ref()).unwrap();
         assert!(r.is_clean());

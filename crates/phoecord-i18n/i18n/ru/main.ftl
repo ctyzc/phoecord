@@ -359,6 +359,9 @@ gui-folder-added = Добавлен { $name }. PhoeCord теперь будет 
 gui-folder-already-listed = { $name } из этой папки уже есть в списке. Добавлять её ещё раз не нужно.
 gui-folder-save-failed = Не удалось запомнить папку: { $error }. Проверьте, что папка настроек доступна для записи, и попробуйте снова.
 gui-check-again = Проверить снова
+gui-phoenix-blocked-title = macOS прячет Discord Phoenix от PhoeCord
+gui-phoenix-blocked = macOS не даёт PhoeCord заглянуть в папку данных Discord, а Discord Phoenix лежит именно там. Откройте «Конфиденциальность и безопасность», выберите «Полный доступ к диску», включите PhoeCord, затем закройте и снова откройте PhoeCord. Или нажмите «Выбрать папку…» ниже и укажите копию приложения Phoenix.
+gui-open-privacy = Открыть «Конфиденциальность и безопасность»
 gui-install-anyway = Установить без Discord
 gui-fact-adds-title = Что добавляется
 gui-fact-adds = Сертификат, который работает только для сайтов Discord, локальный прокси, который запускается при входе в систему, и ярлык в меню.
@@ -376,7 +379,6 @@ gui-phase-autostart = Запуск при входе в систему
 gui-phase-autostart-sub = Прокси запускается вместе с компьютером.
 gui-phase-shortcut = Ярлык в меню
 gui-phase-shortcut-sub = Открывает { $name } через PhoeCord.
-gui-phase-shortcut-mac = На macOS не нужен: открывайте Discord из этого окна.
 gui-phase-shortcut-none = Пропущено: Discord не выбран.
 gui-err-cert-title = Сертификат не добавлен в доверенные
 gui-err-cert = Система отклонила или отменила сертификат. Попробуйте ещё раз и подтвердите системный запрос. Если запроса нет, перезагрузите компьютер и попробуйте снова.
@@ -512,7 +514,7 @@ gui-terms-sub = Версия { $version }. Прочитайте до конца 
 gui-terms-accept = Принимаю
 gui-terms-quit = Выйти
 gui-terms-scroll = Прокрутите до конца, чтобы принять
-gui-open-hint-mac = Открывайте его из этого окна: на macOS нет ярлыка PhoeCord.
+gui-open-hint-mac = PhoeCord добавил лаунчер в Applications: открывайте Discord из Launchpad, Spotlight или этого окна.
 gui-ready-sub-mac = Открывайте { $name } из этого окна, когда нужен PhoeCord.
 
 ## Installer window: first start
