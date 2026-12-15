@@ -20,32 +20,79 @@
 //! `docs/research/phoenix-recon.md`, "Open questions".
 
 pub mod abi;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use crate::linux::memory::ProcessMemory;
+/// macOS: `mach_vm_read_overwrite` on its own task (P.89).
+#[cfg(target_os = "macos")]
+pub use crate::macos::memory::ProcessMemory;
+
+/// The client's image, as `start..end` of its mappings, once a worker set it (the Linux worker
+/// does, 3.4.4): what a check of a vtable or code pointer the client handed over compares with.
+static IMAGE: std::sync::OnceLock<std::ops::Range<usize>> = std::sync::OnceLock::new();
+
+/// The client's image range a worker set ([`set_image`]), if any.
+pub fn image_range() -> Option<std::ops::Range<usize>> {
+    IMAGE.get().cloned()
+}
+
+/// Sets [`in_image`]'s range; the first one set stays.
+pub fn set_image(range: std::ops::Range<usize>) {
+    let _ = IMAGE.set(range);
+}
+
+/// `addr` as the log writes it: `rva 0x…` (from the image's start) where the worker set the
+/// image's range (Linux), else the address itself.
+pub fn rva_text(addr: usize) -> String {
+    match IMAGE.get() {
+        Some(r) if r.contains(&addr) => format!("rva {:#x}", addr - r.start),
+        _ => format!("{addr:#x}"),
+    }
+}
+
+/// Whether `addr` lies in the client's image; `true` when no worker set the range (Windows keeps
+/// its checks as they were).
+pub fn in_image(addr: usize) -> bool {
+    IMAGE.get().is_none_or(|r| r.contains(&addr))
+}
+/// This process's memory, read without faulting: `ReadProcessMemory` on itself on Windows
+/// ([`detour::ProcessMemory`]), `process_vm_readv` on itself on Linux
+/// ([`crate::linux::memory::ProcessMemory`], 3.4.4). Shared hook code reads through this one.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use detour::ProcessMemory;
 /// `ClientAccessGate`'s reader override (task 2.4.26); see its module doc for status.
 pub mod access_gate;
 pub mod account;
+/// ViewIcons' click on a profile picture, on `Avatar`'s render closure (task 2.4.16).
+pub mod ask;
 /// FixImagesQuality's default mode on Phoenix (task 2.3.9).
 pub mod attachment_size;
-/// ViewIcons' click on a profile picture, on `Avatar`'s render closure (task 2.4.16).
 pub mod avatar;
+/// ViewIcons' copy and save of an avatar in the client's media viewer (P.1).
+pub mod avatar_viewer;
 /// The theme's background picture behind the client, on the view-render wrap (task 3.1.4).
 pub mod background;
+/// ViewIcons' click on a profile's banner, on `BaseUserProfileBanner`'s render closures (P.1).
+pub mod banner;
 pub mod behaviour;
 pub mod call_timer;
 /// NoAccidentalCalls: the DM header's call buttons function replaced as a whole (task 2.4.23).
 pub mod calls;
 /// The picture URL hook (task 2.3.8).
 pub mod cdn;
+pub mod character_counter;
 /// Translate's chat bar button over the chat input, drawn with the UI kit (task 2.4.11).
 #[cfg(feature = "dll")]
 pub mod chat_bar;
 /// A click on a `div` of PhoeCord's own (task 2.3.24).
 pub mod click;
 pub mod client_state;
-/// CollapseChannels: the channel column's width function replaced as a whole (task 2.4.23).
-pub mod collapse_channels;
+/// ShikiCodeblocks' colours in the client's own code block (P.9).
+pub mod code_block;
 /// Colours outside the palette: `[remap]` on the client's colour builder (task 3.1.4).
 pub mod colour_remap;
-#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod composer_probe;
+#[cfg(native_hooks)]
 pub mod context_menu;
 pub mod deleted_messages;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -53,72 +100,155 @@ pub mod detour;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod early;
 pub mod element;
+/// Plugins' scripts in the client's embedded web pages, through WebView2.
+#[cfg(feature = "dll")]
+pub mod frame_scripts;
 /// Asking the client for one more frame, for motion (task 2.4.9).
 pub mod frames;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod gateway_frame;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 pub mod gateway_recv;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod gateway_send;
 pub mod gateway_send_text;
+/// The author's name in a message's header, to draw after it (P.10).
+pub mod header_name;
+/// A card shown while the pointer is over a view's element (task P.25).
+pub mod hover_card;
 /// A picture from an `https` URL, built by the client's own functions (task 2.4.12).
 pub mod image;
+/// ImageZoom on the client's own media viewer (task 2.3.18): its zoom read and written.
+pub mod image_zoom;
 /// The UI kit's nodes as the client's elements (task 2.4.9).
 pub mod kit_draw;
+/// Which plugin entries a context menu draws for its message or channel.
+#[cfg(native_hooks)]
+pub mod menu_gate;
+/// What a menu hook shows and where its clicks go, on every target (`context_menu`, `chat_bar`, `shortcut`).
+pub mod menu_sink;
+pub mod radial_status;
+/// SpotifyControls' now-playing card over the account panel (task 2.3.17).
+pub mod spotify_player;
+pub mod status_bubble_probe;
+/// VoiceChatDoubleClick (P.74): a voice channel joins on the second click.
+pub mod voice_join;
 pub use crate::found;
+/// CtrlEnterSend (P.87): Enter and Ctrl+Enter swap in the message box.
+pub mod ctrl_enter;
 /// Env switches to find which half of the settings section a crash needs (task 2.3.24).
 pub mod diag;
+/// Joining the client's dismiss stack, so Escape closes a modal alone (task 2.3.24).
+pub mod dismiss;
 pub mod gateway;
+/// GifPaste: the picker's GIF send is taken.
+pub mod gif_paste;
 pub mod guard;
 pub mod http;
 /// The client's text field on PhoeCord's pages (task 2.3.24).
 pub mod input;
+pub mod input_handler;
+/// ComposerSelect (P.88): Ctrl+Shift+Up/Down extend the selection in the message box, Ctrl+Up/Down
+/// move the caret by paragraph.
+pub mod line_select;
 /// The rail's and the DM list's order, and PinDMs' pin on a DM row (task 2.3.19).
 #[cfg(feature = "dll")]
 pub mod lists;
+/// MessageClickActions' click and Backspace on a message row (task 2.4.18).
+/// MessageLogger's marks pushed by the proxy for the message rows.
+#[cfg(feature = "dll")]
+pub mod logger_marks;
 /// The theme from the client's start (task 2.4.20): a detour on `App::set_global::<ManaTheme>`.
 pub mod mana_theme;
+/// The member list's marks on Discord 2.0.x, whose rows are UI nodes.
+#[cfg(feature = "dll")]
+pub mod member_nodes;
 /// PlatformIndicators on the member list, drawn with the UI kit (task 2.4.9).
 #[cfg(feature = "dll")]
 pub mod member_row;
-/// MessageClickActions' click and Backspace on a message row (task 2.4.18).
+pub mod message_body;
 pub mod message_click;
+pub mod message_command;
 pub mod message_row;
 /// The modals plugins open, over the layer stack (task 2.3.12).
 pub mod modal;
 /// The marks after a name in the member list: ForceOwnerCrown's crown (task 2.3.13).
 #[cfg(feature = "dll")]
 pub mod name_icons;
+/// NoMosaic: a message's media one under another instead of the grid (task 2.4.15).
+pub mod no_mosaic;
+/// The server that is open, read off the server list for the member list's marks.
+pub mod open_server;
 /// The overlay over the whole client, on the view-render wrap (task 2.3.21).
 pub mod overlay;
+pub mod owner_crown;
 /// What stands at a function's entry beside a mod that patched it (task 2.3.24).
 pub mod patched_entry;
+pub mod plain_folder_icon;
+pub mod portable;
 pub mod profile;
+/// A log-only probe of `ProfileView`'s state where the viewed user's offset is not known.
+pub mod profile_probe;
+/// Phoenix's own restart (Ctrl+R) goes through `phoecord launch`, so it keeps PhoeCord.
+#[cfg(windows)]
+pub mod restart;
+/// PermissionsViewer's button beside the client's own role pills, on the roles section's builder
+/// (P.1).
+pub mod role_button;
 /// MessageLogger's and Translate's message row, drawn with the UI kit (task 2.4.9).
 #[cfg(feature = "dll")]
 pub mod row_ui;
 /// PhoeCord's settings pages as the client's elements (task 2.3.24).
 pub mod section_draw;
-#[cfg(all(windows, target_arch = "x86_64"))]
+/// Plugin buttons under Home in the server list (task 2.4.24).
+#[cfg(feature = "dll")]
+pub mod server_list;
+/// MemberCount's online and total counts in the server list's tooltip (task P.81).
+#[cfg(feature = "dll")]
+pub mod server_tooltip;
+#[cfg(native_hooks)]
 pub mod settings_host;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 pub mod settings_page;
 /// PhoeCord's section in the settings sidebar (task 2.3.24).
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 pub mod settings_sidebar;
 /// The settings pane's title for PhoeCord's pages (task 2.3.24).
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 pub mod settings_title;
+/// Plugin keys in the chat, QuickReply's Ctrl+Up and Ctrl+Down (task 2.3.15).
+#[cfg(feature = "dll")]
+pub mod shortcut;
+pub mod skip;
+/// StreamerModeOnStream's switch: the client's own streamer mode setter at the next frame (P.73).
+pub mod streamer_mode;
 /// Layout and colours of a `div` of PhoeCord's own (task 2.3.24).
 pub mod style;
 pub mod switch;
 /// The live theme palette (task 2.3.1): [`theme::write_theme`] writes a loaded theme into it.
 pub mod theme;
+/// Plugin buttons in the title bar, rmcord's first (#541).
+#[cfg(feature = "dll")]
+pub mod title_bar;
 pub mod toolbox;
 /// The 2.4.23 plugins' one-instruction client patches, found structurally (SpotifyTweaks, ...).
 pub mod tweaks;
+/// TypingTweaks' typing line, drawn with the UI kit (task 2.3.15).
+#[cfg(feature = "dll")]
+pub mod typing;
+pub mod typing_row;
+/// CallTimer's time inside the user area's panel stack, on the stack's own `Div` (Sunbird's way).
+pub mod user_stack;
+pub mod view_layout;
 pub mod view_wrap;
+/// UserVoiceShow's speaker icon on the DM list (task P.82).
+#[cfg(feature = "dll")]
+pub mod voice_dm;
+/// UserVoiceShow's speaker icon on the member list (task 2.4.27).
+#[cfg(feature = "dll")]
+pub mod voice_row;
+/// CallTimer's hover card on a voice user's row (task P.25).
+pub mod voice_user_card;
 #[cfg(windows)]
 pub mod volume;
 

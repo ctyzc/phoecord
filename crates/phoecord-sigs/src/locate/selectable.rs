@@ -7,6 +7,8 @@
 //! and region come from `mana-gpui/src/components/selectable.rs`. x86-64 only:
 //! the layouts are read off `movups` copies [`Op`] does not decode.
 
+use std::collections::HashMap;
+
 use iced_x86::{
     Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
@@ -54,8 +56,19 @@ pub struct ScopeLayout {
     pub child: usize,
     /// Both `Rc`s of the handle, each holding a strong count of its own.
     pub handle: usize,
+    /// The handle's bytes: two `Rc`s (0x10) up to 2.0.3, three (0x18) on
+    /// 2.0.101321, whose scope also starts with a tag of 1.
+    #[serde(default = "two_rcs")]
+    pub handle_len: usize,
     /// A `u64` naming the scope among its siblings, like a message id.
     pub key: usize,
+}
+
+/// The handle's bytes on 2.0.101321 and later.
+const THREE_RCS: usize = 0x18;
+
+const fn two_rcs() -> usize {
+    0x10
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -296,6 +309,24 @@ fn text_layout(ix: &Index<'_>, into_any: &Func<'_>) -> Found<TextLayout> {
             )
         })
         .collect::<Vec<_>>();
+    if layouts.is_empty() {
+        // Builds that inline `new` into its callers build the text in their frames.
+        layouts = parents
+            .iter()
+            .chain(grandparents.iter())
+            .flat_map(|func| inline_layouts(ix, func))
+            .map(|layout| {
+                (
+                    layout.size,
+                    layout.key_tag,
+                    layout.key,
+                    layout.highlights,
+                    layout.text,
+                    layout.caller,
+                )
+            })
+            .collect();
+    }
     layouts.sort_unstable();
     layouts.dedup();
     let [(size, key_tag, key, highlights, text, caller)] = layouts[..] else {
@@ -354,8 +385,20 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
             _ => {}
         }
     }
+    layout_of(stored, &dangling, &zeroed, text)
+}
+
+/// A `SelectableText`'s layout from the stores that build it: the two stores of
+/// the caller (the key and the caller field), the one dangling pointer of the
+/// empty highlights `Vec`, the zeroed words, and where the text goes.
+fn layout_of(
+    mut stored: Vec<isize>,
+    dangling: &[isize],
+    zeroed: &[isize],
+    text: Option<isize>,
+) -> Option<TextLayout> {
     stored.sort_unstable();
-    let (&[key, caller], &[pointer]) = (stored.as_slice(), dangling.as_slice()) else {
+    let (&[key, caller], &[pointer]) = (stored.as_slice(), dangling) else {
         return None;
     };
     let highlights = pointer - 8;
@@ -373,6 +416,75 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
         text: field(text?)?,
         caller: field(caller)?,
     })
+}
+
+/// The stores that build one `SelectableText`, per stack address it starts at.
+#[derive(Default)]
+struct Built {
+    stored: Vec<isize>,
+    dangling: Vec<isize>,
+    zeroed: Vec<isize>,
+    written: Vec<isize>,
+}
+
+/// `new` inlined into a caller, which builds the text in its own frame: the
+/// same stores as `new_layout` through a stack address instead of `out`, a
+/// zero kept in a register as often as an immediate, and the text copied in
+/// right after the highlights `Vec` (`cap`, `ptr`, `len`) instead of converted
+/// in place.
+fn inline_layouts(ix: &Index<'_>, func: &Func<'_>) -> Vec<TextLayout> {
+    const VEC: isize = 0x18;
+    let mut frames = HashMap::<isize, Built>::new();
+    flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+        let frame = |base: Reg| match regs[usize::from(base)] {
+            Val::Stack(at) => Some(at),
+            _ => None,
+        };
+        for access in accesses(ix, step).into_iter().filter(|access| access.write) {
+            if let Some(at) = frame(access.base) {
+                frames.entry(at).or_default().written.push(access.offset);
+            }
+        }
+        for (base, offset) in zeroes(ix, step) {
+            if let Some(at) = frame(base) {
+                frames.entry(at).or_default().zeroed.push(offset);
+            }
+        }
+        let Op::Store {
+            value,
+            base,
+            offset,
+            size: 8,
+        } = step.op
+        else {
+            return;
+        };
+        let Some(at) = frame(base) else {
+            return;
+        };
+        let built = frames.entry(at).or_default();
+        match value {
+            Value::Imm(8) => built.dangling.push(offset),
+            Value::Imm(0) => built.zeroed.push(offset),
+            Value::Reg(reg) => match regs[usize::from(reg)] {
+                Val::Imm(0) => built.zeroed.push(offset),
+                Val::Addr(at) if ix.location_at(at).is_some() => built.stored.push(offset),
+                _ => {}
+            },
+            Value::Imm(_) => {}
+        }
+    });
+    frames
+        .into_values()
+        .filter_map(|built| {
+            let text = built
+                .dangling
+                .first()
+                .map(|pointer| pointer - 8 + VEC)
+                .filter(|text| built.written.contains(text));
+            layout_of(built.stored, &built.dangling, &built.zeroed, text)
+        })
+        .collect()
 }
 
 /// `and qword ptr [base + offset], 0`, which zeroes a field as `mov` does.
@@ -407,7 +519,9 @@ fn zeroes(ix: &Index<'_>, step: &Step) -> impl Iterator<Item = (Reg, isize)> {
 /// The handle's constructor: three allocations of alignment 8 from one
 /// allocator, two `Rc`s and a box, in or calling into
 /// `components/selectable.rs`. Linux builds move its borrow check, the only
-/// panic, into a function of its own.
+/// panic, into a function of its own, and 100825 builds the first `Rc` in a
+/// helper taking no arguments. Helpers count only when no function makes all
+/// three itself, since on Windows 2498 twelve reach three through one.
 fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
     const ALLOCATIONS: usize = 3;
     const LONGEST: usize = 0x400;
@@ -416,18 +530,47 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
     near.extend(source);
     near.sort_unstable_by_key(|func| func.start);
     near.dedup_by_key(|func| func.start);
-    let found = near
+    near.retain(|func| func.size() <= LONGEST);
+    let with_helpers = |func: &Func<'_>| {
+        let mut targets = allocation_targets(ix, func);
+        let mut helpers = func.calls();
+        helpers.sort_unstable();
+        helpers.dedup();
+        for start in helpers {
+            if let Some(helper) = ix
+                .function(start)
+                .filter(|helper| helper.start == start && helper.size() <= LONGEST)
+                && super::header::takes_nothing(ix, start)
+            {
+                targets.extend(allocation_targets(ix, &helper));
+            }
+        }
+        most_often(targets)
+    };
+    let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
         .into_iter()
-        .filter(|func| func.size() <= LONGEST && allocations(ix, func) == ALLOCATIONS)
-        .collect::<Vec<Func<'ix>>>();
+        .partition(|func| allocations(ix, func) == ALLOCATIONS);
+    let found = if own.is_empty() {
+        rest.into_iter()
+            .filter(|func| with_helpers(func) == ALLOCATIONS)
+            .collect::<Vec<Func<'ix>>>()
+    } else {
+        own
+    };
     crate::one("selection handle constructor", &found)
 }
 
 /// How many times `func` calls one allocator with an immediate size and
 /// alignment 8: the handle allocates its two `Rc`s and a box.
 pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
+    most_often(allocation_targets(ix, func))
+}
+
+/// The allocator each of `func`'s allocations with an immediate size and
+/// alignment 8 calls.
+fn allocation_targets(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
     let (Some(size), Some(align)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-        return 0;
+        return Vec::new();
     };
     let mut targets = Vec::new();
     flow::walk(ix.isa, &func.steps(), |_, step, regs| {
@@ -438,6 +581,11 @@ pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
             targets.push(target);
         }
     });
+    targets
+}
+
+/// How many times the most frequent of `targets` appears.
+fn most_often(mut targets: Vec<usize>) -> usize {
     targets.sort_unstable();
     targets
         .chunk_by(|a, b| a == b)
@@ -447,7 +595,8 @@ pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
 }
 
 /// Whether `func` clones the pair of `Rc`s its second argument points at,
-/// itself or through a call taking the pair first.
+/// itself or through a call taking the pair first, or second behind an out
+/// pointer (2.0.101321's clone writes the copy into its first argument).
 fn clones_pair(ix: &Index<'_>, func: &Func<'_>) -> bool {
     let (Some(pair), Some(first)) = (ix.isa.arg(1), ix.isa.arg(0)) else {
         return false;
@@ -459,11 +608,13 @@ fn clones_pair(ix: &Index<'_>, func: &Func<'_>) -> bool {
             let Op::Call(target) = step.op else {
                 return false;
             };
-            mask & 1 << first != 0
-                && ix.func(target).is_ok_and(|callee| {
-                    let steps = callee.steps();
-                    clones_from(ix, &steps, &holders(ix.isa, &steps, first))
-                })
+            [first, pair].into_iter().any(|arg| {
+                mask & 1 << arg != 0
+                    && ix.func(target).is_ok_and(|callee| {
+                        let steps = callee.steps();
+                        clones_from(ix, &steps, &holders(ix.isa, &steps, arg))
+                    })
+            })
         })
 }
 
@@ -728,8 +879,56 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
     let [key] = of(Field::Key, 0)[..] else {
         return Err(fail());
     };
-    let [handle, second] = of(Field::Other, 8)[..] else {
-        return Err(fail());
+    if let Some((from, handle_len)) = out_clone(ix, scope_new) {
+        // 2.0.101321 clones the handle through an out pointer into the frame,
+        // so its words are no stores of the constructor's own.
+        let handle = stores
+            .iter()
+            .find_map(|store| match store.source {
+                Source::Frame(start)
+                    if start <= from && from < start + store.size.cast_signed() =>
+                {
+                    Some(store.at + (from - start).cast_unsigned())
+                }
+                _ => None,
+            })
+            .ok_or_else(fail)?;
+        let outside = |field: &&ScopeField| {
+            field.at + field.size <= handle || field.at >= handle + handle_len
+        };
+        let called = fields
+            .iter()
+            .filter(outside)
+            .filter(|field| field.kind == Field::Called)
+            .collect::<Vec<_>>();
+        let child = called.first().ok_or_else(fail)?.at;
+        let joined = called
+            .windows(2)
+            .all(|pair| pair[0].at + pair[0].size == pair[1].at);
+        let span = called.iter().map(|field| field.size).sum::<usize>();
+        if !joined || span != layout::ANY_ELEMENT || of(Field::Key, 8) != [key] {
+            return Err(fail());
+        }
+        return Ok(ScopeLayout {
+            size: end,
+            child,
+            handle,
+            handle_len,
+            key,
+        });
+    }
+    // Two `Rc`s, or a tag then three when the clone is inlined as plain stores
+    // (2.0.101441), as 2.0.101321's out-pointer clone is not.
+    let mut words = of(Field::Other, 8);
+    words.sort_unstable();
+    let (handle, handle_len) = match words[..] {
+        [handle, second] if second == handle + 8 => (handle, two_rcs()),
+        [tag, handle, second, third]
+            if handle == tag + 8 && second == handle + 8 && third == second + 8 =>
+        {
+            (handle, THREE_RCS)
+        }
+        _ => return Err(fail()),
     };
     let child = *of(Field::Called, 0).first().ok_or_else(fail)?;
     let called = fields.iter().filter(|field| field.kind == Field::Called);
@@ -742,8 +941,7 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
     if !joined
         || span != layout::ANY_ELEMENT
         || of(Field::Key, 8) != [key]
-        || second != handle + 8
-        || of(Field::Other, 0).len() != 2
+        || of(Field::Other, 0).len() != words.len()
     {
         return Err(fail());
     }
@@ -751,8 +949,53 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
         size: end,
         child,
         handle,
+        handle_len,
         key,
     })
+}
+
+/// `(frame slot, length)` of the handle when the scope constructor clones it
+/// through a call that takes a frame address first and the handle second,
+/// and writes its words into the first (2.0.101321).
+fn out_clone(ix: &Index<'_>, scope_new: &Func<'_>) -> Option<(isize, usize)> {
+    let (out, pair) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+    let steps = scope_new.steps();
+    let pairs = holders(ix.isa, &steps, pair);
+    let mut found = None;
+    flow::walk(ix.isa, &steps, |index, step, regs| {
+        let Op::Call(target) = step.op else {
+            return;
+        };
+        let Val::Stack(at) = regs[usize::from(out)] else {
+            return;
+        };
+        if found.is_some() || pairs[index] & 1 << pair == 0 {
+            return;
+        }
+        let Ok(callee) = ix.func(target) else {
+            return;
+        };
+        let callee_steps = callee.steps();
+        if !clones_from(ix, &callee_steps, &holders(ix.isa, &callee_steps, pair)) {
+            return;
+        }
+        let outs = holders(ix.isa, &callee_steps, out);
+        let len = callee_steps
+            .iter()
+            .zip(&outs)
+            .filter_map(|(step, mask)| match step.op {
+                Op::Store {
+                    base,
+                    offset,
+                    size: 8,
+                    ..
+                } if mask & 1 << base != 0 => usize::try_from(offset).ok().map(|at| at + 8),
+                _ => None,
+            })
+            .max();
+        found = len.map(|len| (at, len));
+    });
+    found
 }
 
 /// The call each caller of the scope constructor makes next with the scope

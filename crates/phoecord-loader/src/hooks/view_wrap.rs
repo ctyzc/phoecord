@@ -90,6 +90,11 @@ impl ViewHooks {
         self.list.is_empty()
     }
 
+    /// Drops the callbacks of the views `skip` names.
+    pub fn skip(&mut self, skip: impl Fn(View) -> bool) {
+        self.list.retain(|(view, _)| !skip(*view));
+    }
+
     /// The views with a callback, each once, in the order first added.
     pub fn views(&self) -> Vec<View> {
         let mut views = Vec::new();
@@ -102,10 +107,10 @@ impl ViewHooks {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub use install::{Render, prepare};
+#[cfg(native_hooks)]
+pub use install::{Render, prepare, set_args};
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 mod install {
     use super::{RenderCall, ViewHook, ViewHooks};
     use crate::found::View;
@@ -115,8 +120,44 @@ mod install {
     use std::sync::{Arc, OnceLock};
 
     /// Windows x64: a view's `render(out, self, window, cx)`, which returns what the client's
-    /// function leaves in `rax` (its `out`).
-    pub type Render = unsafe extern "C-unwind" fn(usize, usize, usize, usize) -> usize;
+    /// function leaves in `rax` (its `out`), and a fifth and sixth argument on the stack for a
+    /// hooked function that takes them (the roles section's builder, P.1; the chat input's
+    /// button row, whose window and context are its fifth and sixth).
+    ///
+    /// Every detour takes and passes on eleven: under the Windows x64 convention the words past
+    /// the fourth are the caller's stack words past the four home slots, which are there whether
+    /// or not the caller meant them, and a render of four arguments never reads them. Eleven is
+    /// Sunbird's `MessageRow::render` (2.0.x), whose window and app are its tenth and eleventh
+    /// ([`set_args`]); Sunbird hooks it with the same eleven words.
+    pub type Render = unsafe extern "C-unwind" fn(
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> usize;
+
+    /// Which arguments of a view's render are the window and the app, by slot: `window | cx << 8`,
+    /// 0 for the usual third and fourth.
+    static ARGS: [AtomicUsize; SLOTS_LEN] = [const { AtomicUsize::new(0) }; SLOTS_LEN];
+
+    /// Says that `view`'s render takes the window and the app as its arguments `window` and `cx`
+    /// (counted from 0, the output first), as Sunbird's `MessageRow::render` does. Call before
+    /// [`prepare`].
+    pub fn set_args(view: View, window: usize, cx: usize) {
+        if let Some(index) = View::ALL.iter().position(|v| *v == view)
+            && window < 11
+            && cx < 11
+        {
+            ARGS[index].store(window | cx << 8, Ordering::Release);
+        }
+    }
 
     struct Wrap {
         view: View,
@@ -147,7 +188,7 @@ mod install {
     }
 
     /// Room for every [`View`]; a view's slot is its place in [`View::ALL`].
-    const SLOTS_LEN: usize = 32;
+    const SLOTS_LEN: usize = 40;
     const _: () = assert!(View::ALL.len() <= SLOTS_LEN);
 
     static SLOTS: [Slot; SLOTS_LEN] = [const {
@@ -164,6 +205,7 @@ mod install {
     /// One detour per slot: a render's arguments do not say which view it is.
     static ENTRIES: [Render; SLOTS_LEN] = entries!(
         0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+        32 33 34 35 36 37 38 39
     );
 
     /// The detour of the view in slot `SLOT`: the callbacks around the original render. The
@@ -172,12 +214,25 @@ mod install {
     ///
     /// # Safety
     /// Called only as the replacement of the render [`prepare`] put in that slot.
+    #[allow(clippy::too_many_arguments)]
     unsafe extern "C-unwind" fn entry<const SLOT: usize>(
         out: usize,
         state: usize,
-        window: usize,
-        cx: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+        a7: usize,
+        a8: usize,
+        a9: usize,
+        a10: usize,
     ) -> usize {
+        let all = [out, state, a2, a3, a4, a5, a6, a7, a8, a9, a10];
+        let (window, cx) = match ARGS[SLOT].load(Ordering::Acquire) {
+            0 => (a2, a3),
+            packed => (all[packed & 0xff], all[(packed >> 8) & 0xff]),
+        };
         let slot = &SLOTS[SLOT];
         // SAFETY: `prepare` stored the trampoline of this slot's target before the detour could
         // be installed; it has the target's signature.
@@ -195,7 +250,7 @@ mod install {
             wrap.run(call, |hook, call| hook.before(call));
         }
         // SAFETY: the client's own call, with the arguments it made it with.
-        let ret = unsafe { original(out, state, window, cx) };
+        let ret = unsafe { original(out, state, a2, a3, a4, a5, a6, a7, a8, a9, a10) };
         if let (Some(wrap), Some(call)) = (wrap, &call) {
             wrap.run(call, |hook, call| hook.after(call));
         }
@@ -252,13 +307,25 @@ mod install {
         if slot.wrap.get().is_some() {
             return Err("the render is already wrapped".into());
         }
+        // macOS (P.89): a render returns through `x8`; a stub hands the call to the entry with the
+        // slot first, and the original is called back through a thunk that moves it to `x8`.
+        // Seven register arguments reach the entry, the slot among them.
+        #[cfg(target_os = "macos")]
+        let entry = crate::macos::call::sret_entry(ENTRIES[index] as *const () as usize)
+            .map_err(|e| format!("{e:?}"))?;
+        #[cfg(not(target_os = "macos"))]
+        let entry = ENTRIES[index] as *const () as usize;
         // SAFETY: forwarded from the caller's contract; the entry has the target's signature and
         // calls the original with the same arguments.
-        let hook = unsafe { set.add(target as *const (), ENTRIES[index] as *const ()) }
+        let hook = unsafe { set.add(target as *const (), entry as *const ()) }
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let original = crate::macos::call::sret_thunk(hook.original() as usize)
+            .map_err(|e| format!("{e:?}"))?;
+        #[cfg(not(target_os = "macos"))]
+        let original = hook.original() as usize;
         // Both stored before the set is installed, so the entry never runs without them.
-        slot.original
-            .store(hook.original() as usize, Ordering::Release);
+        slot.original.store(original, Ordering::Release);
         slot.wrap
             .set(Wrap {
                 view,
@@ -289,7 +356,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[cfg(all(test, native_hooks))]
 mod detour_tests {
     use super::*;
     use crate::hook::HookSet;
@@ -354,35 +421,164 @@ mod detour_tests {
     }
 
     // Stand-ins with a render's ABI: they write their output and return its address.
+    #[cfg(not(target_os = "macos"))]
     macro_rules! stand_in {
         ($name:ident, $base:literal) => {
             #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
             unsafe extern "C-unwind" fn $name(
                 out: usize,
                 state: usize,
                 window: usize,
                 cx: usize,
+                fifth: usize,
+                sixth: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
             ) -> usize {
                 // SAFETY: the test passes a valid buffer.
-                unsafe { (out as *mut usize).write(black_box($base + state + window + cx)) };
+                unsafe {
+                    (out as *mut usize)
+                        .write(black_box($base + state + window + cx + fifth + 100 * sixth))
+                };
                 out
             }
         };
     }
+    /// arm64 (macOS): a render returns its value through `x8`. The stand-in is a real one, kept
+    /// as a [`Render`] for the tests' sake; [`render`] calls it through a thunk.
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct Out([usize; 3]);
+
+    #[cfg(target_os = "macos")]
+    macro_rules! stand_in {
+        ($name:ident, $base:literal) => {
+            #[allow(non_upper_case_globals)]
+            const $name: Render = {
+                #[inline(never)]
+                extern "C-unwind" fn real(
+                    state: usize,
+                    window: usize,
+                    cx: usize,
+                    fifth: usize,
+                    sixth: usize,
+                ) -> Out {
+                    Out([
+                        black_box($base + state + window + cx + fifth + 100 * sixth),
+                        0,
+                        0,
+                    ])
+                }
+                // SAFETY: only an address is kept; `render` calls it with its own ABI.
+                unsafe {
+                    std::mem::transmute::<
+                        extern "C-unwind" fn(usize, usize, usize, usize, usize) -> Out,
+                        Render,
+                    >(real)
+                }
+            };
+        };
+    }
+
+    /// How the tests call a render: the x86-64 shape the detour's entry takes.
+    #[cfg(target_os = "macos")]
+    fn shaped(render: Render) -> Render {
+        // SAFETY: a thunk taking the x86-64 shape of `render`.
+        unsafe { std::mem::transmute(crate::macos::call::x86_shaped(render as usize)) }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn shaped(render: Render) -> Render {
+        render
+    }
+
     stand_in!(composer, 1000);
     stand_in!(panel, 2000);
     stand_in!(viewer, 3000);
+    #[cfg(target_arch = "x86_64")]
     stand_in!(tile, 4000);
+
+    /// Sunbird's `MessageRow::render` shape: eleven words, the window and the app the last two
+    /// (x86-64: arm64 passes the last ones on the stack, which the arm64 entry does not reach).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "C-unwind" fn wide(
+        out: usize,
+        state: usize,
+        a2: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        window: usize,
+        cx: usize,
+    ) -> usize {
+        // SAFETY: the test passes a valid buffer.
+        unsafe { (out as *mut usize).write(black_box(5000 + state + a2 + window * 10 + cx * 100)) };
+        out
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn a_render_with_eleven_arguments_gets_them_all_and_names_its_window_and_app() {
+        let journal = Journal::default();
+        let mut hooks = ViewHooks::new();
+        hooks.add(View::ServerTooltip, Recorder::new("w", &journal));
+        set_args(View::ServerTooltip, 9, 10);
+        let mut set = HookSet::new();
+        // SAFETY: the target is a function of this test with the wide render's ABI.
+        let results = unsafe {
+            prepare(
+                &mut set,
+                hooks,
+                |_| Ok(wide as Render as usize),
+                &logger(&journal),
+            )
+        };
+        assert_eq!(results, [(View::ServerTooltip, Ok(()))]);
+        set.install_all().unwrap();
+        let mut out = 0usize;
+        let at = &raw mut out as usize;
+        // SAFETY: `out` is a valid buffer.
+        unsafe { black_box(wide as Render)(at, 1, 2, 0, 0, 0, 0, 0, 0, 7, 8) };
+        assert_eq!(out, 5000 + 1 + 2 + 70 + 800);
+        assert_eq!(
+            take(&journal),
+            [
+                "w before ServerTooltip",
+                "w after out=5873 state=1 window=7 cx=8",
+            ]
+        );
+        set.uninstall_all().unwrap();
+    }
 
     /// Calls `render` and returns what it wrote; it must return its output's address.
     fn render(render: Render) -> usize {
-        let mut out = 0usize;
+        // Room for an arm64 stand-in's whole value; the first word is what it wrote.
+        let mut out = [0usize; 4];
         let at = &raw mut out as usize;
         // The second argument is the view, the third the window.
         // SAFETY: `out` is a valid buffer for every stand-in.
-        let back = unsafe { black_box(render)(at, 1, 2, 3) };
+        let back = unsafe { black_box(shaped(render))(at, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0) };
         assert_eq!(back, at);
-        out
+        out[0]
+    }
+
+    /// As [`render`], with a fifth and a sixth argument.
+    fn render_with(render: Render, fifth: usize, sixth: usize) -> usize {
+        // Room for an arm64 stand-in's whole value; the first word is what it wrote.
+        let mut out = [0usize; 4];
+        let at = &raw mut out as usize;
+        // SAFETY: `out` is a valid buffer for every stand-in.
+        unsafe { black_box(shaped(render))(at, 1, 2, 3, fifth, sixth, 0, 0, 0, 0, 0) };
+        out[0]
     }
 
     #[test]
@@ -413,6 +609,9 @@ mod detour_tests {
                 "b after out=1006 state=1 window=2 cx=3",
             ]
         );
+        // The fifth and sixth arguments (on the stack) reach the original through the detour.
+        assert_eq!(render_with(composer, 40, 5), 1546);
+        take(&journal);
         set.uninstall_all().unwrap();
         assert_eq!(render(composer), 1006);
         assert!(take(&journal).is_empty());
@@ -461,7 +660,9 @@ mod detour_tests {
         set.uninstall_all().unwrap();
     }
 
+    /// x86-64: retour refuses a target that is not code; the arm64 detour takes any whole words.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn a_miss_or_a_refused_target_turns_off_only_its_view() {
         // Not code: retour refuses it.
         static NOT_CODE: [u8; 64] = [0; 64];

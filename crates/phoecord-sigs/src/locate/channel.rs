@@ -25,6 +25,8 @@ const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
 /// The most bytes the width getter and the two small functions calling it
 /// take. The getter's third caller, which saves the width, takes 160 or more.
 const SMALL: usize = 0x60;
+/// The most bytes a width getter takes with the state read inlined into it.
+const INLINE_READ: usize = 0xc0;
 /// How far past the call answering whether an overlay covers the workspace
 /// `Workspace::render` loads the resize handle's id, or calls the helper that
 /// does.
@@ -62,7 +64,8 @@ pub enum HandleGate {
     /// alone.
     Call { covered: usize, site: usize },
     /// The flag byte the render reads at entry and tests after the publish,
-    /// where arm64 builds inline `covered`: its load becomes `mov wN, #1`.
+    /// where builds inline `covered`: on arm64 its load becomes `mov wN, #1`,
+    /// on x86 the test compares it with 2 so its branch takes the covered path.
     Field(CodePatch),
 }
 
@@ -91,8 +94,18 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
          func.size() <= SMALL
             && matches!(flat_calls(func)[..], [(_, read)] if reads.iter().any(|it| it.start == read))
             && straight(func)
+            && has_small_caller(func)
       })
       .collect::<Vec<_>>();
+    if widths.is_empty() {
+        // The read inlined into the getter: the function naming the type is
+        // the getter itself, a little over the size of the stub it replaces.
+        widths = named
+            .iter()
+            .filter(|func| func.size() <= INLINE_READ && has_small_caller(func))
+            .copied()
+            .collect();
+    }
     widths.sort_unstable_by_key(|func| func.start);
     widths.dedup_by_key(|func| func.start);
     let width = one("sidebar width getter", &widths)?;
@@ -138,6 +151,13 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
     })
 }
 
+/// Whether a small function calls `func`: the width getter's callers are the
+/// column and the publish, and a getter nobody small calls is something else
+/// reading the same state.
+fn has_small_caller(func: &Func<'_>) -> bool {
+    func.callers().iter().any(|caller| caller.size() <= SMALL)
+}
+
 /// Whether `func` runs to its one `ret` without branching, as the width
 /// getter does. A sibling reading the same state branches on its variant.
 fn straight(func: &Func<'_>) -> bool {
@@ -148,22 +168,27 @@ fn straight(func: &Func<'_>) -> bool {
             .any(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_)))
 }
 
-/// Whether `func`'s first call past `width` gets a stack slot in `arg`.
+/// Whether a call in `func` past `width` gets a stack slot in `arg` (the third
+/// argument) or, once something else is called after the width, in any
+/// argument register: later builds call a helper with the `&App` first.
 fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool {
     let steps = func.flat_steps();
     let mut past_width = false;
-    let mut passes = None;
+    let mut passes = false;
     flow::walk(ix.isa, &steps, |_, step, regs| {
         let Op::Call(callee) = step.op else {
             return;
         };
         if callee == width {
             past_width = true;
-        } else if past_width && passes.is_none() {
-            passes = Some(matches!(regs[usize::from(arg)], Val::Stack(_)));
+        } else if past_width {
+            passes |= matches!(regs[usize::from(arg)], Val::Stack(_))
+                || (0..4)
+                    .filter_map(|n| ix.isa.arg(n))
+                    .any(|reg| matches!(regs[usize::from(reg)], Val::Stack(_)));
         }
     });
-    passes == Some(true)
+    passes
 }
 
 /// The call after `publish`'s in `Workspace::render`, the function loading the
@@ -171,11 +196,18 @@ fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool
 /// `sidebar_resize` helper that `Workspace::render` alone calls there), and
 /// its site.
 fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
+    // Later builds inline `publish` into the render, so its last call, the
+    // hand-off to the other views, stands for it there.
+    let handoff = ix.func(publish)?.calls().last().copied();
+    let publishes_in = |func: &Func<'_>| {
+        let calls = func.calls();
+        calls.contains(&publish) || handoff.is_some_and(|last| calls.contains(&last))
+    };
     let (mut load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
     let mut render = ix
         .function(load)
         .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
-    if !render.calls().contains(&publish)
+    if !publishes_in(&render)
         && let [site] = ix.call_sites(render.start)[..]
     {
         load = site;
@@ -194,10 +226,12 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
     let after = calls
         .iter()
         .position(|&(_, callee)| callee == publish)
+        .or_else(|| {
+            let last = handoff?;
+            calls.iter().position(|&(_, callee)| callee == last)
+        })
         .ok_or_else(|| format!("{render:?} loads the sidebar handle id but never publishes"))?;
-    if !matches!(ix.isa, Isa::X86_64 { .. })
-        && let Some(patch) = field_gate(ix, &steps, calls[after].0)
-    {
+    if let Some(patch) = field_gate(ix, &steps, calls[after].0) {
         return patch.map(HandleGate::Field);
     }
     let &(site, covered) = calls
@@ -230,14 +264,25 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
 /// render loaded from its state. `None` when the render tests no slot there.
 ///
 /// Windows frames over a page address their slots through a register set once
-/// to `sp` past `__chkstk`, which only the epilogue restores.
+/// to `sp` past `__chkstk` (`lea rbp, [rsp + n]` on x86), which only the
+/// epilogue restores.
+///
+/// x86 builds from 2498 inline the gate too, and the call after the publish
+/// builds the handle instead (2.0.100825 passes it the handle's slot), so a
+/// hook there would skip filling that slot. x86 patches the test's
+/// immediate, which leaves the render's other reads of the flag alone.
 fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found<CodePatch>> {
     let sp = ix.isa.sp();
-    let restores = |step: &Step| matches!(step.op, Op::Load { base, .. } | Op::LoadPair { base, .. } if base == sp);
+    let x86 = matches!(ix.isa, Isa::X86_64 { .. });
+    let restores = |step: &Step| {
+        matches!(step.op, Op::Load { base, .. } | Op::LoadPair { base, .. } if base == sp)
+            || matches!(step.native, Native::X86(Mnemonic::Pop))
+    };
     let frame = steps
         .iter()
         .find_map(|step| match step.op {
             Op::Move { dst, src } if src == sp => Some(dst),
+            Op::Offset { reg, base, .. } if x86 && base == sp => Some(reg),
             _ => None,
         })
         .filter(|&reg| {
@@ -260,15 +305,24 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
         .iter()
         .enumerate()
         .find_map(|(at, step)| match step.op {
-            Op::Load { base, offset, .. } if in_frame(base) => Some((at, offset)),
+            Op::Load { base, offset, .. } if !x86 && in_frame(base) => Some((at, offset)),
+            Op::CmpMem {
+                base,
+                offset,
+                size: 1,
+                value: 0,
+            } if x86 && in_frame(base) => Some((at, offset)),
             _ => None,
         })?;
-    if !window[at + 1..]
-        .iter()
-        .any(|step| matches!(step.op, Op::Branch(_)))
-    {
-        return None;
-    }
+    let branch = if x86 {
+        window
+            .get(at + 1)
+            .filter(|step| matches!(step.op, Op::Branch(_)))?
+    } else {
+        window[at + 1..]
+            .iter()
+            .find(|step| matches!(step.op, Op::Branch(_)))?
+    };
     let stores = steps
         .iter()
         .enumerate()
@@ -305,9 +359,40 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
             store.at
         )));
     };
+    if x86 {
+        return Some(covered_compare(ix, window[at], branch));
+    }
     // `mov wN, #1`.
     let set = 0x5280_0020 | u32::from(held);
     Some(CodePatch::at(ix, load.at, &set.to_le_bytes()))
+}
+
+/// Sends the x86 test `cmp byte [flag], 0` and its branch down the covered
+/// path by comparing the flag with 2, which a bool never holds: ZF stays
+/// clear, so a `je` (taken while the flag is clear) never jumps and a `jne`
+/// always does. One byte is written whole wherever it sits, while 2498's
+/// Windows `je` ends a word and so can't be rewritten at once.
+fn covered_compare(ix: &Index<'_>, compare: &Step, branch: &Step) -> Found<CodePatch> {
+    if !matches!(branch.native, Native::X86(Mnemonic::Je | Mnemonic::Jne)) {
+        return Err(format!(
+            "the sidebar handle flag's branch {:#x} is no je or jne",
+            branch.at
+        ));
+    }
+    let len = usize::from(compare.len);
+    let bytes = ix
+        .image
+        .read(compare.at, len)
+        .ok_or_else(|| format!("{:#x} is unmapped", compare.at))?;
+    // `80 /7 ib` behind an optional REX, with the immediate last.
+    let opcode = bytes.iter().find(|&&byte| byte & 0xF0 != 0x40);
+    if opcode != Some(&0x80) || bytes.last() != Some(&0) {
+        return Err(format!(
+            "the sidebar handle flag's test {:#x} is no cmp byte with an immediate 0",
+            compare.at
+        ));
+    }
+    CodePatch::at(ix, compare.at + len - 1, &[2])
 }
 
 /// The channel header toolbar's member list button, which plugin header
@@ -570,6 +655,18 @@ pub struct ChannelRow {
     /// Where the row keeps its `window` and `cx`, when its prologue spills
     /// them as decoded.
     pub args: Option<RenderArgs>,
+    /// Where the row sets the item's start slot, which holds the channel's
+    /// type icon, when found. Win64 only.
+    pub start: Option<StartSlot>,
+}
+
+/// The row's call to the `ListItem` setter that stores the start slot,
+/// `(sret, item, &element) -> ListItem` like the label's, after the label.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StartSlot {
+    pub site: usize,
+    /// The slot's `AnyElement` in the list item the setter returns.
+    pub slot: usize,
 }
 
 /// Where the row's prologue spills `RenderOnce::render(self, window, cx)`'s
@@ -672,6 +769,7 @@ fn frame_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
         name: usize::try_from(name).map_err(|_| "the name sits below the frame")?,
         label,
         args: render_args(ix, &steps, call_at),
+        start: start_slot_call(ix, &steps, call_at, setter, label).ok(),
     })
 }
 
@@ -783,6 +881,7 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
         name: from_sp(name).ok_or("the name sits below the stack pointer")?,
         label,
         args,
+        start: None,
     })
 }
 
@@ -924,12 +1023,13 @@ fn label_call(
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| format!("the label call at {:#x} passes no frame slots", call.at))?;
-    // The name element is built by the first call after its id, into the slot
-    // the setter is handed.
+    // The name element is built by a call after its id, into the slot the
+    // setter is handed. Before 2.0.3 it is the first call after the id; 2.0.3
+    // builds it elsewhere first and may wrap it into that slot.
+    let first = ix.isa.arg(0).ok_or("no first argument register")?;
     let built = (stored_at + 1..call_at)
-        .find(|&at| flow::calls(&steps[at]))
-        .and_then(|at| frame_arg(ix, steps, at, ix.isa.arg(0)?));
-    if built != Some(args[2]) {
+        .any(|at| flow::calls(&steps[at]) && frame_arg(ix, steps, at, first) == Some(args[2]));
+    if !built {
         return Err(format!(
             "the label call at {:#x} is not handed the name",
             call.at
@@ -1025,6 +1125,20 @@ fn label_slot(ix: &Index<'_>, setter: usize) -> Option<usize> {
     if ix.isa != (Isa::X86_64 { win64: true }) {
         return item_field(ix, &func);
     }
+    win64_field(ix, &func).map(|setter| setter.field)
+}
+
+/// The field a Win64 `ListItem` setter stores in, and the function it drops
+/// the field's old value with where it calls one.
+struct SetterField {
+    field: usize,
+    drop: Option<usize>,
+}
+
+/// A Win64 `ListItem` setter's field: a function that saves the item it
+/// gets, takes the address of one field of it, drops what the field held,
+/// and returns the `sret` it was handed.
+fn win64_field(ix: &Index<'_>, func: &Func<'_>) -> Option<SetterField> {
     let steps = func.steps();
     if !returns_sret(ix, &steps) {
         return None;
@@ -1045,12 +1159,13 @@ fn label_slot(ix: &Index<'_>, setter: usize) -> Option<usize> {
     let (base, offset) = one("saved list item", &saves).ok()?;
     let mut fields = steps
         .windows(2)
-        .filter_map(|pair| match (pair[0].op, pair[1].op) {
+        .enumerate()
+        .filter_map(|(at, pair)| match (pair[0].op, pair[1].op) {
             (
                 Op::Load {
                     reg,
                     base: from,
-                    offset: at,
+                    offset: slot,
                     size: 8,
                 },
                 Op::Offset {
@@ -1058,12 +1173,74 @@ fn label_slot(ix: &Index<'_>, setter: usize) -> Option<usize> {
                     offset: field,
                     ..
                 },
-            ) if from == base && at == offset && field_of == reg => usize::try_from(field).ok(),
+            ) if from == base && slot == offset && field_of == reg => {
+                Some((at + 1, usize::try_from(field).ok()?))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
-    fields.dedup();
-    one("list item label field", &fields).ok()
+    fields.dedup_by_key(|&mut (_, field)| field);
+    let (at, field) = one("list item field", &fields).ok()?;
+    let drop = steps[at + 1..].iter().find_map(|step| match step.op {
+        Op::Call(callee) => Some(callee),
+        _ => None,
+    });
+    Some(SetterField { field, drop })
+}
+
+/// The Win64 channel row's start slot, or why it is not found, which
+/// [`channel_row`] leaves out of its result: the row works without it.
+pub fn channel_row_start(ix: &Index<'_>) -> Found<StartSlot> {
+    let row = channel_row(ix)?;
+    let steps = ix.func(row.func)?.steps();
+    let label_at = steps
+        .iter()
+        .position(|step| step.at == row.site)
+        .ok_or("the label call is not in the row")?;
+    start_slot_call(ix, &steps, label_at, row.setter, row.label)
+}
+
+/// The row's one call after the label's at `label_at` to a `ListItem` setter
+/// that stores an element like the label's, by dropping its field's old value
+/// with the function the label setter uses, into another field: the start
+/// slot holding the channel's type icon. Its site and the field.
+fn start_slot_call(
+    ix: &Index<'_>,
+    steps: &[Step],
+    label_at: usize,
+    label_setter: usize,
+    label: usize,
+) -> Found<StartSlot> {
+    let func = ix.func(label_setter)?;
+    let element_drop = win64_field(ix, &func)
+        .and_then(|setter| setter.drop)
+        .ok_or("the label setter's drop is not found")?;
+    let calls = steps[label_at + 1..]
+        .iter()
+        .filter_map(|step| {
+            let Op::Call(callee) = step.op else {
+                return None;
+            };
+            let func = ix.func(callee).ok()?;
+            if func.size() > MAX_LABEL_SETTER {
+                return None;
+            }
+            let setter = win64_field(ix, &func)?;
+            (setter.drop == Some(element_drop) && setter.field != label)
+                .then_some((*step, setter.field))
+        })
+        .collect::<Vec<_>>();
+    let (call, slot) = one("channel row start slot setter call", &calls)?;
+    if !rows::hookable(ix, &call) {
+        return Err(format!(
+            "the start slot call at {:#x} cannot be hooked",
+            call.at
+        ));
+    }
+    Ok(StartSlot {
+        site: call.at,
+        slot,
+    })
 }
 
 /// Whether the one `ret` in `steps` returns the `sret` the function got,

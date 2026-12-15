@@ -5,26 +5,37 @@
 //! what a page remembers between draws ([`State`]). A click is a [`Press`]; [`State::press`]
 //! either changes the state or gives the [`Effect`] the host runs.
 //!
-//! **No text field yet.** Phoenix's text input cannot be made from the loader, so a
-//! [`Node::Field`] (the plugin search, the upstream proxy, text, number and list settings) is
-//! drawn as its value, and the search not at all. When there is an input, only the drawing
-//! changes: what is typed goes to [`State::typed`].
+//! **The look (0.9.3, the tester's screenshots against Vencord's):** the Plugins page is
+//! Vencord's: a header card (what the cog and the info icon do, the package install), the
+//! filters, then every plugin in one list of equal cards two to a row ([`Node::Plugin`]: name and
+//! switch, the cog or the info icon, the description cut to two lines), with no pages: the
+//! settings pane scrolls. A card's icon opens the plugin in a modal ([`Node::Modal`]: its
+//! description, author, settings), as do the confirm steps (restart, remove, restore); the
+//! modal is the last node of a page and is drawn over it, closed by its X, a click outside or
+//! Escape ([`State::escape`]). A plugin the loader reads only at start
+//! ([`super::restart::needs_restart`]) asks to restart Discord when switched, as Vencord does.
+//! Layouts adapted from Vencord's `src/components/settings/tabs/plugins` and `PluginModal`
+//! (GPL-3.0-or-later, <https://github.com/Vendicated/Vencord>); only the arrangement is taken.
 //!
-//! The Plugins page shows [`PER_PAGE`] cards at a time: it is not known whether the settings pane
-//! scrolls a page of PhoeCord's (2.5.1).
+//! **Text fields:** where the client's text input is located a [`Node::Field`] is one; elsewhere
+//! it is drawn as its value, and the search not at all. What is typed goes to [`State::typed`].
 
 use super::backup::{self, Plan};
+use super::chat_buttons::ChatButton;
 use super::packages::Ui;
 use super::phoecord_page::{self, QuickAction};
 use super::plugins_page::{self, Card, Dialog, Filter};
+use super::restart;
 use super::settings::{self, Source, Stored};
 use super::themes_page;
 use crate::theme::Hsla;
-use phoecord_core::{SettingKind, Val};
+use phoecord_core::Layer;
+use phoecord_core::{Modal as Modal_, ModalItem, SettingKind, Val};
 use phoecord_transport::config::Config;
 
-/// How many plugin cards one page of the list holds.
-pub const PER_PAGE: usize = 12;
+/// The most characters of a description a plugin card shows: about two lines at the card's
+/// width, as Vencord's cards clamp it. The modal shows all of it.
+pub const CARD_DESCRIPTION: usize = 96;
 /// The most lines of changes, or of skipped things, a restore's report writes.
 const REPORT_LINES: usize = 30;
 /// What a stored key or token is shown as.
@@ -33,20 +44,39 @@ const MASK: &str = "••••••";
 /// The keys of the strings only the drawing uses, so a test can check both languages have them.
 pub const KEYS: &[&str] = &[
     "phoenix-section-ok",
-    "phoenix-section-previous",
-    "phoenix-section-next",
-    "phoenix-section-page",
     "phoenix-section-read-only",
     "phoenix-section-empty",
     "phoenix-section-loading",
+    "phoenix-section-loading-page",
+    "phoenix-section-no-answer",
     "phoenix-section-more",
     "phoenix-section-restart-title",
     "phoenix-section-restart-body",
+    "phoenix-section-restart-required",
+    "phoenix-section-restart-apply",
+    "phoenix-section-restart-note",
     "phoenix-section-removed",
     "phoenix-section-theme-imported",
     "phoenix-section-theme-skipped",
     "phoenix-section-themes-added",
     "phoenix-section-themes-complete",
+    "phoenix-section-warning",
+    "phoenix-section-local-themes",
+    "phoenix-plugins-manage",
+    "phoenix-plugins-manage-icons",
+    "phoenix-plugins-manage-cog",
+    "phoenix-plugins-filters",
+    "phoenix-plugins-ui-elements",
+    "phoenix-plugins-ui-elements-about",
+    "phoenix-plugins-ui-elements-none",
+    "phoenix-plugins-settings-none",
+    "phoenix-plugins-authors",
+    "phoenix-plugins-tag-network",
+    "phoenix-plugins-tag-ui",
+    "phoenix-plugins-tag-theme",
+    "phoenix-plugins-link-page",
+    "phoenix-site-base",
+    "phoenix-plugins-link-source",
     "phoenix-backup-contents",
     "phoenix-backup-contents-plugins",
     "phoenix-backup-contents-theme",
@@ -61,6 +91,14 @@ pub enum SectionPage {
     Plugins,
     Themes,
     Backup,
+    /// The Experiments plugin's window as a page.
+    Experiments,
+    /// BetterSessions' window as a page.
+    Sessions,
+    /// ImplicitRelationships' window as a page.
+    Implicit,
+    /// QuestMaster's window as a page.
+    Quests,
 }
 
 /// How a button looks.
@@ -99,6 +137,59 @@ pub enum FieldId {
         plugin: String,
         key: String,
     },
+    /// A field of a plugin's window shown as a page.
+    Window {
+        plugin: String,
+        field: String,
+    },
+}
+
+/// The icon beside a plugin card's switch: both open the plugin's modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardIcon {
+    /// The plugin has settings (Vencord's cog).
+    Settings,
+    /// It has none: the modal tells about it (Vencord's info icon).
+    Info,
+}
+
+impl CardIcon {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            CardIcon::Settings => "⚙",
+            CardIcon::Info => "ⓘ",
+        }
+    }
+}
+
+/// One plugin's card in the list: all of them have the same size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginTile {
+    pub name: String,
+    pub on: bool,
+    /// The switch.
+    pub enable: Press,
+    pub favorite: bool,
+    /// The star beside the name.
+    pub star: Press,
+    pub icon: CardIcon,
+    /// The icon: opens the modal.
+    pub open: Press,
+    /// At most [`CARD_DESCRIPTION`] characters.
+    pub description: String,
+    /// The plugin stopped after an error.
+    pub alert: Option<String>,
+}
+
+/// A modal over the page: a title with an X ([`Modal::close`], also a click outside and Escape),
+/// then its nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Modal {
+    pub title: String,
+    pub close: Press,
+    /// Small buttons beside the title, before the X (Vencord's website and source icons).
+    pub links: Vec<Button>,
+    pub children: Vec<Node>,
 }
 
 /// One thing on a page, in drawing order.
@@ -121,8 +212,24 @@ pub enum Node {
         on: bool,
         press: Press,
     },
+    /// A setting's label, and right after its text a compact "↺" that puts the setting back to its
+    /// default. `reset` is `Some` only while the value differs from the default.
+    Label {
+        text: String,
+        reset: Option<Press>,
+    },
+    /// A flag setting that is off its default: the label with the "↺" right after the text, and
+    /// the client's switch, drawn without a label of its own, at the far end of the row.
+    ResetSwitch {
+        label: String,
+        on: bool,
+        press: Press,
+        reset: Press,
+    },
     /// Buttons side by side, wrapping.
     Buttons(Vec<Button>),
+    /// Vencord's quick action tiles: buttons of one width, wrapping.
+    Tiles(Vec<Button>),
     /// A note for a page whose text fields cannot be typed in (the client's field was not
     /// located): drawn as muted text then, and not at all beside a field.
     NoInput(String),
@@ -142,6 +249,35 @@ pub enum Node {
     },
     /// Up to two cards side by side; one alone takes half the width.
     Columns(Vec<Node>),
+    /// A plugin's card of the list.
+    Plugin(PluginTile),
+    /// Vencord's "Restart required!" card: drawn over the top of the page, so that it comes and
+    /// goes without moving what the user is looking at.
+    Restart {
+        title: String,
+        body: String,
+        button: Button,
+    },
+    /// Drawn over the page; only as a page's last node.
+    Modal(Modal),
+    /// Vencord's "Support the Project" card: a coloured banner with its mascot.
+    Banner {
+        title: String,
+        body: String,
+        buttons: Vec<Button>,
+    },
+    /// Small labels side by side (a plugin's kinds, as Vencord's tags).
+    Chips(Vec<String>),
+    /// Vencord's filter dropdown: the picked option on a bar that opens the list under it.
+    Dropdown {
+        label: String,
+        open: bool,
+        toggle: Press,
+        /// The options; the picked one is [`ButtonTone::Selected`].
+        options: Vec<Button>,
+    },
+    /// People, each with a round badge of their initial (a plugin's authors).
+    People(Vec<String>),
 }
 
 /// What the user clicked. A switch also says the state it now shows.
@@ -149,13 +285,27 @@ pub enum Node {
 pub enum Press {
     Quick(QuickAction),
     AskRestart,
+    /// The restart card's button: restarts at once, as Vencord's does.
+    RestartNow,
+    /// The tags filter's bar: opens or closes its list.
+    TagMenu,
+    /// A tag of that list: picks it or puts it back.
+    Tag(Layer),
     Language(Option<String>),
     FullReady,
     Filter(Filter),
-    /// The page of the plugin list, from 0.
-    Show(usize),
-    /// A plugin's cog.
+    /// The filter's bar: opens or closes its list.
+    FilterMenu,
+    /// A plugin card's star.
+    Favorite(String),
+    /// "Manage plugin UI elements": opens its modal.
+    ManageButtons,
+    /// A switch of that modal: shows or hides the chat bar button of this id.
+    ShowButton(String),
+    /// A plugin card's cog or info icon: opens the plugin's modal.
     Cog(String),
+    /// The modal's X, a click outside it.
+    Close,
     Enable(String),
     Flag {
         plugin: String,
@@ -179,17 +329,32 @@ pub enum Press {
     ThemeAction(themes_page::Action),
     Export,
     Import,
-    /// Of the confirm step on the page.
+    /// Of a confirm step.
     Yes,
     No,
     /// Closes the notice.
     Dismiss,
+    /// NoTrack on or off, from PhoeCord's page.
+    Analytics,
+    /// Automatic updates on or off.
+    AutoUpdate,
+    /// `[phoenix] transport`, by its name.
+    Transport(String),
+    /// Opens a link in the browser.
+    Link(String),
+    /// A button of a plugin's window shown as a page.
+    Window {
+        plugin: String,
+        action: String,
+    },
 }
 
 /// What the host has to do for a click.
 #[derive(Clone, Debug)]
 pub enum Effect {
     Quick(QuickAction),
+    /// Open this `https://` link.
+    Link(String),
     Own(phoecord_page::Edit),
     Plugin(settings::Edit),
     /// An option picked: the host knows the options ([`choose`]).
@@ -205,6 +370,13 @@ pub enum Effect {
         text: String,
     },
     Install,
+    /// A favourite added or taken away: the host keeps them.
+    Favorite(String),
+    /// A chat bar button switched on or off: the host keeps which are off.
+    ShowButton {
+        id: String,
+        shown: bool,
+    },
     Remove {
         id: String,
         name: String,
@@ -214,13 +386,23 @@ pub enum Effect {
     Export,
     PickBackup,
     Restore(Box<Plan>),
+    /// A button of a plugin's window: tell the plugin what its fields hold and the button.
+    Window {
+        plugin: String,
+        action: String,
+        fields: Vec<(String, String)>,
+    },
 }
 
 /// A confirm step waiting for the user.
 #[derive(Clone, Debug)]
 pub enum Pending {
+    /// Restart Discord; `plugin` is the id of the plugin whose switch asks for it.
     Restart,
-    Remove { id: String, name: String },
+    Remove {
+        id: String,
+        name: String,
+    },
     Restore(Box<Plan>),
 }
 
@@ -236,12 +418,22 @@ pub struct Notice {
 pub struct State {
     page: Option<SectionPage>,
     pub view: plugins_page::View,
-    /// The page of the plugin list.
-    pub shown: usize,
-    /// The plugin whose settings are open.
+    /// The filter's list is open.
+    pub filter_open: bool,
+    /// The tags filter's list is open.
+    pub tags_open: bool,
+    /// The plugins switched since Discord started whose switch takes effect at the next start.
+    pub restart: std::collections::BTreeSet<String>,
+    /// The plugin whose modal is open.
     pub open: Option<String>,
+    /// The "Manage plugin UI elements" modal is open.
+    pub buttons_open: bool,
+    /// The chat bar buttons that modal lists, each with whether it is shown.
+    pub buttons: Vec<(ChatButton, bool)>,
     pub pending: Option<Pending>,
     pub notice: Option<Notice>,
+    /// What is typed in the fields of plugins' windows, by plugin and field.
+    window_typed: std::collections::BTreeMap<(String, String), String>,
 }
 
 impl State {
@@ -251,12 +443,29 @@ impl State {
             self.pending = None;
             self.notice = None;
             self.open = None;
+            self.buttons_open = false;
+            self.filter_open = false;
+            self.tags_open = false;
         }
     }
 
     /// The page last drawn.
     pub fn page(&self) -> Option<SectionPage> {
         self.page
+    }
+
+    /// Whether a modal is open: a plugin's, or a confirm step.
+    pub fn modal_open(&self) -> bool {
+        self.open.is_some() || self.buttons_open || self.pending.is_some()
+    }
+
+    /// Escape, or the page left while a modal was open: closes it. Whether one was.
+    pub fn escape(&mut self) -> bool {
+        let was = self.modal_open();
+        self.open = None;
+        self.buttons_open = false;
+        self.pending = None;
+        was
     }
 
     pub fn tell(&mut self, failed: bool, lines: Vec<String>) {
@@ -277,7 +486,42 @@ impl State {
             self.pending = None;
         }
         self.notice = None;
+        if !matches!(press, Press::FilterMenu) {
+            self.filter_open = false;
+        }
+        // The tags list stays open while tags are picked in it.
+        if !matches!(press, Press::TagMenu | Press::Tag(_)) {
+            self.tags_open = false;
+        }
         Some(match press {
+            Press::FilterMenu => {
+                self.filter_open = !self.filter_open;
+                return None;
+            }
+            Press::TagMenu => {
+                self.tags_open = !self.tags_open;
+                return None;
+            }
+            Press::Tag(tag) => {
+                match self.view.tags.iter().position(|t| t == tag) {
+                    Some(at) => {
+                        self.view.tags.remove(at);
+                    }
+                    None => self.view.tags.push(*tag),
+                }
+                return None;
+            }
+            Press::Favorite(id) => Effect::Favorite(id.clone()),
+            Press::ManageButtons => {
+                self.open = None;
+                self.buttons_open = true;
+                return None;
+            }
+            Press::ShowButton(id) => Effect::ShowButton {
+                id: id.clone(),
+                shown: on,
+            },
+            Press::RestartNow => Effect::Quick(QuickAction::RestartDiscord),
             Press::Quick(action) => Effect::Quick(*action),
             Press::AskRestart => {
                 self.pending = Some(Pending::Restart);
@@ -287,25 +531,41 @@ impl State {
                 Effect::Own(phoecord_page::Edit::Language(language.clone()))
             }
             Press::FullReady => Effect::Own(phoecord_page::Edit::FullReady(on)),
+            Press::Analytics => Effect::Own(phoecord_page::Edit::Analytics(on)),
+            Press::AutoUpdate => Effect::Own(phoecord_page::Edit::AutoUpdate(on)),
+            Press::Transport(name) => Effect::Own(phoecord_page::Edit::Transport(
+                phoecord_page::TRANSPORTS
+                    .iter()
+                    .map(|(t, _)| *t)
+                    .find(|t| t.name() == name)?,
+            )),
+            Press::Link(url) => Effect::Link(url.clone()),
             Press::Filter(filter) => {
                 self.view.filter = *filter;
-                self.shown = 0;
                 self.open = None;
                 return None;
             }
-            Press::Show(page) => {
-                self.shown = *page;
-                self.open = None;
-                return None;
-            }
+            // Always opens: a second click on the same icon must not close what the first
+            // opened (0.9.2 opened only every other click).
             Press::Cog(id) => {
-                self.open = (self.open.as_ref() != Some(id)).then(|| id.clone());
+                self.open = Some(id.clone());
                 return None;
             }
-            Press::Enable(plugin) => Effect::Plugin(settings::Edit::Enable {
-                plugin: plugin.clone(),
-                on,
-            }),
+            Press::Close => {
+                self.open = None;
+                self.buttons_open = false;
+                return None;
+            }
+            Press::Enable(plugin) => {
+                // Switched back, it is as Discord started with it.
+                if restart::needs_restart(plugin) && !self.restart.remove(plugin) {
+                    self.restart.insert(plugin.clone());
+                }
+                Effect::Plugin(settings::Edit::Enable {
+                    plugin: plugin.clone(),
+                    on,
+                })
+            }
             Press::Flag { plugin, key } => setting(plugin, key, Val::Bool(on)),
             Press::Choose { plugin, key, index } => Effect::Choose {
                 plugin: plugin.clone(),
@@ -330,10 +590,23 @@ impl State {
             Press::Import => Effect::PickBackup,
             Press::Yes => match self.pending.take()? {
                 Pending::Restart => Effect::Quick(QuickAction::RestartDiscord),
-                Pending::Remove { id, name } => Effect::Remove { id, name },
+                Pending::Remove { id, name } => {
+                    self.open = None;
+                    Effect::Remove { id, name }
+                }
                 Pending::Restore(plan) => Effect::Restore(plan),
             },
             Press::No | Press::Dismiss => return None,
+            Press::Window { plugin, action } => Effect::Window {
+                plugin: plugin.clone(),
+                action: action.clone(),
+                fields: self
+                    .window_typed
+                    .iter()
+                    .filter(|((p, _), v)| p == plugin && !v.is_empty())
+                    .map(|((_, f), v)| (f.clone(), v.clone()))
+                    .collect(),
+            },
         })
     }
 
@@ -342,8 +615,12 @@ impl State {
         Some(match id {
             FieldId::Search => {
                 self.view.query = text.to_string();
-                self.shown = 0;
                 self.open = None;
+                return None;
+            }
+            FieldId::Window { plugin, field } => {
+                self.window_typed
+                    .insert((plugin.clone(), field.clone()), text.to_string());
                 return None;
             }
             FieldId::Upstream => Effect::Own(phoecord_page::Edit::Upstream(text.to_string())),
@@ -353,6 +630,168 @@ impl State {
                 text: text.to_string(),
             },
         })
+    }
+}
+
+/// `plugin`'s window as a page: its title, texts, fields and buttons. A window's Close button
+/// has no place on a page. Without a window yet, that it is loading, or after `gave_up` that no
+/// answer came.
+pub fn plugin_window(
+    state: &State,
+    plugin: &str,
+    name: &str,
+    window: Option<&Modal_>,
+    gave_up: bool,
+    ui: Ui<'_>,
+) -> Vec<Node> {
+    let Some(window) = window else {
+        let said = if gave_up {
+            Node::Alert(ui("phoenix-section-no-answer", &[]))
+        } else {
+            Node::Muted(ui("phoenix-section-loading-page", &[]))
+        };
+        return vec![Node::Title(ui(name, &[])), said];
+    };
+    let mut out = vec![Node::Title(window.title.clone())];
+    for item in &window.body {
+        window_item(state, plugin, item, &mut out);
+    }
+    let buttons: Vec<Button> = window
+        .buttons
+        .iter()
+        .filter(|b| b.id != "close")
+        .map(|b| Button {
+            label: b.label.clone(),
+            tone: match b.tone {
+                phoecord_core::ButtonTone::Primary => ButtonTone::Primary,
+                phoecord_core::ButtonTone::Danger => ButtonTone::Danger,
+                _ => ButtonTone::Plain,
+            },
+            press: Press::Window {
+                plugin: plugin.to_string(),
+                action: b.id.clone(),
+            },
+        })
+        .collect();
+    if !buttons.is_empty() {
+        out.push(Node::Buttons(buttons));
+    }
+    // The side pane under the buttons: QuestMaster's filter, options and log.
+    for item in &window.side {
+        window_item(state, plugin, item, &mut out);
+    }
+    out
+}
+
+/// One item of a plugin's window as page nodes, into `out`.
+fn window_item(state: &State, plugin: &str, item: &ModalItem, out: &mut Vec<Node>) {
+    match item {
+        ModalItem::Text(text) => out.push(Node::Text(text.clone())),
+        ModalItem::Muted(text) => out.push(Node::Muted(text.clone())),
+        ModalItem::Alert(text) => out.push(Node::Alert(text.clone())),
+        ModalItem::Field { id, label } => {
+            let value = state
+                .window_typed
+                .get(&(plugin.to_string(), id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            out.push(Node::Heading(label.clone()));
+            out.push(Node::Field {
+                id: FieldId::Window {
+                    plugin: plugin.to_string(),
+                    field: id.clone(),
+                },
+                shown: value.clone(),
+                value,
+            });
+        }
+        ModalItem::Row {
+            action,
+            title,
+            detail,
+            tag,
+        } => {
+            let mut children = vec![Node::Text(if tag.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}  \u{b7}  {tag}")
+            })];
+            if !detail.is_empty() {
+                children.push(Node::Muted(detail.clone()));
+            }
+            out.push(Node::Card {
+                tone: CardTone::Plain,
+                press: Some(Press::Window {
+                    plugin: plugin.to_string(),
+                    action: action.clone(),
+                }),
+                children,
+            });
+        }
+        ModalItem::Choice {
+            action,
+            label,
+            open,
+            options,
+            picked,
+        } => out.push(Node::Dropdown {
+            label: label.clone(),
+            open: *open,
+            toggle: Press::Window {
+                plugin: plugin.to_string(),
+                action: action.clone(),
+            },
+            options: options
+                .iter()
+                .enumerate()
+                .map(|(i, option)| Button {
+                    label: option.clone(),
+                    tone: if *picked == Some(i) {
+                        ButtonTone::Selected
+                    } else {
+                        ButtonTone::Plain
+                    },
+                    press: Press::Window {
+                        plugin: plugin.to_string(),
+                        action: format!("{action}:{i}"),
+                    },
+                })
+                .collect(),
+        }),
+        // A line of a list (QuestMaster's quests, its filter and options): a card that presses
+        // its action, marked while selected.
+        ModalItem::Entry {
+            action,
+            label,
+            selected,
+            ..
+        } => out.push(Node::Card {
+            tone: if *selected {
+                CardTone::Active
+            } else {
+                CardTone::Plain
+            },
+            press: Some(Press::Window {
+                plugin: plugin.to_string(),
+                action: action.clone(),
+            }),
+            children: vec![Node::Text(label.clone())],
+        }),
+        ModalItem::Flag {
+            label, state, note, ..
+        } => {
+            let mark = match state {
+                Some(true) => "\u{2713} ",
+                Some(false) => "\u{2715} ",
+                None => "",
+            };
+            out.push(Node::Text(format!("{mark}{label}")));
+            if let Some(note) = note {
+                out.push(Node::Muted(note.clone()));
+            }
+        }
+        // No page's window has pictures.
+        _ => {}
     }
 }
 
@@ -397,6 +836,21 @@ pub fn typed_setting(
     draft.edit()
 }
 
+/// `text` cut to at most `max` characters, at a space when there is one near the end, with an
+/// ellipsis when anything was cut.
+pub fn clamp(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    let cut = match cut.rfind(' ') {
+        Some(at) if at * 4 >= cut.len() * 3 => &cut[..at],
+        _ => cut.as_str(),
+    };
+    format!("{}…", cut.trim_end_matches([' ', ',', '.', ';', ':']))
+}
+
 fn button(label: String, tone: ButtonTone, press: Press) -> Button {
     Button { label, tone, press }
 }
@@ -413,21 +867,73 @@ fn toned(tone: CardTone, children: Vec<Node>) -> Node {
     }
 }
 
-/// A confirm step: what is asked, then yes and no.
-fn confirm_card(
+/// `nodes` two to a row, as [`Node::Columns`].
+fn pairs(nodes: Vec<Node>) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut pair = Vec::with_capacity(2);
+    for node in nodes {
+        pair.push(node);
+        if pair.len() == 2 {
+            out.push(Node::Columns(std::mem::take(&mut pair)));
+        }
+    }
+    if !pair.is_empty() {
+        out.push(Node::Columns(pair));
+    }
+    out
+}
+
+/// A confirm step as a modal: what is asked, then yes and no.
+fn confirm_modal(
     title: String,
     lines: Vec<String>,
     yes: String,
     no: String,
     tone: ButtonTone,
 ) -> Node {
-    let mut children = vec![Node::Heading(title)];
-    children.extend(lines.into_iter().map(Node::Text));
+    let mut children: Vec<Node> = lines.into_iter().map(Node::Text).collect();
     children.push(Node::Buttons(vec![
         button(yes, tone, Press::Yes),
         button(no, ButtonTone::Plain, Press::No),
     ]));
-    toned(CardTone::Warning, children)
+    Node::Modal(Modal {
+        title,
+        close: Press::Close,
+        links: Vec::new(),
+        children,
+    })
+}
+
+/// Vencord's "Manage plugin UI elements": a switch for each chat bar button.
+fn buttons_modal(buttons: &[(ChatButton, bool)], ui: Ui<'_>) -> Node {
+    let plain = |key: &str| ui(key, &[]);
+    let mut children = vec![Node::Muted(plain("phoenix-plugins-ui-elements-about"))];
+    if buttons.is_empty() {
+        children.push(Node::Text(plain("phoenix-plugins-ui-elements-none")));
+    }
+    children.extend(buttons.iter().map(|(b, shown)| Node::Switch {
+        label: b.label.clone(),
+        on: *shown,
+        press: Press::ShowButton(b.id.clone()),
+    }));
+    Node::Modal(Modal {
+        title: plain("phoenix-plugins-ui-elements"),
+        close: Press::Close,
+        links: Vec::new(),
+        children,
+    })
+}
+
+/// The restart step of the restart action.
+fn restart_modal(ui: Ui<'_>) -> Node {
+    let plain = |key: &str| ui(key, &[]);
+    confirm_modal(
+        plain("phoenix-section-restart-title"),
+        vec![plain("phoenix-section-restart-body")],
+        plain("phoenix-pc-restart"),
+        plain("gui-cancel"),
+        ButtonTone::Danger,
+    )
 }
 
 /// Title, subtitle and the notice, which every page starts with.
@@ -450,11 +956,30 @@ fn top(state: &State, title: String, subtitle: String, ui: Ui<'_>) -> Vec<Node> 
     out
 }
 
-/// The PhoeCord page.
+/// The PhoeCord page, after Vencord's: the support banner, the quick actions as tiles in a card,
+/// then the settings as plain rows (a switch, or a label and its choices), each with its note under it.
 pub fn phoecord(state: &State, config: &Config, ui: Ui<'_>) -> Vec<Node> {
     let plain = |key: &str| ui(key, &[]);
     let page = phoecord_page::page(config, &plain);
     let mut out = top(state, page.title, page.subtitle, ui);
+
+    // Vencord's "Support the Project" card: what PhoeCord is and where to help.
+    out.push(Node::Banner {
+        title: plain("phoenix-pc-banner-title"),
+        body: plain("phoenix-pc-banner-body"),
+        buttons: vec![
+            button(
+                plain("phoenix-pc-star"),
+                ButtonTone::Primary,
+                Press::Quick(QuickAction::Star),
+            ),
+            button(
+                plain("phoenix-pc-community"),
+                ButtonTone::Plain,
+                Press::Quick(QuickAction::Community),
+            ),
+        ],
+    });
 
     let actions = page
         .actions
@@ -462,65 +987,62 @@ pub fn phoecord(state: &State, config: &Config, ui: Ui<'_>) -> Vec<Node> {
         .map(|(action, label)| match action {
             // Restarting ends the client at once, so it asks first.
             QuickAction::RestartDiscord => button(label, ButtonTone::Plain, Press::AskRestart),
-            other => button(label, ButtonTone::Primary, Press::Quick(other)),
+            other => button(label, ButtonTone::Plain, Press::Quick(other)),
         })
         .collect();
-    out.push(card(vec![
-        Node::Heading(page.actions_title),
-        Node::Buttons(actions),
-    ]));
-    if matches!(state.pending, Some(Pending::Restart)) {
-        out.push(confirm_card(
-            plain("phoenix-section-restart-title"),
-            vec![plain("phoenix-section-restart-body")],
-            plain("phoenix-pc-restart"),
-            plain("gui-cancel"),
-            ButtonTone::Danger,
-        ));
-    }
+    out.push(Node::Heading(page.actions_title));
+    out.push(card(vec![Node::Tiles(actions)]));
 
     out.push(Node::Heading(page.settings_title));
     for field in page.fields {
-        let mut children = Vec::new();
         match field.input {
-            phoecord_page::Input::Switch { on } => children.push(Node::Switch {
+            phoecord_page::Input::Switch { on } => out.push(Node::Switch {
                 label: field.label,
                 on,
-                press: Press::FullReady,
+                press: match field.setting {
+                    phoecord_page::Setting::Analytics => Press::Analytics,
+                    phoecord_page::Setting::AutoUpdate => Press::AutoUpdate,
+                    _ => Press::FullReady,
+                },
             }),
             phoecord_page::Input::Choice { options, selected } => {
-                children.push(Node::Text(field.label));
+                out.push(Node::Text(field.label));
                 let buttons = options.into_iter().enumerate().map(|(i, (value, label))| {
                     let tone = if i == selected {
                         ButtonTone::Selected
                     } else {
                         ButtonTone::Plain
                     };
-                    let language = (!value.is_empty()).then_some(value);
-                    button(label, tone, Press::Language(language))
+                    let press = match field.setting {
+                        phoecord_page::Setting::Transport => Press::Transport(value),
+                        _ => Press::Language((!value.is_empty()).then_some(value)),
+                    };
+                    button(label, tone, press)
                 });
-                children.push(Node::Buttons(buttons.collect()));
+                out.push(Node::Buttons(buttons.collect()));
             }
             phoecord_page::Input::Text { value } => {
-                children.push(Node::Text(field.label));
+                out.push(Node::Text(field.label));
                 let shown = if value.is_empty() {
                     plain("phoenix-section-empty")
                 } else {
                     value.clone()
                 };
                 // The one text setting of the page.
-                children.push(Node::Field {
+                out.push(Node::Field {
                     id: FieldId::Upstream,
                     value,
                     shown,
                 });
-                children.push(Node::NoInput(plain("phoenix-section-read-only")));
+                out.push(Node::NoInput(plain("phoenix-section-read-only")));
             }
         }
-        children.extend(field.hint.map(Node::Muted));
-        children.extend(field.restart_note.map(Node::Muted));
-        children.extend(field.warning.map(Node::Alert));
-        out.push(card(children));
+        out.extend(field.hint.map(Node::Muted));
+        out.extend(field.restart_note.map(Node::Muted));
+        out.extend(field.warning.map(Node::Alert));
+    }
+    if let Some(Pending::Restart) = state.pending {
+        out.push(restart_modal(ui));
     }
     out
 }
@@ -530,58 +1052,126 @@ pub fn plugins(state: &State, src: &Source<'_>, loaded: bool, ui: Ui<'_>) -> Vec
     let plain = |key: &str| ui(key, &[]);
     let page = plugins_page::page(src, &state.view);
     let mut out = top(state, page.title, page.subtitle, ui);
-    out.push(card(vec![Node::Buttons(vec![button(
-        page.install_label,
-        ButtonTone::Primary,
-        Press::Install,
-    )])]));
+    if !state.restart.is_empty() {
+        out.push(Node::Restart {
+            title: plain("phoenix-section-restart-required"),
+            body: plain("phoenix-section-restart-apply"),
+            button: Button {
+                label: plain("phoenix-pc-restart"),
+                tone: ButtonTone::Primary,
+                press: Press::RestartNow,
+            },
+        });
+    }
+    out.push(card(vec![
+        Node::Heading(plain("phoenix-plugins-manage")),
+        Node::Muted(plain("phoenix-plugins-manage-icons")),
+        Node::Muted(plain("phoenix-plugins-manage-cog")),
+        Node::Buttons(vec![
+            button(page.install_label, ButtonTone::Primary, Press::Install),
+            button(
+                plain("phoenix-plugins-ui-elements"),
+                ButtonTone::Plain,
+                Press::ManageButtons,
+            ),
+        ]),
+    ]));
+    out.push(Node::Heading(plain("phoenix-plugins-filters")));
     // The search goes here, above the filter.
     out.push(Node::Field {
         id: FieldId::Search,
         value: state.view.query.clone(),
         shown: String::new(),
     });
-    let filters = page.filters.into_iter().map(|(filter, label)| {
-        let tone = if filter == state.view.filter {
-            ButtonTone::Selected
-        } else {
-            ButtonTone::Plain
-        };
-        button(label, tone, Press::Filter(filter))
-    });
-    out.push(Node::Buttons(filters.collect()));
+    let mut picked = String::new();
+    let options = page
+        .filters
+        .into_iter()
+        .map(|(filter, label)| {
+            let tone = if filter == state.view.filter {
+                picked.clone_from(&label);
+                ButtonTone::Selected
+            } else {
+                ButtonTone::Plain
+            };
+            button(label, tone, Press::Filter(filter))
+        })
+        .collect();
+    let mut tags = Vec::new();
+    let tag_options = plugins_page::TAGS
+        .iter()
+        .map(|(tag, key)| {
+            let label = plain(key);
+            let tone = if state.view.tags.contains(tag) {
+                tags.push(label.clone());
+                ButtonTone::Selected
+            } else {
+                ButtonTone::Plain
+            };
+            button(label, tone, Press::Tag(*tag))
+        })
+        .collect();
+    out.push(Node::Columns(vec![
+        Node::Dropdown {
+            label: picked,
+            open: state.filter_open,
+            toggle: Press::FilterMenu,
+            options,
+        },
+        Node::Dropdown {
+            label: if tags.is_empty() {
+                plain("phoenix-plugins-filter-tags")
+            } else {
+                tags.join(", ")
+            },
+            open: state.tags_open,
+            toggle: Press::TagMenu,
+            options: tag_options,
+        },
+    ]));
+    out.push(Node::Heading(plain("phoenix-plugins-title")));
     if !loaded {
         out.push(Node::Muted(plain("phoenix-section-loading")));
         return out;
     }
     if let Some(empty) = page.empty {
         out.push(Node::Muted(empty));
-        return out;
+    } else {
+        out.extend(pairs(page.cards.iter().map(plugin_tile).collect()));
     }
+    out.extend(plugin_modal(state, src, &page.remove_label, ui));
+    if state.buttons_open {
+        out.push(buttons_modal(&state.buttons, ui));
+    }
+    out
+}
 
-    let pages = page.cards.len().div_ceil(PER_PAGE).max(1);
-    let shown = state.shown.min(pages - 1);
-    let mut pair = Vec::new();
-    for c in page.cards.iter().skip(shown * PER_PAGE).take(PER_PAGE) {
-        let dialog = (state.open.as_deref() == Some(c.id.as_str()))
-            .then(|| plugins_page::dialog(src, &c.id))
-            .flatten();
-        let removing = matches!(&state.pending, Some(Pending::Remove { id, .. }) if *id == c.id);
-        let node = plugin_card(c, &page.settings_label, &page.remove_label, src);
-        if dialog.is_none() && !removing {
-            pair.push(node);
-            if pair.len() == 2 {
-                out.push(Node::Columns(std::mem::take(&mut pair)));
-            }
-            continue;
-        }
-        // An open card takes the whole width, with what it opened under it.
-        if !pair.is_empty() {
-            out.push(Node::Columns(std::mem::take(&mut pair)));
-        }
-        out.push(node);
-        if removing && let Some(confirm) = plugins_page::ask_remove(c, ui) {
-            out.push(confirm_card(
+fn plugin_tile(c: &Card) -> Node {
+    Node::Plugin(PluginTile {
+        name: c.name.clone(),
+        on: c.enabled,
+        enable: Press::Enable(c.id.clone()),
+        favorite: c.favorite,
+        star: Press::Favorite(c.id.clone()),
+        icon: if c.has_settings {
+            CardIcon::Settings
+        } else {
+            CardIcon::Info
+        },
+        open: Press::Cog(c.id.clone()),
+        description: clamp(&c.description, CARD_DESCRIPTION),
+        alert: c.crashed.clone(),
+    })
+}
+
+/// The modal of the Plugins page, if one is open: a confirm step first, else the open plugin's.
+/// A plugin left out by the search or the filter keeps its modal.
+fn plugin_modal(state: &State, src: &Source<'_>, remove_label: &str, ui: Ui<'_>) -> Option<Node> {
+    match &state.pending {
+        Some(Pending::Restart) => return Some(restart_modal(ui)),
+        Some(Pending::Remove { id, name }) => {
+            let confirm = super::packages::remove_confirm(id, name, ui);
+            return Some(confirm_modal(
                 confirm.title,
                 vec![confirm.body],
                 confirm.yes,
@@ -589,104 +1179,109 @@ pub fn plugins(state: &State, src: &Source<'_>, loaded: bool, ui: Ui<'_>) -> Vec
                 ButtonTone::Danger,
             ));
         }
-        if let Some(dialog) = dialog {
-            out.push(settings_card(dialog, ui));
-        }
+        _ => {}
     }
-    if !pair.is_empty() {
-        out.push(Node::Columns(pair));
-    }
-    if pages > 1 {
-        let mut buttons = Vec::new();
-        if shown > 0 {
-            let press = Press::Show(shown - 1);
-            buttons.push(button(
-                plain("phoenix-section-previous"),
-                ButtonTone::Plain,
-                press,
-            ));
-        }
-        if shown + 1 < pages {
-            let press = Press::Show(shown + 1);
-            buttons.push(button(
-                plain("phoenix-section-next"),
-                ButtonTone::Plain,
-                press,
-            ));
-        }
-        out.push(Node::Muted(ui(
-            "phoenix-section-page",
-            &[
-                ("page", &(shown + 1).to_string()),
-                ("pages", &pages.to_string()),
-            ],
-        )));
-        out.push(Node::Buttons(buttons));
-    }
-    out
+    let id = state.open.as_deref()?;
+    let dialog = plugins_page::dialog(src, id)?;
+    Some(settings_modal(dialog, remove_label, ui))
 }
 
-fn plugin_card(c: &Card, settings_label: &str, remove_label: &str, src: &Source<'_>) -> Node {
-    let mut children = vec![
-        Node::Switch {
-            label: c.name.clone(),
-            on: c.enabled,
-            press: Press::Enable(c.id.clone()),
-        },
-        Node::Text(c.description.clone()),
-        Node::Muted(c.byline.clone()),
-    ];
-    children.extend(c.crashed.clone().map(Node::Alert));
-    if !c.rights.is_empty() {
+/// A plugin's name as the site's URL segment, as the site's `slugOf`: runs of anything but ASCII
+/// letters and digits become one `-`, none at the ends (`WebRichPresence (arRPC)` →
+/// `WebRichPresence-arRPC`).
+pub fn site_slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// A plugin's modal, after Vencord's `PluginModal`: what it does and who made it, then its
+/// settings, then removing a package.
+fn settings_modal(dialog: Dialog, remove_label: &str, ui: Ui<'_>) -> Node {
+    let plain = |key: &str| ui(key, &[]);
+    let mut children = vec![Node::Text(dialog.description.clone())];
+    // Vencord's tags: what the plugin touches.
+    let tags: Vec<String> = dialog
+        .layers
+        .iter()
+        .filter_map(|l| {
+            Some(plain(match l {
+                phoecord_core::Layer::Network => "phoenix-plugins-tag-network",
+                phoecord_core::Layer::Ui => "phoenix-plugins-tag-ui",
+                phoecord_core::Layer::Theme => "phoenix-plugins-tag-theme",
+                _ => return None,
+            }))
+        })
+        .collect();
+    if !tags.is_empty() {
+        children.push(Node::Chips(tags));
+    }
+    children.push(Node::Muted(dialog.byline.clone()));
+    if !dialog.authors.is_empty() {
+        children.push(Node::Heading(plain("phoenix-plugins-authors")));
+        children.push(Node::People(dialog.authors.clone()));
+    }
+    children.extend(dialog.crashed.clone().map(Node::Alert));
+    if !dialog.rights.is_empty() {
         children.push(Node::Muted(format!(
             "{} {}",
-            (src.ui)("phoenix-settings-rights"),
-            c.rights.join("; ")
+            plain("phoenix-settings-rights"),
+            dialog.rights.join("; ")
         )));
     }
-    let mut buttons = Vec::new();
-    if c.has_settings {
-        buttons.push(button(
-            format!("⚙ {settings_label}"),
-            ButtonTone::Plain,
-            Press::Cog(c.id.clone()),
-        ));
+    if restart::needs_restart(&dialog.id) {
+        children.push(Node::Muted(plain("phoenix-section-restart-note")));
     }
-    if c.package {
-        buttons.push(button(
-            remove_label.to_string(),
-            ButtonTone::Danger,
-            Press::AskRemove {
-                id: c.id.clone(),
-                name: c.name.clone(),
-            },
-        ));
+    children.push(Node::Heading(plain("phoenix-plugins-settings")));
+    if dialog.fields.is_empty() {
+        children.push(Node::Muted(plain("phoenix-plugins-settings-none")));
     }
-    if !buttons.is_empty() {
-        children.push(Node::Buttons(buttons));
-    }
-    card(children)
-}
-
-/// What a card's cog opened.
-fn settings_card(dialog: Dialog, ui: Ui<'_>) -> Node {
-    let mut children = vec![Node::Heading(dialog.name)];
     let mut read_only = false;
     for field in dialog.fields {
         let control = field.control;
         let plugin = dialog.id.clone();
         let key = control.key.clone();
+        // The compact reset: only where the value is not the default (or the file holds a bad one).
+        let reset = (control.stored == Stored::Invalid
+            || (control.stored != Stored::Default && control.value != control.default))
+            .then(|| Press::Reset {
+                plugin: plugin.clone(),
+                key: key.clone(),
+            });
         match control.kind {
-            SettingKind::Bool => children.push(Node::Switch {
-                label: control.label,
-                on: control.value == Val::Bool(true),
-                press: Press::Flag {
+            SettingKind::Bool => {
+                let press = Press::Flag {
                     plugin: plugin.clone(),
                     key: key.clone(),
-                },
-            }),
+                };
+                let on = control.value == Val::Bool(true);
+                // The client's switch has its own label, so with a reset the label and the arrow
+                // are drawn here, together, and the switch without one.
+                children.push(match reset {
+                    Some(reset) => Node::ResetSwitch {
+                        label: control.label,
+                        on,
+                        press,
+                        reset,
+                    },
+                    None => Node::Switch {
+                        label: control.label,
+                        on,
+                        press,
+                    },
+                });
+            }
             SettingKind::Choice => {
-                children.push(Node::Text(control.label));
+                children.push(Node::Label {
+                    text: control.label,
+                    reset,
+                });
                 let buttons = control.options.iter().enumerate().map(|(index, option)| {
                     let tone = if option.0 == control.value {
                         ButtonTone::Selected
@@ -704,9 +1299,12 @@ fn settings_card(dialog: Dialog, ui: Ui<'_>) -> Node {
             }
             _ => {
                 read_only = true;
-                children.push(Node::Text(control.label));
+                children.push(Node::Label {
+                    text: control.label,
+                    reset,
+                });
                 let shown = if control.text.is_empty() {
-                    ui("phoenix-section-empty", &[])
+                    plain("phoenix-section-empty")
                 } else if field.secret {
                     MASK.to_string()
                 } else {
@@ -729,33 +1327,65 @@ fn settings_card(dialog: Dialog, ui: Ui<'_>) -> Node {
             }
         }
         children.extend(field.warning.map(Node::Alert));
-        if control.stored != Stored::Default {
-            children.push(Node::Buttons(vec![button(
-                ui("phoenix-settings-reset", &[]),
-                ButtonTone::Plain,
-                Press::Reset { plugin, key },
-            )]));
-        }
     }
     if read_only {
-        children.push(Node::NoInput(ui("phoenix-section-read-only", &[])));
+        children.push(Node::NoInput(plain("phoenix-section-read-only")));
     }
-    card(children)
+    if dialog.package {
+        children.push(Node::Buttons(vec![button(
+            remove_label.to_string(),
+            ButtonTone::Danger,
+            Press::AskRemove {
+                id: dialog.id.clone(),
+                name: dialog.name.clone(),
+            },
+        )]));
+    }
+    // Vencord's website and source icons, as labelled buttons: the plugin's page on PhoeCord's
+    // own site (named as in `docs/PLUGINS.md`: Vencord's name for a port, else its own), and the
+    // source of a built-in one in PhoeCord's repository.
+    let mut links = Vec::new();
+    if !dialog.package {
+        let name = dialog.vencord.as_deref().unwrap_or(&dialog.name);
+        links.push(button(
+            plain("phoenix-plugins-link-page"),
+            ButtonTone::Plain,
+            Press::Link(format!(
+                "{}/plugins/{}/",
+                plain("phoenix-site-base"),
+                site_slug(name)
+            )),
+        ));
+        links.push(button(
+            plain("phoenix-plugins-link-source"),
+            ButtonTone::Plain,
+            Press::Link(format!(
+                "{}/blob/main/crates/phoecord-plugins/src/{}.rs",
+                phoecord_page::SOURCE_URL.trim_end_matches('/'),
+                dialog.id
+            )),
+        ));
+    }
+    Node::Modal(Modal {
+        title: dialog.name,
+        close: Press::Close,
+        links,
+        children,
+    })
 }
 
-/// The Themes page, from its model.
+/// The Themes page, from its model, after Vencord's: the actions as tiles, then the themes as
+/// cards two to a row; a click on one applies it.
 pub fn themes(state: &State, page: themes_page::Page, ui: Ui<'_>) -> Vec<Node> {
     let mut out = top(state, page.title, page.subtitle, ui);
-    let actions = page.actions.into_iter().map(|(action, label)| {
-        let tone = match action {
-            themes_page::Action::ImportCss => ButtonTone::Primary,
-            _ => ButtonTone::Plain,
-        };
-        button(label, tone, Press::ThemeAction(action))
-    });
-    out.push(Node::Buttons(actions.collect()));
+    out.push(Node::Heading(ui("phoenix-section-local-themes", &[])));
+    let actions = page
+        .actions
+        .into_iter()
+        .map(|(action, label)| button(label, ButtonTone::Plain, Press::ThemeAction(action)));
+    out.push(card(vec![Node::Tiles(actions.collect())]));
     out.extend(page.empty.map(Node::Muted));
-    for entry in page.entries {
+    let cards = page.entries.into_iter().map(|entry| {
         let mut children = vec![Node::Heading(entry.name)];
         if entry.active {
             children.push(Node::Text(page.active_label.clone()));
@@ -765,7 +1395,7 @@ pub fn themes(state: &State, page: themes_page::Page, ui: Ui<'_>) -> Vec<Node> {
                 entry.preview.into_iter().map(|(_, c)| c).collect(),
             ));
         }
-        out.push(Node::Card {
+        Node::Card {
             tone: if entry.active {
                 CardTone::Active
             } else {
@@ -773,8 +1403,9 @@ pub fn themes(state: &State, page: themes_page::Page, ui: Ui<'_>) -> Vec<Node> {
             },
             press: (!entry.active).then_some(Press::Theme(entry.id)),
             children,
-        });
-    }
+        }
+    });
+    out.extend(pairs(cards.collect()));
     out
 }
 
@@ -788,22 +1419,31 @@ fn report(lines: Vec<String>, ui: Ui<'_>) -> Vec<String> {
     out
 }
 
-/// The Backup & Restore page.
+/// The Backup & Restore page, after Vencord's: the warning card, what a backup holds, then
+/// import and export.
 pub fn backup(state: &State, ui: Ui<'_>) -> Vec<Node> {
     let plain = |key: &str| ui(key, &[]);
     let page = backup::page(&plain);
     let mut out = top(state, page.title, page.subtitle, ui);
-    out.push(toned(CardTone::Warning, vec![Node::Alert(page.warning)]));
-    out.push(card(vec![
-        Node::Heading(plain("phoenix-backup-contents")),
-        Node::Text(plain("phoenix-backup-contents-plugins")),
-        Node::Text(plain("phoenix-backup-contents-theme")),
-        Node::Text(plain("phoenix-backup-contents-own")),
-        Node::Muted(plain("phoenix-backup-contents-never")),
-    ]));
+    out.push(toned(
+        CardTone::Warning,
+        vec![
+            Node::Heading(plain("phoenix-section-warning")),
+            Node::Text(page.warning),
+        ],
+    ));
+    out.push(Node::Heading(plain("phoenix-backup-contents")));
+    for key in [
+        "phoenix-backup-contents-plugins",
+        "phoenix-backup-contents-theme",
+        "phoenix-backup-contents-own",
+    ] {
+        out.push(Node::Text(format!("— {}", plain(key))));
+    }
+    out.push(Node::Muted(plain("phoenix-backup-contents-never")));
     out.push(Node::Buttons(vec![
+        button(page.import_label, ButtonTone::Primary, Press::Import),
         button(page.export_label, ButtonTone::Primary, Press::Export),
-        button(page.import_label, ButtonTone::Plain, Press::Import),
     ]));
     if let Some(Pending::Restore(plan)) = &state.pending {
         let confirm = plan.confirm(ui);
@@ -811,7 +1451,7 @@ pub fn backup(state: &State, ui: Ui<'_>) -> Vec<Node> {
         lines.extend(report(confirm.skipped, ui));
         lines.extend(confirm.restart_note);
         lines.push(confirm.warning);
-        out.push(confirm_card(
+        out.push(confirm_modal(
             confirm.title,
             lines,
             confirm.yes,
@@ -822,13 +1462,17 @@ pub fn backup(state: &State, ui: Ui<'_>) -> Vec<Node> {
     out
 }
 
-/// Every [`Press`] of `nodes`, in drawing order.
+/// Every [`Press`] of `nodes`, in drawing order; a modal's close comes before its children.
 pub fn presses(nodes: &[Node]) -> Vec<&Press> {
     let mut out = Vec::new();
     for node in nodes {
         match node {
             Node::Switch { press, .. } => out.push(press),
-            Node::Buttons(buttons) => out.extend(buttons.iter().map(|b| &b.press)),
+            Node::ResetSwitch { press, reset, .. } => out.extend([reset, press]),
+            Node::Label { reset, .. } => out.extend(reset.as_ref()),
+            Node::Buttons(buttons) | Node::Tiles(buttons) => {
+                out.extend(buttons.iter().map(|b| &b.press))
+            }
             Node::Card {
                 press, children, ..
             } => {
@@ -836,10 +1480,48 @@ pub fn presses(nodes: &[Node]) -> Vec<&Press> {
                 out.extend(presses(children));
             }
             Node::Columns(children) => out.extend(presses(children)),
+            Node::Plugin(tile) => out.extend([&tile.enable, &tile.star, &tile.open]),
+            Node::Dropdown {
+                toggle,
+                options,
+                open,
+                ..
+            } => {
+                out.push(toggle);
+                if *open {
+                    out.extend(options.iter().map(|b| &b.press));
+                }
+            }
+            Node::Modal(modal) => {
+                out.push(&modal.close);
+                out.extend(modal.links.iter().map(|b| &b.press));
+                out.extend(presses(&modal.children));
+            }
+            Node::Banner { buttons, .. } => out.extend(buttons.iter().map(|b| &b.press)),
+            Node::Restart { button, .. } => out.push(&button.press),
             _ => {}
         }
     }
     out
+}
+
+/// Whether `node` is, or holds, a dropdown; with `open`, one whose list is open.
+pub fn has_dropdown(node: &Node, open: bool) -> bool {
+    match node {
+        Node::Dropdown { open: is, .. } => *is || !open,
+        Node::Columns(children) | Node::Card { children, .. } => {
+            children.iter().any(|n| has_dropdown(n, open))
+        }
+        _ => false,
+    }
+}
+
+/// The page's modal, if its last node is one, and the nodes under it.
+pub fn split_modal(nodes: &[Node]) -> (&[Node], Option<&Modal>) {
+    match nodes.split_last() {
+        Some((Node::Modal(modal), rest)) => (rest, Some(modal)),
+        _ => (nodes, None),
+    }
 }
 
 #[cfg(test)]

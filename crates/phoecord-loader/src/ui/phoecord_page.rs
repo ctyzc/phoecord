@@ -12,11 +12,14 @@
 
 use super::settings::persist_file;
 use super::system::{RestartError, System};
-use phoecord_transport::config::{Config, Paths, upstream_is_valid};
+use phoecord_transport::config::{Config, Paths, PhoenixTransport, upstream_is_valid};
 use std::path::Path;
 
 /// Where PhoeCord's source code is.
 pub const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// The community Discord (the README's invite), from the page's banner.
+pub const COMMUNITY_URL: &str = "https://discord.gg/dV3pVd2aDY";
 
 /// The languages PhoeCord has strings for, each named in itself.
 pub const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("ru", "Русский")];
@@ -29,6 +32,10 @@ pub const KEYS: &[&str] = &[
     "phoenix-pc-open-folder",
     "phoenix-pc-restart",
     "phoenix-pc-source",
+    "phoenix-pc-banner-title",
+    "phoenix-pc-banner-body",
+    "phoenix-pc-star",
+    "phoenix-pc-community",
     "phoenix-pc-settings",
     "phoenix-pc-language",
     "phoenix-pc-language-system",
@@ -36,6 +43,15 @@ pub const KEYS: &[&str] = &[
     "phoenix-pc-upstream-hint",
     "phoenix-pc-full-ready",
     "phoenix-pc-full-ready-hint",
+    "phoenix-pc-analytics",
+    "phoenix-pc-analytics-hint",
+    "phoenix-pc-updates",
+    "phoenix-pc-updates-hint",
+    "phoenix-pc-transport",
+    "phoenix-pc-transport-hint",
+    "phoenix-pc-transport-auto",
+    "phoenix-pc-transport-proxy",
+    "phoenix-pc-transport-in-process",
     "phoenix-pc-needs-restart",
     "phoenix-pc-err-language",
     "phoenix-pc-err-upstream",
@@ -49,6 +65,10 @@ pub enum QuickAction {
     OpenSettingsFolder,
     RestartDiscord,
     SourceCode,
+    /// The repository, from the banner's "Star on GitHub" (its own press: the tile is another).
+    Star,
+    /// The community Discord, from the banner only (not one of [`QuickAction::ALL`]'s tiles).
+    Community,
 }
 
 impl QuickAction {
@@ -63,6 +83,8 @@ impl QuickAction {
             QuickAction::OpenSettingsFolder => "phoenix-pc-open-folder",
             QuickAction::RestartDiscord => "phoenix-pc-restart",
             QuickAction::SourceCode => "phoenix-pc-source",
+            QuickAction::Star => "phoenix-pc-star",
+            QuickAction::Community => "phoenix-pc-community",
         }
     }
 }
@@ -100,7 +122,12 @@ pub fn run(action: QuickAction, paths: &Paths, system: &dyn System) -> Result<()
             system.open(folder.as_os_str()).map_err(ActionError::Open)
         }
         QuickAction::RestartDiscord => system.restart_client().map_err(ActionError::Restart),
-        QuickAction::SourceCode => system.open(SOURCE_URL.as_ref()).map_err(ActionError::Open),
+        QuickAction::SourceCode | QuickAction::Star => {
+            system.open(SOURCE_URL.as_ref()).map_err(ActionError::Open)
+        }
+        QuickAction::Community => system
+            .open(COMMUNITY_URL.as_ref())
+            .map_err(ActionError::Open),
     }
 }
 
@@ -109,6 +136,47 @@ pub enum Setting {
     Language,
     Upstream,
     FullReady,
+    /// NoTrack on or off: Vencord's "Block Discord Analytics".
+    Analytics,
+    /// `[update] auto`, as the installer window's switch.
+    AutoUpdate,
+    /// `[phoenix] transport`.
+    Transport,
+}
+
+/// The transports the page offers, in its order, with their strings.
+pub const TRANSPORTS: [(PhoenixTransport, &str); 3] = [
+    (PhoenixTransport::Auto, "phoenix-pc-transport-auto"),
+    (PhoenixTransport::Proxy, "phoenix-pc-transport-proxy"),
+    (
+        PhoenixTransport::InProcess,
+        "phoenix-pc-transport-in-process",
+    ),
+];
+
+/// Whether automatic updates are on: `[update] auto` in `config.toml`, on unless set off (the
+/// installer's `update::auto_enabled`, read the same way).
+pub fn auto_update(config: &Config) -> bool {
+    config
+        .extra
+        .get("update")
+        .and_then(|u| u.as_table())
+        .and_then(|u| u.get("auto"))
+        .and_then(|a| a.as_bool())
+        .unwrap_or(true)
+}
+
+fn set_auto_update(config: &mut Config, on: bool) {
+    let update = config
+        .extra
+        .entry("update")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !update.is_table() {
+        *update = toml::Value::Table(toml::Table::new());
+    }
+    if let Some(t) = update.as_table_mut() {
+        t.insert("auto".into(), toml::Value::Boolean(on));
+    }
 }
 
 /// How a setting is drawn.
@@ -170,6 +238,10 @@ pub fn page(config: &Config, ui: &dyn Fn(&str) -> String) -> Page {
     };
     let upstream = config.upstream.clone().unwrap_or_default();
     let bad_upstream = !upstream.trim().is_empty() && !upstream_is_valid(&upstream);
+    let transport = TRANSPORTS
+        .iter()
+        .position(|(t, _)| *t == config.phoenix.transport)
+        .unwrap_or(0);
     let fields = vec![
         Field {
             setting: Setting::Language,
@@ -178,6 +250,40 @@ pub fn page(config: &Config, ui: &dyn Fn(&str) -> String) -> Page {
             input: Input::Choice { options, selected },
             restart_note: None,
             warning: bad_language.then(|| ui("phoenix-pc-err-language")),
+        },
+        Field {
+            setting: Setting::Analytics,
+            label: ui("phoenix-pc-analytics"),
+            hint: Some(ui("phoenix-pc-analytics-hint")),
+            input: Input::Switch {
+                on: config.is_enabled("no_track"),
+            },
+            restart_note: None,
+            warning: None,
+        },
+        Field {
+            setting: Setting::AutoUpdate,
+            label: ui("phoenix-pc-updates"),
+            hint: Some(ui("phoenix-pc-updates-hint")),
+            input: Input::Switch {
+                on: auto_update(config),
+            },
+            restart_note: None,
+            warning: None,
+        },
+        Field {
+            setting: Setting::Transport,
+            label: ui("phoenix-pc-transport"),
+            hint: Some(ui("phoenix-pc-transport-hint")),
+            input: Input::Choice {
+                options: TRANSPORTS
+                    .iter()
+                    .map(|(t, key)| (t.name().to_string(), ui(key)))
+                    .collect(),
+                selected: transport,
+            },
+            restart_note: Some(ui("phoenix-pc-needs-restart")),
+            warning: None,
         },
         Field {
             setting: Setting::Upstream,
@@ -216,6 +322,9 @@ pub enum Edit {
     /// The text of the field; blank unsets it.
     Upstream(String),
     FullReady(bool),
+    Analytics(bool),
+    AutoUpdate(bool),
+    Transport(PhoenixTransport),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +371,11 @@ pub fn apply(config: &mut Config, edit: &Edit) -> Result<(), EditError> {
             config.upstream = (!s.is_empty()).then(|| s.to_string());
         }
         Edit::FullReady(on) => config.phoenix.full_ready = *on,
+        Edit::Analytics(on) => config
+            .set_enabled("no_track", *on)
+            .map_err(|e| EditError::Config(format!("{e:#}")))?,
+        Edit::AutoUpdate(on) => set_auto_update(config, *on),
+        Edit::Transport(t) => config.phoenix.transport = *t,
     }
     Ok(())
 }
@@ -361,6 +475,45 @@ mod tests {
         assert_eq!(c.upstream, None);
         let c = file_commit(&path, &Edit::Language(None)).unwrap();
         assert_eq!(c.language, None);
+    }
+
+    #[test]
+    fn analytics_updates_and_the_transport_are_shown_and_set() {
+        let mut config = Config::default();
+        let p = page(&config, &ui);
+        assert_eq!(
+            field(&p, Setting::Analytics).input,
+            Input::Switch { on: true }
+        );
+        assert_eq!(
+            field(&p, Setting::AutoUpdate).input,
+            Input::Switch { on: true }
+        );
+        assert!(matches!(
+            &field(&p, Setting::Transport).input,
+            Input::Choice { options, selected: 0 } if options.len() == 3 && options[1].0 == "proxy"
+        ));
+        apply(&mut config, &Edit::Analytics(false)).unwrap();
+        apply(&mut config, &Edit::AutoUpdate(false)).unwrap();
+        apply(&mut config, &Edit::Transport(PhoenixTransport::Proxy)).unwrap();
+        assert!(!config.is_enabled("no_track"));
+        assert!(!auto_update(&config));
+        assert_eq!(config.phoenix.transport, PhoenixTransport::Proxy);
+        let p = page(&config, &ui);
+        assert_eq!(
+            field(&p, Setting::Analytics).input,
+            Input::Switch { on: false }
+        );
+        assert!(matches!(
+            &field(&p, Setting::Transport).input,
+            Input::Choice { selected: 1, .. }
+        ));
+        // `[update]` that is not a table is replaced, not an error.
+        config
+            .extra
+            .insert("update".into(), toml::Value::Integer(1));
+        apply(&mut config, &Edit::AutoUpdate(true)).unwrap();
+        assert!(auto_update(&config));
     }
 
     #[test]

@@ -19,11 +19,26 @@
 //! | `menu.get` | loader → proxy | `id` |
 //! | `menu.items` | proxy → loader | `id`, `items` ([`MenuItem`]: `plugin`, `entry`, `label`) |
 //! | `plugins.get` | loader → proxy | `id` |
+//! | `modal.poll` | loader → proxy | `id`; the proxy answers when it has something, or after a while |
+//! | `profile.get` | loader → proxy | `id`, `user` |
+//! | `profile.data` | proxy → loader | `id`, `url?`, `body?` (JSON text) |
+//! | `modal.op` | proxy → loader | `id`, `op?` ([`ModalOp`]: a plugin's window opened or closed) |
+//! | `timeout.get` | loader → proxy | `id`, `message` |
+//! | `timeout.value` | proxy → loader | `id`, `until_ms?`, `hover_only` |
+//! | `menu.show.get` | loader → proxy | `id`, `code`, `target` (a message or channel id) |
+//! | `menu.show.value` | proxy → loader | `id`, `shown` (whether that menu entry applies to the target) |
+//! | `menu.gate.sub` | loader → proxy | `id`; the proxy keeps this connection and pushes `menu.gate.push` lines on it until it closes |
+//! | `menu.gate.push` | proxy → loader | `kind`, `reset?`, `add`, `remove` (ids of one set of `phoecord_plugins::menu_gate::Kind`; `reset` replaces the set) |
+//! | `account.get` | loader → proxy | `id` |
+//! | `account.value` | proxy → loader | `id`, `user_id?` |
+//! | `members.get` | loader → proxy | `id`, `guild` |
+//! | `members.value` | proxy → loader | `id`, `guild`, `members?`, `online?` (MemberCount's counts of a server) |
 //! | `plugins.list` | proxy → loader | `id`, `plugins` ([`PluginInfo`]), `more` (another `plugins.list` with this `id` follows) |
 //!
 //! A line longer than [`MAX_LINE`] bytes, invalid JSON, an unknown `type` or another `v` is an
 //! error, and the receiver drops the connection.
 
+use phoecord_core::{ButtonTone, CloseReason, Modal, ModalButton, ModalItem, UiEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufRead, Read};
@@ -83,6 +98,109 @@ pub enum Msg {
     /// The proxy's answer to `menu.get`: the entries of the plugins that run now.
     #[serde(rename = "menu.items")]
     MenuItems { id: u64, items: Vec<MenuItem> },
+    /// Wait for the next window a plugin of the proxy opens or closes: on the proxy transport
+    /// the plugins run in the proxy, and only the loader can draw.
+    #[serde(rename = "modal.poll")]
+    ModalPoll { id: u64 },
+    /// The proxy's answer to `modal.poll`; no `op` when nothing happened in time.
+    #[serde(rename = "modal.op")]
+    ModalOp {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op: Option<ModalOp>,
+    },
+    /// Ask about the timeout of a message's author (ShowTimeoutDuration).
+    #[serde(rename = "timeout.get")]
+    TimeoutGet { id: u64, message: u64 },
+    /// The proxy's answer to `timeout.get`; no `until_ms` when the author has no running timeout.
+    #[serde(rename = "timeout.value")]
+    TimeoutValue {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<i64>,
+        #[serde(default)]
+        hover_only: bool,
+    },
+    /// Ask whether a plugin's menu entry applies to a message or channel (`code` is
+    /// `phoecord_plugins::menu_gate::code`).
+    #[serde(rename = "menu.show.get")]
+    MenuShowGet { id: u64, code: u8, target: u64 },
+    /// The proxy's answer to `menu.show.get`.
+    #[serde(rename = "menu.show.value")]
+    MenuShowValue { id: u64, shown: bool },
+    /// Subscribe to the menu gate's data: this connection stays open and the proxy pushes the
+    /// sets of `phoecord_plugins::menu_gate::Kind` on it, so the loader decides which menu entries
+    /// fit a target at once, with no `menu.show.get` per target. An older proxy drops the
+    /// connection (an unknown `type`), and the loader keeps asking.
+    #[serde(rename = "menu.gate.sub")]
+    MenuGateSub { id: u64 },
+    /// A change to one set the menu gate decides from (pushed on a `menu.gate.sub` connection).
+    /// `reset` first empties the set (the whole set follows, in as many lines as it needs); `add`
+    /// and `remove` are ids. A line with nothing in it is a keep-alive.
+    #[serde(rename = "menu.gate.push")]
+    MenuGatePush {
+        kind: u8,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<u64>,
+    },
+    /// Ask whose account this is: the observer can miss the `READY` that says so.
+    #[serde(rename = "account.get")]
+    AccountGet { id: u64 },
+    /// The proxy's answer to `account.get`; no `user_id` before it has seen the `READY`.
+    #[serde(rename = "account.value")]
+    AccountValue {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<u64>,
+    },
+    /// Ask who owns a server: the loader's names model reads the gateway only, and a server it
+    /// never read an owner for has no crown. The proxy reads the REST answers too.
+    #[serde(rename = "owner.get")]
+    OwnerGet { id: u64, guild: u64 },
+    /// The proxy's answer to `owner.get`; no `owner` when it does not know either.
+    #[serde(rename = "owner.value")]
+    OwnerValue {
+        id: u64,
+        guild: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<u64>,
+        /// What the proxy fetched of a server the gateway never carried (`id`, `owner_id`,
+        /// `roles`), for the names model; an older proxy sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+    },
+    /// Ask for MemberCount's counts of a server (the server list's tooltip, P.81): on the proxy
+    /// transport the plugin runs in the proxy, which also asks Discord for the exact counts.
+    #[serde(rename = "members.get")]
+    MembersGet { id: u64, guild: u64 },
+    /// The proxy's answer to `members.get`; a number is absent while it is not known.
+    #[serde(rename = "members.value")]
+    MembersValue {
+        id: u64,
+        guild: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        members: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        online: Option<u64>,
+    },
+    /// Ask for the profile answer of a user the client got: on the proxy transport only the
+    /// proxy sees it, and the loader's profile sections are made from it.
+    #[serde(rename = "profile.get")]
+    ProfileGet { id: u64, user: u64 },
+    /// The proxy's answer to `profile.get`: the request's URL and the parts of the answer the
+    /// sections use (as the plugins left them); absent when no answer is kept for that user.
+    #[serde(rename = "profile.data")]
+    ProfileData {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+    },
     /// Ask for every plugin the settings tab lists (2.3.3, on the proxy transport, where the
     /// loader has no engine of its own).
     #[serde(rename = "plugins.get")]
@@ -96,6 +214,153 @@ pub enum Msg {
         #[serde(default)]
         more: bool,
     },
+    /// Where Phoenix keeps its data (the folder holding `store/<account>/cache.sqlite`), as the
+    /// loader inside it found it: the proxy's MessageLogger reads a message deleted before
+    /// PhoeCord saw it from there, read-only. No answer. An older proxy drops the connection.
+    #[serde(rename = "phoenix.store")]
+    PhoenixStore { dir: String },
+    /// Subscribe to MessageLogger's marks: this connection stays open and the proxy pushes every
+    /// mark (`logger.push`), so the loader's message rows draw deleted and edited messages as an
+    /// in-process launch does. While a loader is subscribed the proxy's MessageLogger leaves the
+    /// messages' text alone and drops the deletions it keeps, as Sunbird does. An older proxy
+    /// drops the connection (an unknown `type`), and the text stays marked.
+    #[serde(rename = "logger.sub")]
+    LoggerSub { id: u64 },
+    /// A change to MessageLogger's marks (pushed on a `logger.sub` connection): `reset` first
+    /// empties the loader's copy; `marks` are put (a new one or a changed one, whole), `remove`
+    /// are ids that no longer have one. A line with nothing in it is a keep-alive.
+    #[serde(rename = "logger.push")]
+    LoggerPush {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<WireMark>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<u64>,
+    },
+}
+
+/// One MessageLogger mark on the pipe (`phoecord_plugins::message_logger::Mark`, what the row
+/// draws): times in Unix milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMark {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<u64>,
+    #[serde(default)]
+    pub channel: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<WireChange>,
+    /// The message's text now, sent with its history only: the row puts the earlier versions
+    /// above that text. An older proxy leaves it out (they then go under the message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+/// One line of a mark's history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireChange {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+    pub at: u64,
+}
+
+/// What one `logger.push` line may hold of marks, leaving room for the rest of the line.
+const LOGGER_BUDGET: usize = MAX_LINE - 1024;
+
+/// The `logger.push` lines that put `marks` and remove `remove`, `reset` on the first. A mark too
+/// long for one line loses its oldest history lines until it fits. Always at least one line.
+pub fn logger_lines(reset: bool, marks: Vec<WireMark>, remove: &[u64]) -> Vec<Msg> {
+    let size = |m: &WireMark| serde_json::to_vec(m).map_or(usize::MAX, |v| v.len() + 1);
+    let mut out = Vec::new();
+    let mut batch: Vec<WireMark> = Vec::new();
+    let mut used = 0;
+    for mut mark in marks {
+        while size(&mark) > LOGGER_BUDGET && !mark.changes.is_empty() {
+            mark.changes.remove(0);
+        }
+        if size(&mark) > LOGGER_BUDGET || mark.changes.is_empty() {
+            mark.current = None;
+        }
+        let len = size(&mark);
+        if len > LOGGER_BUDGET {
+            continue;
+        }
+        if used + len > LOGGER_BUDGET {
+            out.push(std::mem::take(&mut batch));
+            used = 0;
+        }
+        used += len;
+        batch.push(mark);
+    }
+    if !batch.is_empty() {
+        out.push(batch);
+    }
+    let mut lines: Vec<Msg> = out
+        .into_iter()
+        .map(|marks| Msg::LoggerPush {
+            reset: false,
+            marks,
+            remove: Vec::new(),
+        })
+        .collect();
+    for chunk in remove.chunks(GATE_CHUNK) {
+        lines.push(Msg::LoggerPush {
+            reset: false,
+            marks: Vec::new(),
+            remove: chunk.to_vec(),
+        });
+    }
+    if lines.is_empty() && reset {
+        lines.push(Msg::LoggerPush {
+            reset: true,
+            marks: Vec::new(),
+            remove: Vec::new(),
+        });
+    } else if let Some(Msg::LoggerPush { reset: r, .. }) = lines.first_mut() {
+        *r = reset;
+    }
+    lines
+}
+
+/// The most ids one `menu.gate.push` line carries (20 digits and a comma each fit [`MAX_LINE`]
+/// with room to spare).
+pub const GATE_CHUNK: usize = 2_500;
+
+/// The `menu.gate.push` lines that make `kind` go from one set to the other: `reset` starts with
+/// the whole set in `add`, else `add` and `remove` are the difference. Always at least one line.
+pub fn gate_lines(kind: u8, reset: bool, add: &[u64], remove: &[u64]) -> Vec<Msg> {
+    let mut out = Vec::new();
+    for (i, chunk) in add.chunks(GATE_CHUNK).enumerate() {
+        out.push(Msg::MenuGatePush {
+            kind,
+            reset: reset && i == 0,
+            add: chunk.to_vec(),
+            remove: Vec::new(),
+        });
+    }
+    for chunk in remove.chunks(GATE_CHUNK) {
+        out.push(Msg::MenuGatePush {
+            kind,
+            reset: false,
+            add: Vec::new(),
+            remove: chunk.to_vec(),
+        });
+    }
+    if reset && add.is_empty() {
+        out.push(Msg::MenuGatePush {
+            kind,
+            reset: true,
+            add: Vec::new(),
+            remove: Vec::new(),
+        });
+    }
+    out
 }
 
 /// One plugin for the settings tab, its setting labels already in the user's language.
@@ -130,6 +395,48 @@ pub struct SettingInfo {
     pub options: Vec<Value>,
     /// The label, translated.
     pub label: String,
+    /// A choice's options as they read, translated, one for each of `options`; empty from an
+    /// older proxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_labels: Vec<String>,
+    /// A number's lowest and highest value; absent when unlimited or from an older proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+/// The string key naming option `value` of the setting labelled `label`: `<label>-option-<value>`,
+/// with a link cut to its file's name and what a Fluent identifier cannot hold turned into `-`.
+pub fn option_key(label: &str, value: &str) -> String {
+    let value: String = short_value(value)
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || c == '_' => c,
+            _ => '-',
+        })
+        .collect();
+    format!("{label}-option-{value}")
+}
+
+/// An option as it reads without a label: a link's file name without `.json`, else the value.
+fn short_value(value: &str) -> &str {
+    match value.rsplit_once('/') {
+        Some((_, name)) if value.starts_with("https://") => name.trim_end_matches(".json"),
+        _ => value,
+    }
+}
+
+/// The text of one option of the setting labelled `label`: the plugin's own string
+/// ([`option_key`]) as `t` gives it (the key itself when it has none), else the value.
+pub fn option_text(t: &dyn Fn(&str) -> String, label: &str, value: &str) -> String {
+    let key = option_key(label, value);
+    let text = t(&key);
+    if text == key {
+        short_value(value).to_string()
+    } else {
+        text
+    }
 }
 
 /// `plugins` as `plugins.list` replies to request `id`, each line at most [`MAX_LINE`] bytes. A
@@ -176,9 +483,21 @@ pub struct MenuItem {
     pub plugin: String,
     pub entry: String,
     pub label: String,
-    /// The menu it goes in: `message` (absent from older proxies), `user`, `channel`, `server`.
+    /// The menu it goes in: `message` (absent from older proxies), `user`, `channel`, `server`,
+    /// `chat_bar` (a chat bar button, no ids).
     #[serde(default = "message_menu")]
     pub menu: String,
+    /// A switch's button: whether it is on (absent for other entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// The client icon a context menu shows beside it, by name (absent: none, and from older
+    /// proxies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The condition it is drawn under ([`phoecord_core::MenuWhen::name`]); absent: always, and
+    /// from older proxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
 }
 
 fn message_menu() -> String {
@@ -232,6 +551,339 @@ pub fn parse_menu_action(payload: &Value) -> Option<(String, String, Click)> {
         message_id: id("message_id"),
     };
     Some((s("plugin")?, s("entry")?, click))
+}
+
+/// A plugin's window opening or closing, as the proxy tells the loader.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum ModalOp {
+    Open { plugin: String, modal: WireModal },
+    Close { plugin: String, modal: String },
+}
+
+/// A [`Modal`] on the wire.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireModal {
+    pub id: String,
+    pub title: String,
+    /// The left pane of a two-pane window ([`Modal::side`]); absent from an older proxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side: Vec<WireItem>,
+    #[serde(default)]
+    pub body: Vec<WireItem>,
+    #[serde(default)]
+    pub buttons: Vec<WireButton>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireItem {
+    Text {
+        text: String,
+    },
+    Muted {
+        text: String,
+    },
+    Alert {
+        text: String,
+    },
+    Field {
+        id: String,
+        label: String,
+    },
+    Image {
+        url: String,
+        width: u32,
+        height: u32,
+    },
+    Row {
+        action: String,
+        title: String,
+        detail: String,
+        tag: String,
+    },
+    Choice {
+        action: String,
+        label: String,
+        open: bool,
+        options: Vec<String>,
+        picked: Option<usize>,
+    },
+    Entry {
+        action: String,
+        label: String,
+        #[serde(default)]
+        color: Option<u32>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        selected: bool,
+    },
+    Flag {
+        label: String,
+        #[serde(default)]
+        state: Option<bool>,
+        #[serde(default)]
+        info: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireButton {
+    pub id: String,
+    pub label: String,
+    /// `primary`, `danger`, `corner`, else plain.
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub keep_open: bool,
+}
+
+impl WireItem {
+    /// An item on the wire; `None` for a kind this protocol does not carry.
+    fn from_item(item: &ModalItem) -> Option<WireItem> {
+        Some(match item {
+            ModalItem::Text(t) => WireItem::Text { text: t.clone() },
+            ModalItem::Muted(t) => WireItem::Muted { text: t.clone() },
+            ModalItem::Alert(t) => WireItem::Alert { text: t.clone() },
+            ModalItem::Field { id, label } => WireItem::Field {
+                id: id.clone(),
+                label: label.clone(),
+            },
+            ModalItem::Image { url, width, height } => WireItem::Image {
+                url: url.clone(),
+                width: *width,
+                height: *height,
+            },
+            ModalItem::Row {
+                action,
+                title,
+                detail,
+                tag,
+            } => WireItem::Row {
+                action: action.clone(),
+                title: title.clone(),
+                detail: detail.clone(),
+                tag: tag.clone(),
+            },
+            ModalItem::Choice {
+                action,
+                label,
+                open,
+                options,
+                picked,
+            } => WireItem::Choice {
+                action: action.clone(),
+                label: label.clone(),
+                open: *open,
+                options: options.clone(),
+                picked: *picked,
+            },
+            ModalItem::Entry {
+                action,
+                label,
+                color,
+                icon,
+                selected,
+            } => WireItem::Entry {
+                action: action.clone(),
+                label: label.clone(),
+                color: *color,
+                icon: icon.clone(),
+                selected: *selected,
+            },
+            ModalItem::Flag {
+                label,
+                state,
+                info,
+                note,
+            } => WireItem::Flag {
+                label: label.clone(),
+                state: *state,
+                info: info.clone(),
+                note: note.clone(),
+            },
+            _ => return None,
+        })
+    }
+
+    fn into_item(self) -> ModalItem {
+        match self {
+            WireItem::Text { text } => ModalItem::Text(text),
+            WireItem::Muted { text } => ModalItem::Muted(text),
+            WireItem::Alert { text } => ModalItem::Alert(text),
+            WireItem::Field { id, label } => ModalItem::Field { id, label },
+            WireItem::Image { url, width, height } => ModalItem::Image { url, width, height },
+            WireItem::Row {
+                action,
+                title,
+                detail,
+                tag,
+            } => ModalItem::Row {
+                action,
+                title,
+                detail,
+                tag,
+            },
+            WireItem::Choice {
+                action,
+                label,
+                open,
+                options,
+                picked,
+            } => ModalItem::Choice {
+                action,
+                label,
+                open,
+                options,
+                picked,
+            },
+            WireItem::Entry {
+                action,
+                label,
+                color,
+                icon,
+                selected,
+            } => ModalItem::Entry {
+                action,
+                label,
+                color,
+                icon,
+                selected,
+            },
+            WireItem::Flag {
+                label,
+                state,
+                info,
+                note,
+            } => ModalItem::Flag {
+                label,
+                state,
+                info,
+                note,
+            },
+        }
+    }
+}
+
+impl From<&Modal> for WireModal {
+    fn from(m: &Modal) -> WireModal {
+        WireModal {
+            id: m.id.clone(),
+            title: m.title.clone(),
+            side: m.side.iter().filter_map(WireItem::from_item).collect(),
+            body: m.body.iter().filter_map(WireItem::from_item).collect(),
+            buttons: m
+                .buttons
+                .iter()
+                .map(|b| WireButton {
+                    id: b.id.clone(),
+                    label: b.label.clone(),
+                    tone: match b.tone {
+                        ButtonTone::Primary => "primary",
+                        ButtonTone::Danger => "danger",
+                        ButtonTone::Corner => "corner",
+                        _ => "plain",
+                    }
+                    .into(),
+                    keep_open: b.keep_open,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<WireModal> for Modal {
+    fn from(w: WireModal) -> Modal {
+        let mut m = Modal::new(w.id, w.title);
+        for item in w.side {
+            m = m.with_side(item.into_item());
+        }
+        for item in w.body {
+            m = m.with(item.into_item());
+        }
+        for b in w.buttons {
+            let tone = match b.tone.as_str() {
+                "primary" => ButtonTone::Primary,
+                "danger" => ButtonTone::Danger,
+                "corner" => ButtonTone::Corner,
+                _ => ButtonTone::Plain,
+            };
+            let mut button = ModalButton::new(b.id, b.label).tone(tone);
+            if b.keep_open {
+                button = button.keep_open();
+            }
+            m = m.button(button);
+        }
+        m
+    }
+}
+
+/// What the user did with a window of a proxy plugin, or with the Spotify player card's buttons
+/// (`PlayerAction`, #544: on a proxy launch the plugin that calls Spotify runs in the proxy), as a
+/// `ui.event`: name `modal_event`.
+pub fn modal_event(plugin: &str, event: &UiEvent<'_>) -> Option<Msg> {
+    let mut p = serde_json::Map::new();
+    p.insert("plugin".into(), plugin.into());
+    p.insert("kind".into(), event.name().into());
+    match event {
+        UiEvent::ModalField {
+            modal,
+            field,
+            value,
+        } => {
+            p.insert("modal".into(), (*modal).into());
+            p.insert("field".into(), (*field).into());
+            p.insert("value".into(), (*value).into());
+        }
+        UiEvent::ModalAction { modal, action } => {
+            p.insert("modal".into(), (*modal).into());
+            p.insert("action".into(), (*action).into());
+        }
+        UiEvent::ModalClosed { modal, reason } => {
+            p.insert("modal".into(), (*modal).into());
+            p.insert("reason".into(), reason.name().into());
+        }
+        UiEvent::PlayerAction { action } => {
+            p.insert("action".into(), (*action).into());
+        }
+        _ => return None,
+    }
+    Some(Msg::UiEvent {
+        name: "modal_event".into(),
+        payload: Value::Object(p),
+    })
+}
+
+/// The fields of a `modal_event` payload: the plugin and the event it gets.
+pub fn parse_modal_event(payload: &Value) -> Option<(&str, UiEvent<'_>)> {
+    let s = |k: &str| payload.get(k)?.as_str();
+    let plugin = s("plugin")?;
+    if s("kind") == Some("player_action") {
+        return Some((
+            plugin,
+            UiEvent::PlayerAction {
+                action: s("action")?,
+            },
+        ));
+    }
+    let modal = s("modal")?;
+    let event = match (s("field"), s("action"), s("reason")) {
+        (Some(field), _, _) => UiEvent::ModalField {
+            modal,
+            field,
+            value: s("value")?,
+        },
+        (None, Some(action), _) => UiEvent::ModalAction { modal, action },
+        (None, None, Some(reason)) => UiEvent::ModalClosed {
+            modal,
+            reason: CloseReason::ALL.into_iter().find(|r| r.name() == reason)?,
+        },
+        _ => return None,
+    };
+    Some((plugin, event))
 }
 
 /// A message on the wire.
@@ -324,6 +976,27 @@ pub fn pipe_name(user_sid: &str) -> String {
     format!(r"\\.\pipe\phoecord-{user_sid}")
 }
 
+/// The pipe of a portable run (PhoeCord Portable): `\\.\pipe\phoecord-<SID>-p<12 hex of the root>`,
+/// so a portable PhoeCord and an installed one (or two portable folders) run side by side. The
+/// root is compared case-insensitively with `/` as `\\` and without a `\\?\` prefix, so the proxy
+/// (its executable's folder) and the loader (`PHOECORD_PORTABLE_ROOT`) name the same pipe.
+pub fn portable_pipe_name(user_sid: &str, root: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let text = canon
+        .display()
+        .to_string()
+        .replace('/', "\\")
+        .to_lowercase();
+    let text = text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .trim_end_matches('\\');
+    let digest = Sha256::digest(text.as_bytes());
+    let short: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!(r"\\.\pipe\phoecord-{user_sid}-p{short}")
+}
+
 /// Waits (ms) before each connection attempt of the loader; after the last one it gives up. The
 /// proxy usually runs already (the client is started by `phoecord launch`), and when it starts a
 /// moment later the later attempts catch it.
@@ -361,6 +1034,175 @@ pub fn describe_connection(hello: &Msg, status: Option<&Msg>) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
+    use phoecord_core::{ButtonTone, CloseReason, Modal, ModalButton, UiEvent};
+
+    #[test]
+    fn a_whole_gate_set_fits_in_lines_and_a_reset_comes_first_once() {
+        let ids: Vec<u64> = (0..7_000).map(|i| u64::MAX - i).collect();
+        let lines = super::gate_lines(3, true, &ids, &[]);
+        assert_eq!(lines.len(), 3);
+        let mut got = Vec::new();
+        for (i, m) in lines.iter().enumerate() {
+            // Every line is a legal line of the pipe, the longest ids included.
+            let wire = super::encode_line(m).unwrap();
+            let super::Msg::MenuGatePush {
+                kind,
+                reset,
+                add,
+                remove,
+            } = super::decode_line(&wire).unwrap()
+            else {
+                panic!("{m:?}");
+            };
+            assert_eq!((kind, reset, remove.is_empty()), (3, i == 0, true));
+            got.extend(add);
+        }
+        assert_eq!(got, ids);
+    }
+
+    #[test]
+    fn member_counts_cross_the_pipe_and_an_unknown_one_is_left_out() {
+        let ask = super::Msg::MembersGet { id: 1, guild: 42 };
+        let wire = super::encode_line(&ask).unwrap();
+        assert_eq!(super::decode_line(&wire).unwrap(), ask);
+        let reply = super::Msg::MembersValue {
+            id: 1,
+            guild: 42,
+            members: Some(1500),
+            online: None,
+        };
+        let wire = super::encode_line(&reply).unwrap();
+        assert!(!String::from_utf8_lossy(&wire).contains("online"));
+        assert_eq!(super::decode_line(&wire).unwrap(), reply);
+    }
+
+    #[test]
+    fn an_empty_reset_is_one_line_and_a_delta_with_nothing_is_none() {
+        assert_eq!(super::gate_lines(1, true, &[], &[]).len(), 1);
+        assert!(super::gate_lines(1, false, &[], &[]).is_empty());
+        let lines = super::gate_lines(2, false, &[5], &[6, 7]);
+        assert_eq!(lines.len(), 2);
+        assert!(matches!(&lines[1], super::Msg::MenuGatePush { remove, .. } if remove == &[6, 7]));
+    }
+
+    #[test]
+    fn rows_and_dropdowns_cross_the_pipe() {
+        let modal = phoecord_core::Modal::new("w", "t")
+            .with(phoecord_core::ModalItem::Row {
+                action: "row:1".into(),
+                title: "a".into(),
+                detail: "b".into(),
+                tag: "c".into(),
+            })
+            .with(phoecord_core::ModalItem::Choice {
+                action: "var:1".into(),
+                label: "l".into(),
+                open: true,
+                options: vec!["x".into()],
+                picked: Some(0),
+            });
+        let wire = super::WireModal::from(&modal);
+        let text = serde_json::to_string(&wire).unwrap();
+        let back: super::WireModal = serde_json::from_str(&text).unwrap();
+        assert_eq!(phoecord_core::Modal::from(back), modal);
+    }
+
+    /// The proxy's plugins run the windows; every part of one must reach the loader that draws it
+    /// (PermissionsViewer's two panes arrived empty when the wire knew neither a side pane nor
+    /// entries and flags).
+    #[test]
+    fn two_panes_with_entries_flags_and_a_corner_close_survive_the_wire() {
+        let mut modal = Modal::new("w", "Roles")
+            .button(ModalButton::new("close", "Close").tone(ButtonTone::Corner));
+        for n in 0..phoecord_core::MAX_ROWS {
+            modal = modal.with_side(phoecord_core::ModalItem::Entry {
+                action: format!("pick:{n}"),
+                label: format!("A role with a longish name {n}"),
+                color: Some(0x99AAB5),
+                icon: (n % 2 == 0)
+                    .then(|| "https://cdn.discordapp.com/role-icons/1/abcdef.png".into()),
+                selected: n == 3,
+            });
+        }
+        for bit in 0..50u8 {
+            modal = modal.with(phoecord_core::ModalItem::Flag {
+                label: format!("Permission {bit}"),
+                state: [Some(true), Some(false), None][usize::from(bit) % 3],
+                info: Some(format!("info:{bit}")),
+                note: (bit == 2).then(|| "What it is for.".into()),
+            });
+        }
+        let msg = super::Msg::ModalOp {
+            id: 1,
+            op: Some(super::ModalOp::Open {
+                plugin: "permissions_viewer".into(),
+                modal: (&modal).into(),
+            }),
+        };
+        let line = super::encode_line(&msg).expect("a full window fits one line");
+        let Ok(super::Msg::ModalOp {
+            op: Some(super::ModalOp::Open { modal: wire, .. }),
+            ..
+        }) = super::decode_line(&line)
+        else {
+            panic!("not a modal.op");
+        };
+        assert_eq!(Modal::from(wire), modal);
+    }
+
+    #[test]
+    fn a_window_and_what_is_done_with_it_survive_the_wire() {
+        let modal = Modal::new("m", "Title")
+            .text("body")
+            .field("note", "Note")
+            .image("https://example.org/a.png", 10, 20)
+            .button(ModalButton::new("ok", "OK").tone(ButtonTone::Primary))
+            .button(ModalButton::new("copy", "Copy").keep_open());
+        let msg = super::Msg::ModalOp {
+            id: 1,
+            op: Some(super::ModalOp::Open {
+                plugin: "p".into(),
+                modal: (&modal).into(),
+            }),
+        };
+        let line = super::encode_line(&msg).unwrap();
+        let back = super::decode_line(line.strip_suffix(b"\n").unwrap()).unwrap();
+        let super::Msg::ModalOp {
+            op: Some(super::ModalOp::Open { modal: wire, .. }),
+            ..
+        } = back
+        else {
+            panic!("{back:?}");
+        };
+        assert_eq!(Modal::from(wire), modal);
+
+        for event in [
+            UiEvent::ModalField {
+                modal: "m",
+                field: "note",
+                value: "hi",
+            },
+            UiEvent::ModalAction {
+                modal: "m",
+                action: "ok",
+            },
+            UiEvent::ModalClosed {
+                modal: "m",
+                reason: CloseReason::Escape,
+            },
+            UiEvent::PlayerAction { action: "next" },
+        ] {
+            let Some(super::Msg::UiEvent { name, payload }) = super::modal_event("p", &event)
+            else {
+                panic!("{event:?}");
+            };
+            assert_eq!(name, "modal_event");
+            let (plugin, parsed) = super::parse_modal_event(&payload).unwrap();
+            assert_eq!(plugin, "p");
+            assert_eq!(format!("{parsed:?}"), format!("{event:?}"));
+        }
+    }
+
     use super::*;
 
     fn info(id: &str, description_len: usize) -> PluginInfo {
@@ -374,13 +1216,25 @@ mod tests {
             crashed: false,
             rights: vec![],
             settings: vec![SettingInfo {
+                option_labels: Vec::new(),
                 key: "on".into(),
                 kind: "bool".into(),
                 default: Value::Bool(true),
                 options: vec![],
                 label: "On".into(),
+                min: None,
+                max: None,
             }],
         }
+    }
+
+    #[test]
+    fn an_option_without_a_label_reads_as_its_value_and_a_link_as_its_file() {
+        let none = |key: &str| key.to_string();
+        let link = "https://cdn.example/themes/dark-plus.json";
+        assert_eq!(option_text(&none, "setting-shiki-theme", link), "dark-plus");
+        assert_eq!(option_text(&none, "s", "fxtwitter.com"), "fxtwitter.com");
+        assert_eq!(option_key("s", "fxtwitter.com"), "s-option-fxtwitter-com");
     }
 
     #[test]
@@ -479,6 +1333,9 @@ mod tests {
                     entry: "view_raw".into(),
                     label: "Исходник".into(),
                     menu: "message".into(),
+                    on: None,
+                    icon: Some("Code".into()),
+                    when: Some("own_message".into()),
                 }],
             },
         ]
@@ -523,6 +1380,7 @@ mod tests {
         let item: MenuItem =
             serde_json::from_value(json!({"plugin": "p", "entry": "e", "label": "l"})).unwrap();
         assert_eq!(item.menu, "message");
+        assert_eq!(item.when, None, "an older proxy names no condition");
     }
 
     #[test]
@@ -615,6 +1473,27 @@ mod tests {
             Ok(Read1::Line(b"two".to_vec()))
         );
         assert_eq!(read_line(&mut two).unwrap(), Ok(Read1::Eof));
+    }
+
+    #[test]
+    fn portable_pipe_names_differ_from_the_installed_one_and_follow_the_root() {
+        use std::path::Path;
+        let installed = pipe_name("S-1-5-21-1");
+        let a = portable_pipe_name("S-1-5-21-1", Path::new(r"C:\Nope\PhoeCord"));
+        assert!(a.starts_with(r"\\.\pipe\phoecord-S-1-5-21-1-p"));
+        assert_ne!(a, installed);
+        assert_eq!(a.len(), installed.len() + 2 + 12);
+        // Same root spelled differently: same pipe.
+        assert_eq!(
+            a,
+            portable_pipe_name("S-1-5-21-1", Path::new(r"c:\nope\phoecord\\"))
+        );
+        assert_eq!(
+            a,
+            portable_pipe_name("S-1-5-21-1", Path::new("C:/Nope/PhoeCord"))
+        );
+        // Another folder: another pipe.
+        assert_ne!(a, portable_pipe_name("S-1-5-21-1", Path::new(r"D:\Other")));
     }
 
     #[test]

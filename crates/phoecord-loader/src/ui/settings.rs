@@ -15,6 +15,7 @@
 //!
 //! Installing and removing WASM packages from the tab is in [`super::packages`].
 
+use crate::ipc::{option_key, option_text};
 use phoecord_core::{Manifest, SettingKind, SettingSpec, Val};
 use phoecord_transport::config::Config;
 
@@ -50,6 +51,12 @@ pub struct Row {
     /// the host's full trust).
     pub rights: Vec<String>,
     pub controls: Vec<Control>,
+    /// Who made it, one name each (the byline joins them).
+    pub authors: Vec<String>,
+    /// Its name among Vencord's plugins, for a link to Vencord's page of it.
+    pub vencord: Option<String>,
+    /// What it touches: the network, the client's screen, its theme.
+    pub layers: Vec<phoecord_core::Layer>,
 }
 
 /// One setting, ready to draw.
@@ -66,6 +73,9 @@ pub struct Control {
     pub stored: Stored,
     /// For a text, number or list control: [`input_text`] of [`Control::value`].
     pub text: String,
+    /// For a number: the lowest and highest value; the label already names them.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
 }
 
 /// Where a control's value comes from.
@@ -106,6 +116,8 @@ pub const KEYS: &[&str] = &[
     "phoenix-settings-crashed",
     "phoenix-settings-invalid",
     "phoenix-settings-reset",
+    "phoenix-settings-min",
+    "phoenix-settings-max",
     "phoenix-settings-on",
     "phoenix-settings-off",
     "phoenix-settings-list-hint",
@@ -191,6 +203,9 @@ fn row(src: &Source<'_>, m: &Manifest, is_package: bool) -> Row {
         Vec::new()
     };
     Row {
+        authors: m.authors.clone(),
+        vencord: m.vencord.clone(),
+        layers: m.layers.clone(),
         id: m.id.clone(),
         name: m.name.clone(),
         description: m.description.clone(),
@@ -227,17 +242,49 @@ fn control(src: &Source<'_>, plugin: &str, spec: &SettingSpec) -> Control {
     };
     Control {
         key: spec.key.clone(),
-        label: (src.plugin_t)(plugin, &spec.label),
+        label: limited_label(src, (src.plugin_t)(plugin, &spec.label), spec),
+        min: spec.min,
+        max: spec.max,
         kind: spec.kind,
-        text: input_text(&value),
+        // The field shows what the plugin will use: a stored value out of range reads clamped.
+        text: input_text(&spec.clamped(&value)),
         options: spec
             .options
             .iter()
-            .map(|o| (o.clone(), input_text(o)))
+            .map(|o| {
+                let t = |key: &str| (src.plugin_t)(plugin, key);
+                (o.clone(), option_text(&t, &spec.label, &input_text(o)))
+            })
             .collect(),
         default: spec.default.clone(),
         value,
         stored,
+    }
+}
+
+/// `label` followed by the limits of a number setting, "(max 4)" or "(min 1, max 4)".
+fn limited_label(src: &Source<'_>, label: String, spec: &SettingSpec) -> String {
+    if spec.kind != SettingKind::Number {
+        return label;
+    }
+    let mut parts = Vec::new();
+    for (limit, key) in [
+        (spec.min, "phoenix-settings-min"),
+        (spec.max, "phoenix-settings-max"),
+    ] {
+        if let Some(x) = limit {
+            let n = if x.fract() == 0.0 {
+                format!("{}", x as i64)
+            } else {
+                x.to_string()
+            };
+            parts.push(format!("{} {n}", (src.ui)(key)));
+        }
+    }
+    if parts.is_empty() {
+        label
+    } else {
+        format!("{label} ({})", parts.join(", "))
     }
 }
 
@@ -347,7 +394,7 @@ pub fn apply(cfg: &mut Config, manifests: &[Manifest], edit: &Edit) -> Result<()
                     _ => EditError::WrongKind,
                 });
             }
-            let v = to_toml(value).ok_or(EditError::WrongKind)?;
+            let v = to_toml(&spec.clamped(value)).ok_or(EditError::WrongKind)?;
             cfg.plugins
                 .entry(plugin.clone())
                 .or_default()
@@ -375,15 +422,7 @@ fn spec_of<'m>(m: Option<&'m Manifest>, key: &str) -> Result<&'m SettingSpec, Ed
 
 /// A setting value as TOML; `None` for shapes a setting never has.
 pub(crate) fn to_toml(v: &Val) -> Option<toml::Value> {
-    Some(match v {
-        Val::Bool(b) => toml::Value::Boolean(*b),
-        Val::Int(i) => toml::Value::Integer(*i),
-        Val::Big(i) => toml::Value::Integer(i64::try_from(*i).ok()?),
-        Val::Float(f) if f.is_finite() => toml::Value::Float(*f),
-        Val::Str(s) => toml::Value::String(s.clone()),
-        Val::List(items) => toml::Value::Array(items.iter().map(to_toml).collect::<Option<_>>()?),
-        _ => return None,
-    })
+    phoecord_transport::config::toml_of(v)
 }
 
 /// `edit` written to `config.toml` through `persist` (the engine's config lock, a fresh read of
@@ -502,7 +541,7 @@ pub fn from_ipc(infos: &[crate::ipc::PluginInfo]) -> FromIpc {
                     let options = s.options.iter().cloned().map(Val::from_json).collect();
                     SettingSpec::choice(&s.key, options, default, &s.label)
                 } else {
-                    SettingSpec::new(&s.key, kind, default, &s.label)
+                    SettingSpec::new(&s.key, kind, default, &s.label).limits(s.min, s.max)
                 })
             })
             .collect();
@@ -545,8 +584,21 @@ pub fn with_ipc_source<R>(
     let tr = phoecord_i18n::Localizer::new(lang);
     let ui = |key: &str| tr.t(key);
     let rights = |id: &str| rights.get(id).cloned().unwrap_or_default();
-    // The labels came translated.
-    let plugin_t = |_: &str, label: &str| label.to_string();
+    // The labels came translated; the options' ones are looked up by the key the page asks.
+    let mut options = std::collections::HashMap::new();
+    for i in infos {
+        for setting in &i.settings {
+            for (value, text) in setting.options.iter().zip(&setting.option_labels) {
+                let key = option_key(&setting.label, &input_text(&Val::from_json(value.clone())));
+                options.insert((i.id.as_str(), key), text.as_str());
+            }
+        }
+    }
+    let plugin_t = |plugin: &str, label: &str| {
+        options
+            .get(&(plugin, label.to_string()))
+            .map_or_else(|| label.to_string(), |text| text.to_string())
+    };
     f(&Source {
         manifests: &manifests,
         packages: &packages,
@@ -760,6 +812,37 @@ mod tests {
     }
 
     #[test]
+    fn an_out_of_range_number_shows_clamped_but_keeps_its_reset() {
+        let spec =
+            SettingSpec::new("games", SettingKind::Number, Val::Int(2), "s-games").ranged(1.0, 4.0);
+        let mut cfg = Config::default();
+        cfg.plugins
+            .entry("translate".into())
+            .or_default()
+            .insert("games".into(), toml::Value::Integer(6));
+        let ms = manifests();
+        let packages = Vec::new();
+        let crashed: Vec<String> = Vec::new();
+        let src = Source {
+            manifests: &ms,
+            packages: &packages,
+            crashed: &crashed,
+            config: &cfg,
+            rights: &rights,
+            ui: &ui,
+            plugin_t: &plugin_t,
+        };
+        let c = control(&src, "translate", &spec);
+        assert_eq!(c.text, "4", "the field reads what the plugin will use");
+        assert_eq!(
+            c.value,
+            Val::Int(6),
+            "the stored value is kept, so the reset stays"
+        );
+        assert_eq!(c.stored, Stored::Set);
+    }
+
+    #[test]
     fn controls_show_defaults_stored_values_and_bad_values() {
         let mut cfg = Config::default();
         let p = build(&cfg, "");
@@ -771,8 +854,14 @@ mod tests {
         assert_eq!(
             t[0].options,
             [
-                (Val::Str("en".into()), "en".to_string()),
-                (Val::Str("ru".into()), "ru".to_string())
+                (
+                    Val::Str("en".into()),
+                    "translate:s-target-option-en".to_string()
+                ),
+                (
+                    Val::Str("ru".into()),
+                    "translate:s-target-option-ru".to_string()
+                )
             ]
         );
         assert_eq!(t[1].text, "3");
@@ -1070,6 +1159,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn every_choice_of_a_built_in_reads_as_words_in_both_languages() {
+        // A bare number or an upper-case constant as a pill's text says nothing to the user.
+        let strings = phoecord_i18n::PluginStrings::new();
+        for (plugin, lang, ftl) in phoecord_plugins::I18N {
+            strings.set(plugin, lang, ftl);
+        }
+        for lang in ["en", "ru"] {
+            for plugin in phoecord_plugins::builtin() {
+                let m = plugin.manifest();
+                for spec in m.settings.iter().filter(|s| s.kind == SettingKind::Choice) {
+                    for option in &spec.options {
+                        let value = input_text(option);
+                        if value.parse::<i64>().is_err() {
+                            continue;
+                        }
+                        let key = option_key(&spec.label, &value);
+                        let text = strings.t(&m.id, lang, &key, &[]);
+                        // `imgSize` and the like are numbers that mean what they say.
+                        if spec.label != "setting-img-size" {
+                            assert_ne!(text, key, "{lang}: {}: {key} missing", m.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn infos() -> Vec<crate::ipc::PluginInfo> {
         use crate::ipc::{PluginInfo, SettingInfo};
         use serde_json::json;
@@ -1085,18 +1202,24 @@ mod tests {
                 rights: vec![],
                 settings: vec![
                     SettingInfo {
+                        option_labels: Vec::new(),
                         key: "target".into(),
                         kind: "choice".into(),
                         default: json!("en"),
                         options: vec![json!("en"), json!("ru")],
                         label: "Target language".into(),
+                        min: None,
+                        max: None,
                     },
                     SettingInfo {
+                        option_labels: Vec::new(),
                         key: "future".into(),
                         kind: "colour".into(),
                         default: json!("#fff"),
                         options: vec![],
                         label: "From a newer proxy".into(),
+                        min: None,
+                        max: None,
                     },
                 ],
             },

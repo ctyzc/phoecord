@@ -14,6 +14,11 @@
 //! check on disk passed), nothing is hooked, the build is marked failed in the launcher's cache so
 //! the next launch uses the proxy, and this launch runs without network plugins.
 //!
+//! A proxy launch has no transport of its own in the client, but its UI parts still read plugin
+//! state. There [`observer_engine_from`] builds a second, read-only engine (task 2.4.28) that
+//! only learns from the dispatches the client decodes ([`crate::observer`]); [`observer`] is that
+//! engine and [`engine`] the one that feeds the UI, whichever kind this launch has.
+//!
 //! [`InProcessTransport`]: crate::transport::InProcessTransport
 //! [`Clock`]: crate::transport::Clock
 //! [`SendSink`]: crate::transport::SendSink
@@ -25,26 +30,43 @@ use phoecord_transport::{
     config::{Config, Paths},
     host::{Shared, desktop_notify},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// The engine of an in-process launch: every built-in plugin, the WASM packages in
-/// `<data>/plugins/`, enabled as `paths.config` says. A missing `config.toml` means the defaults
-/// (the loader never writes one); an unreadable one is an error, so a broken file does not
-/// silently turn every plugin off. A WASM runtime that does not start only turns packages off.
-pub fn engine_from(
-    paths: &Paths,
-    net: Arc<LoaderNet>,
-    log: &dyn Fn(&str),
-) -> Result<Arc<Engine>, String> {
-    let cfg = if paths.config.is_file() {
-        Config::load(&paths.config).map_err(|e| format!("{}: {e:#}", paths.config.display()))?
+/// `config.toml` as `paths.config` says. A missing file means the defaults (the loader never
+/// writes one); an unreadable one is an error, so a broken file does not silently turn every
+/// plugin off.
+fn read_config(paths: &Paths, log: &dyn Fn(&str)) -> Result<Config, String> {
+    if paths.config.is_file() {
+        Config::load(&paths.config).map_err(|e| format!("{}: {e:#}", paths.config.display()))
     } else {
         log(&format!(
             "{}: not found, the plugins run with their defaults",
             paths.config.display()
         ));
-        Config::default()
-    };
+        Ok(Config::default())
+    }
+}
+
+/// Logs which plugins an engine runs and where the list came from.
+fn log_enabled(engine: &Engine, paths: &Paths, log: &dyn Fn(&str)) {
+    let on = engine.chain.enabled_ids();
+    log(&format!(
+        "engine: {} plugin(s) on from {} ({})",
+        on.len(),
+        paths.config.display(),
+        on.join(", ")
+    ));
+}
+
+/// The engine of an in-process launch: every built-in plugin, the WASM packages in
+/// `<data>/plugins/`, enabled as `paths.config` says. A WASM runtime that does not start only
+/// turns packages off.
+pub fn engine_from(
+    paths: &Paths,
+    net: Arc<LoaderNet>,
+    log: &dyn Fn(&str),
+) -> Result<Arc<Engine>, String> {
+    let cfg = read_config(paths, log)?;
     // `Host::notify` also becomes a toast of the overlay (2.3.21).
     let notify = crate::hooks::overlay::notifier(crate::hooks::overlay::shared(), desktop_notify);
     let mut shared =
@@ -52,12 +74,19 @@ pub fn engine_from(
     shared.config_path = paths.config.clone();
     // A plugin's modal is shown by the layer host's hook, once that is installed (2.3.12).
     shared.modals = Arc::new(crate::ui::modal::SharedSink);
+    // The client's own reply and edit commands, for MessageClickActions (2.4.18).
+    shared.message_commands = Arc::new(crate::hooks::message_command::SharedSink);
+    // The client's own streamer mode switch, for StreamerModeOnStream (P.73).
+    shared.streamer_mode = Arc::new(crate::hooks::streamer_mode::SharedSink);
     let engine = Arc::new(Engine::new(
         Chain::new(phoecord_plugins::builtin()),
         shared,
         cfg,
     ));
     phoecord_plugins::register_strings(&engine.shared.strings);
+    // VoiceMessages records from the default input device (P.14).
+    #[cfg(windows)]
+    phoecord_plugins::voice_messages::set_microphone(Arc::new(crate::microphone::WaveIn::new()));
     match WasmRuntime::new() {
         Ok(rt) => {
             engine.watch_packages(
@@ -67,14 +96,71 @@ pub fn engine_from(
         }
         Err(e) => log(&format!("WASM plugins are off: {e:#}")),
     }
-    let on = engine.chain.enabled_ids();
-    log(&format!(
-        "engine: {} plugin(s) on from {} ({})",
-        on.len(),
-        paths.config.display(),
-        on.join(", ")
-    ));
+    log_enabled(&engine, paths, log);
     Ok(engine)
+}
+
+/// The engine of a proxy launch (task 2.4.28): it only watches. The proxy owns the wire and runs
+/// the whole chain; this one is fed a read-only copy of each dispatch the client decodes and runs
+/// just [`phoecord_plugins::OBSERVER_PLUGINS`], the ones that record state for the loader's UI,
+/// enabled as `paths.config` says (the loader never writes it). Its host has no network, no
+/// toasts, no speech, no modals and no message commands, writes nothing to disk and schedules
+/// nothing ([`Shared::read_only`]). No WASM packages: a package is not known to be harmless.
+///
+/// A `config.toml` that cannot be read does not turn the observer off: every plugin starts off
+/// (said once in `log`), and [`crate::observer::ObserverSink::with_config`] applies the file as
+/// soon as it parses, in the same launch.
+pub fn observer_engine_from(paths: &Paths, log: &dyn Fn(&str)) -> Arc<Engine> {
+    let cfg = read_config(paths, log).unwrap_or_else(|e| {
+        log(&format!(
+            "gateway observer: config.toml cannot be read ({e}); every plugin is off until it is fixed"
+        ));
+        let mut off = Config::default();
+        for id in phoecord_plugins::OBSERVER_PLUGINS {
+            // The ids are plain; setting one cannot fail.
+            let _ = off.set_enabled(id, false);
+        }
+        off
+    });
+    let mut shared = Shared::read_only(paths.data.join("plugins"));
+    // Streamer mode is the client's own state, not the wire's: the observer switches it too
+    // (P.73); the proxy's copy of the plugin is refused and says so once.
+    shared.streamer_mode = Arc::new(crate::hooks::streamer_mode::SharedSink);
+    let engine = Arc::new(Engine::new_observer(
+        Chain::new(phoecord_plugins::builtin_observer()),
+        shared,
+        cfg,
+        phoecord_plugins::OBSERVER_PLUGINS,
+    ));
+    phoecord_plugins::register_strings(&engine.shared.strings);
+    log_enabled(&engine, paths, log);
+    engine
+}
+
+static OBSERVER: OnceLock<Arc<Engine>> = OnceLock::new();
+
+/// Keeps `engine` as this launch's observer (task 2.4.28). The first one wins; `false` when one
+/// is already kept.
+pub fn set_observer(engine: Arc<Engine>) -> bool {
+    OBSERVER.set(engine).is_ok()
+}
+
+/// The observer engine of a proxy launch, once its hook is in. Plugin state for the UI only:
+/// clicks, menus, modals and the player's buttons go through [`running`], which a proxy launch
+/// does not have (there they go to the proxy by pipe).
+pub fn observer() -> Option<Arc<Engine>> {
+    OBSERVER.get().cloned()
+}
+
+/// The engine whose plugins feed the UI in this launch: the in-process transport's when it runs,
+/// else the observer's. What a UI part reads to know whether a plugin is on (`None`: neither
+/// started, so nothing feeds it and a caller keeps its default).
+pub fn engine() -> Option<Arc<Engine>> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(t) = running() {
+        return Some(t.engine().clone());
+    }
+    observer()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -337,6 +423,97 @@ mod tests {
         std::fs::write(&p.config, "[plugins.no_track]\nenabled = true\n").unwrap();
         let engine = engine_from(&p, Arc::new(LoaderNet::new()), &log).unwrap();
         assert!(engine.chain.enabled_ids().iter().any(|id| id == "no_track"));
+    }
+
+    #[test]
+    fn the_observer_runs_only_the_allowlist_from_the_config() {
+        let p = paths("observer");
+        std::fs::write(
+            &p.config,
+            "[plugins.call_timer]\nenabled = true\n[plugins.message_logger]\nenabled = true\n\
+             [plugins.no_track]\nenabled = true\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&p.config).unwrap();
+        let (_, log) = lines();
+        let engine = observer_engine_from(&p, &log);
+        let on = engine.chain.enabled_ids();
+        assert!(on.iter().any(|id| id == "call_timer"), "{on:?}");
+        assert!(!on.iter().any(|id| id == "message_logger"), "{on:?}");
+        assert!(!on.iter().any(|id| id == "no_track"), "{on:?}");
+        assert!(
+            on.iter()
+                .all(|id| phoecord_plugins::OBSERVER_PLUGINS.contains(&id.as_str())),
+            "{on:?}"
+        );
+        assert!(engine.shared.is_read_only());
+        assert!(!engine.shared.net.signed_in(), "no network");
+        assert_eq!(std::fs::read_to_string(&p.config).unwrap(), before);
+        assert!(!p.data.exists(), "nothing written under the data dir");
+    }
+
+    #[test]
+    fn a_broken_config_starts_the_observer_with_every_plugin_off_until_it_is_fixed() {
+        use crate::observer::ObserverSink;
+        let p = paths("observer-broken");
+        std::fs::write(&p.config, "this is = = not toml").unwrap();
+        let (got, log) = lines();
+        let engine = observer_engine_from(&p, &log);
+        assert!(engine.chain.enabled_ids().is_empty(), "nothing is on");
+        let said = got.lock().unwrap().clone();
+        let broken: Vec<_> = said
+            .iter()
+            .filter(|l| l.starts_with("gateway observer: config.toml cannot be read ("))
+            .collect();
+        assert_eq!(broken.len(), 1, "{said:?}");
+        assert!(broken[0].ends_with("); every plugin is off until it is fixed"));
+
+        // Still broken, and then fixed: the plugins come on in the same launch.
+        let out: crate::hooks::guard::LogFn = Arc::new(|_| {});
+        let sink = ObserverSink::with_config(engine.clone(), p.config.clone(), out);
+        let t0 = std::time::Instant::now();
+        sink.refresh(t0);
+        assert!(engine.chain.enabled_ids().is_empty());
+        std::fs::write(
+            &p.config,
+            "[plugins.call_timer]\nenabled = true\n[plugins.typing_indicator]\nenabled = true\n",
+        )
+        .unwrap();
+        sink.refresh(t0 + 2 * crate::observer::CONFIG_CHECK_EVERY);
+        let on = engine.chain.enabled_ids();
+        assert!(on.iter().any(|id| id == "call_timer"), "{on:?}");
+        // Broken again: the last good config stays in force.
+        std::fs::write(&p.config, "[plugins.call_timer\nenabled = ").unwrap();
+        sink.refresh(t0 + 4 * crate::observer::CONFIG_CHECK_EVERY);
+        assert_eq!(engine.chain.enabled_ids(), on);
+    }
+
+    #[test]
+    fn the_observer_follows_a_switch_off_in_the_config() {
+        let p = paths("observer-off");
+        std::fs::write(&p.config, "[plugins.call_timer]\nenabled = false\n").unwrap();
+        let (_, log) = lines();
+        let engine = observer_engine_from(&p, &log);
+        assert!(
+            !engine
+                .chain
+                .enabled_ids()
+                .iter()
+                .any(|id| id == "call_timer")
+        );
+    }
+
+    #[test]
+    fn the_observer_is_kept_once_and_is_what_engine_answers_without_a_transport() {
+        assert!(observer().is_none() && engine().is_none());
+        let p = paths("kept");
+        let (_, log) = lines();
+        let first = observer_engine_from(&p, &log);
+        assert!(set_observer(first.clone()));
+        let second = observer_engine_from(&p, &log);
+        assert!(!set_observer(second), "the first one stays");
+        assert!(Arc::ptr_eq(&observer().unwrap(), &first));
+        assert!(Arc::ptr_eq(&engine().unwrap(), &first));
     }
 
     #[test]

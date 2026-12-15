@@ -7,7 +7,13 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Account {
+    /// The account of the newest `READY`. The client may hold several accounts (the account
+    /// switcher), each with its own gateway connection through the same proxy, so this is only the
+    /// fallback for an event whose connection is unknown; an event that knows its connection reads
+    /// that connection's account (`ProxyHost::with_session`).
     pub user_id: Option<u64>,
+    /// Every account a `READY` or an `IDENTIFY` token named this run.
+    pub known_ids: std::collections::BTreeSet<u64>,
     /// The real Nitro tier (0 = none), before Fake Nitro changes what the client sees.
     pub premium_type: i64,
     pub guild_emojis: HashMap<u64, HashSet<u64>>,
@@ -16,6 +22,48 @@ pub struct Account {
     pub group_names: HashMap<u64, String>,
     pub user_names: HashMap<u64, String>,
     self_actions: HashMap<String, Instant>,
+    /// The servers the client's last `IDENTIFY` held in its cache (before `full_ready` emptied
+    /// them): the ones `READY` is expected to carry.
+    pub cached_guilds: Vec<u64>,
+    /// The servers a `READY` or a `GUILD_CREATE` carried this session.
+    pub seen_guilds: HashSet<u64>,
+}
+
+/// The account a user token belongs to: the first segment of a user token is the base64 of the
+/// account's id (digits). `None` for a token of another shape or garbage.
+pub fn token_user_id(token: &str) -> Option<u64> {
+    let first = token.trim().split('.').next()?;
+    if first.is_empty() || first.len() > 32 {
+        return None;
+    }
+    let (mut bits, mut have) = (0u32, 0u32);
+    let mut out = Vec::new();
+    for c in first.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(v);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    if out.is_empty() || !out.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(&out)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|&id| id > 0)
 }
 
 fn display_name(u: &Val) -> Option<String> {
@@ -44,6 +92,7 @@ impl Account {
 
     fn guild(&mut self, g: &Val) {
         let Some(id) = g.id_at(&["id"]) else { return };
+        self.seen_guilds.insert(id);
         if let Some(name) = g
             .str_at(&["name"])
             .or_else(|| g.str_at(&["properties", "name"]))
@@ -102,8 +151,10 @@ impl Account {
     pub fn track(&mut self, t: &str, d: &Val) {
         match t {
             "READY" => {
+                self.seen_guilds.clear();
                 if let Some(u) = d.get("user") {
                     self.user_id = u.id_at(&["id"]);
+                    self.known_ids.extend(self.user_id);
                     self.premium_type = u.at(&["premium_type"]).and_then(Val::as_i64).unwrap_or(0);
                     self.user(u);
                 }
@@ -240,5 +291,24 @@ mod tests {
         a.record_request("DELETE", "/users/@me/guilds/55", None);
         assert!(a.did_myself("guild:55"));
         assert!(!a.did_myself("guild:56"));
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::token_user_id;
+
+    #[test]
+    fn a_user_token_names_its_account() {
+        // base64("1219803151180370021"), then the usual dotted tail.
+        assert_eq!(
+            token_user_id("MTIxOTgwMzE1MTE4MDM3MDAyMQ.GabcDe.secretsecret"),
+            Some(1219803151180370021)
+        );
+        assert_eq!(token_user_id("MTIz.x.y"), Some(123));
+        assert_eq!(token_user_id(""), None);
+        assert_eq!(token_user_id("not a token"), None);
+        // Valid base64, but not digits.
+        assert_eq!(token_user_id("aGVsbG8.x.y"), None);
     }
 }

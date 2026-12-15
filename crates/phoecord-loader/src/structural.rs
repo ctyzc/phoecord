@@ -113,11 +113,37 @@ impl HttpLayout {
     };
 }
 
+/// What the structural locators found on the running build, once the loader ran them.
+static CURRENT: std::sync::OnceLock<Structural> = std::sync::OnceLock::new();
+
+/// The running build's structural targets, once [`set_current`] was called (the loader, early in
+/// its start); `None` before, in tools, and on an exe they cannot read.
+pub fn current() -> Option<&'static Structural> {
+    CURRENT.get()
+}
+
+/// Makes `s` what [`current`] answers; a second call is ignored.
+pub fn set_current(s: Structural) {
+    let _ = CURRENT.set(s);
+}
+
+/// The struct layouts decoded on the running build ([`phoecord_sigs::table::Layouts`]), for the
+/// per-build tables of the hooks to fall back to on a build they have no entry for.
+pub fn layouts() -> Option<&'static phoecord_sigs::table::Layouts> {
+    current().map(|s| &s.targets.layouts)
+}
+
 /// The targets found structurally for the running build, as the loader asks for them.
 #[derive(Clone, Debug)]
 pub struct Structural {
     pub targets: Targets,
 }
+
+/// The image element's size the loader builds (`hooks::image::IMAGE_SIZE`, #438): the
+/// structural `element_image_into_any` is taken only for an element of this size.
+const IMAGE_ELEMENT_SIZE: usize = 0x320;
+#[cfg(feature = "dll")]
+const _: () = assert!(IMAGE_ELEMENT_SIZE == crate::hooks::image::IMAGE_SIZE);
 
 impl Structural {
     /// The RVA a signature name stands for, when the structural locators know that name:
@@ -151,7 +177,23 @@ impl Structural {
             f::APP_NOTIFY => t.frames.as_ref().map(|f| f.notify).map_err(Clone::clone),
             f::BYTES_STATIC => t.bytes_static.clone(),
             f::CLIENT_STATE => t.client_state.clone(),
-            _ => return None,
+            f::USER_BUILDER => t.user_menu.clone(),
+            // 2.4.30: a view render found from its type name; a miss falls back to the table.
+            // A render that is no view of `VIEW_TYPES` (`avatar_render`) is a table name.
+            render if render.ends_with("_render") => {
+                match t.view_renders.iter().find(|(n, _)| n == render) {
+                    Some((_, found)) => found.clone(),
+                    None => t.table.iter().find(|(n, _)| n == render)?.1.clone(),
+                }
+            }
+            // #438: no per-build signature on 0.1.0.2498.
+            f::ELEMENT_IMAGE_INTO_ANY => {
+                t.image_into_any.clone().and_then(|(rva, size)| match size {
+                    IMAGE_ELEMENT_SIZE => Ok(rva),
+                    _ => Err(format!("the image element is {size:#x} bytes")),
+                })
+            }
+            other => t.table.iter().find(|(n, _)| n == other)?.1.clone(),
         };
         Some(found.and_then(|rva| {
             u32::try_from(rva).map_err(|_| format!("{name}: rva {rva:#x} does not fit"))
@@ -335,6 +377,7 @@ mod tests {
                 poll: 0x2000,
                 request: phoecord_sigs::locate::http::RequestLayout {
                     body: 0x78,
+                    empty_tag: 2,
                     url: 0xb0,
                     method: 0xf8,
                     size: 0x168,
@@ -353,6 +396,27 @@ mod tests {
             tweaks: phoecord_sigs::targets::Tweaks::missed("not in this test"),
             calls: miss(),
             collapse_channels: miss(),
+            sound_play: miss(),
+            gif_send: miss(),
+            voice_join: miss(),
+            ctrl_enter: miss(),
+            text_selection: miss(),
+            resolve_font: miss(),
+            pane_commands: miss(),
+            user_menu: miss(),
+            rail: miss(),
+            open_server: miss(),
+            server_tooltip: miss(),
+            mosaic: miss(),
+            folder_grid: miss(),
+            avatar_viewer: miss(),
+            image_into_any: miss(),
+            view_renders: Vec::new(),
+            settings_page: Err("not in this test".into()),
+            access_gate: Err("not in this test".into()),
+            access_enforced: Err("not in this test".into()),
+            table: Vec::new(),
+            layouts: phoecord_sigs::table::Layouts::missed("not in this test"),
         }
     }
 

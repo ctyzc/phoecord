@@ -70,7 +70,8 @@ pub(crate) fn imm_of(value: Value, regs: &Regs) -> Option<u64> {
 
 /// A direct call, or one [`Op`] leaves as [`Op::Other`] since its target
 /// is only in a register or memory.
-pub(crate) const fn calls(step: &Step) -> bool {
+#[must_use]
+pub const fn calls(step: &Step) -> bool {
     match step.native {
         _ if matches!(step.op, Op::Call(_)) => true,
         #[cfg(desktop_locators)]
@@ -84,7 +85,7 @@ pub(crate) const fn calls(step: &Step) -> bool {
 
 /// An indirect jump, a jump table or a tail call through a register, which
 /// [`Op`] leaves as [`Op::Other`].
-const fn jumps_away(step: &Step) -> bool {
+pub(crate) const fn jumps_away(step: &Step) -> bool {
     match step.native {
         #[cfg(desktop_locators)]
         Native::X86(iced_x86::Mnemonic::Jmp) => matches!(step.op, Op::Other),
@@ -237,6 +238,17 @@ pub fn follow(
             copies &= !isa.caller_saved();
         }
         spills.retain(|&(base, _)| step.writes & 1 << base == 0);
+        // A slot another value is stored over no longer holds the copy (Canary 2.0.101441's
+        // header builder stores two different names to one slot, on two paths).
+        if spill.is_none() {
+            match step.op {
+                Op::Store { base, offset, .. } => spills.retain(|&slot| slot != (base, offset)),
+                Op::StorePair { base, offset, .. } => {
+                    spills.retain(|&slot| slot != (base, offset) && slot != (base, offset + 8));
+                }
+                _ => {}
+            }
+        }
         spills.extend(spill);
         if let Some(dst) = alias {
             copies |= 1 << dst;

@@ -44,8 +44,48 @@ pub const AVATAR_AT: usize = 8;
 /// The avatar's size, 0.1.0.2208: `0x170` bytes after its first word.
 pub const AVATAR_LEN: usize = 0x178;
 /// The avatar's size byte, from the avatar's start, 0.1.0.2208 (`cmp byte [rdx+0x176], 0xd` in
-/// its render; 0.1.0.2498 has it at `+0x179`, and its own signature table must say so).
+/// its render; 0.1.0.2498 has it at `+0x179`: other builds' are decoded from their code,
+/// [`layout`]).
 pub const SIZE_AT: usize = 0x176;
+/// The most avatar bytes [`find_link`] reads: its buffer.
+const AVATAR_MAX: usize = 0x200;
+
+/// The avatar's length and its size byte on the running build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub len: usize,
+    pub size_at: usize,
+    /// The status byte (RadialStatus, P.85): `0xff` there draws no status dot. `None` where it
+    /// was not decoded.
+    pub status_at: Option<usize>,
+}
+
+/// 0.1.0.2208's ([`AVATAR_LEN`], [`SIZE_AT`]), read statically from its render.
+pub const LAYOUT_2208: Layout = Layout {
+    len: AVATAR_LEN,
+    size_at: SIZE_AT,
+    status_at: None,
+};
+
+/// The avatar decoded from the running build's code (`phoecord_sigs::table::elements::avatar_layout`:
+/// `+0x179` on 0.1.0.2498, `+0x17a` on 2.0.101321, `+0x17b` on 2.0.101329, `0x180` bytes on each),
+/// when it is plausible for [`find_link`]'s buffer.
+pub fn decoded() -> Option<Layout> {
+    let avatar = *crate::structural::layouts()?.avatar.as_ref().ok()?;
+    (avatar.at == AVATAR_AT && avatar.len <= AVATAR_MAX && avatar.size_at < avatar.len).then_some(
+        Layout {
+            len: avatar.len,
+            size_at: avatar.size_at,
+            status_at: avatar.status_at.filter(|&s| s < avatar.len),
+        },
+    )
+}
+
+/// The layout the hook reads: the decoded one, else 0.1.0.2208's.
+pub fn layout() -> Layout {
+    decoded().unwrap_or(LAYOUT_2208)
+}
+
 /// The sides in pixels the size byte picks from, as the client's render reads them.
 pub const SIDES: [u16; 16] = [
     16, 20, 24, 32, 40, 44, 48, 56, 72, 80, 96, 120, 152, 30, 60, 100,
@@ -74,6 +114,8 @@ impl Picture {
     pub fn menu(&self) -> (&'static str, &'static str, MenuClick) {
         let entry = match self.kind {
             Kind::ServerAvatar => phoecord_plugins::view_icons::MENU_SERVER_AVATAR,
+            // The user menu has one banner entry; a member's own banner opens through it too.
+            Kind::Banner | Kind::ServerBanner => phoecord_plugins::view_icons::MENU_BANNER,
             _ => phoecord_plugins::view_icons::MENU_AVATAR,
         };
         let click = MenuClick::User {
@@ -85,8 +127,9 @@ impl Picture {
     }
 }
 
-/// The user's (or member's) avatar `link` is of: `…/avatars/{user}/{hash}…` or
-/// `…/guilds/{guild}/users/{user}/avatars/{hash}…` on Discord's CDN. Other pictures (a default
+/// The user's (or member's) avatar or banner `link` is of: `…/avatars/{user}/{hash}…`,
+/// `…/guilds/{guild}/users/{user}/avatars/{hash}…`, `…/banners/{user}/{hash}…` or
+/// `…/guilds/{guild}/users/{user}/banners/{hash}…` on Discord's CDN. Other pictures (a default
 /// avatar, a decoration, an icon) are `None`.
 pub fn picture_of(link: &str) -> Option<Picture> {
     let path = link.strip_prefix(CDN)?;
@@ -99,6 +142,10 @@ pub fn picture_of(link: &str) -> Option<Picture> {
         ["avatars", user, hash] if !hash.is_empty() => (*user, None, Kind::Avatar),
         ["guilds", guild, "users", user, "avatars", hash] if !hash.is_empty() => {
             (*user, Some(guild.parse().ok()?), Kind::ServerAvatar)
+        }
+        ["banners", user, hash] if !hash.is_empty() => (*user, None, Kind::Banner),
+        ["guilds", guild, "users", user, "banners", hash] if !hash.is_empty() => {
+            (*user, Some(guild.parse().ok()?), Kind::ServerBanner)
         }
         _ => return None,
     };
@@ -135,8 +182,23 @@ fn string_at(mem: &dyn Memory, ptr: usize, len: usize) -> Option<String> {
 /// The first avatar link the avatar at `avatar` points at: each word followed by a length is
 /// tried as a string.
 pub fn find_link(mem: &dyn Memory, avatar: usize) -> Option<Picture> {
-    let mut words = [0u8; AVATAR_LEN];
-    if !mem.read(avatar, &mut words) {
+    find_link_in(mem, avatar, layout().len, |kind| {
+        matches!(kind, Kind::Avatar | Kind::ServerAvatar)
+    })
+}
+
+/// The first link of a picture `keep` takes among the `len` bytes at `at` (at most
+/// [`AVATAR_MAX`]): each word followed by a length is tried as a string.
+pub fn find_link_in(
+    mem: &dyn Memory,
+    at: usize,
+    len: usize,
+    keep: impl Fn(Kind) -> bool,
+) -> Option<Picture> {
+    let len = len.min(AVATAR_MAX);
+    let mut buffer = [0u8; AVATAR_MAX];
+    let words = &mut buffer[..len];
+    if !mem.read(at, words) {
         return None;
     }
     let word = |i: usize| {
@@ -144,30 +206,131 @@ pub fn find_link(mem: &dyn Memory, avatar: usize) -> Option<Picture> {
         w.copy_from_slice(&words[i * 8..i * 8 + 8]);
         u64::from_le_bytes(w) as usize
     };
-    (0..AVATAR_LEN / 8 - 1).find_map(|i| {
-        let link = string_at(mem, word(i), word(i + 1))?;
-        picture_of(&link)
-    })
+    let pair = |ptr: usize, len: usize| {
+        let link = string_at(mem, ptr, len).or_else(|| string_at(mem, len, ptr))?;
+        picture_of(&link).filter(|picture| keep(picture.kind))
+    };
+    let count = len / 8;
+    (0..count - 1)
+        .find_map(|i| pair(word(i), word(i + 1)))
+        // One level down (3.4.4: the avatars a Linux popout keeps in a plain cell hold no link
+        // among their own words): the words a pointer of the avatar points at.
+        .or_else(|| {
+            (0..count).find_map(|i| {
+                let at = word(i);
+                if at < 0x1_0000 || at % 8 != 0 {
+                    return None;
+                }
+                let mut inner = [0u8; NESTED];
+                if !mem.read(at, &mut inner) {
+                    return None;
+                }
+                let w = |j: usize| {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&inner[j * 8..j * 8 + 8]);
+                    u64::from_le_bytes(b) as usize
+                };
+                (0..NESTED / 8 - 1).find_map(|j| pair(w(j), w(j + 1)))
+            })
+        })
+}
+
+/// How many bytes a pointer of the avatar is searched at.
+const NESTED: usize = 0x80;
+
+/// The avatar's words as one letter each, for the log when no link is found: `0` zero, `n` a
+/// small number, `P` a readable pointer, `s` one to a CDN link, `x` anything else. No value is
+/// written.
+pub fn word_kinds(mem: &dyn Memory, at: usize, len: usize) -> String {
+    (0..len.min(AVATAR_MAX) / 8)
+        .map(|i| match mem.word(at + i * 8) {
+            None => '?',
+            Some(0) => '0',
+            Some(w) if w < 0x1_0000 => 'n',
+            Some(w) => {
+                let mut head = [0u8; CDN.len()];
+                if mem.read(w, &mut head) && head == *CDN.as_bytes()
+                    || mem.read(w + 16, &mut head) && head == *CDN.as_bytes()
+                {
+                    's'
+                } else if mem.word(w).is_some() {
+                    'P'
+                } else {
+                    'x'
+                }
+            }
+        })
+        .collect()
 }
 
 /// The picture of the avatar whose cell `state` points at, when it is drawn at [`MIN_SIDE`] or
 /// more and links a user's avatar.
 pub fn read(mem: &dyn Memory, state: usize) -> Option<Picture> {
-    let cell = mem.word(state)?;
-    // A borrowed cell is the client's business; an empty one has no avatar.
-    if mem.word(cell)? != 0 || mem.word(cell + AVATAR_AT)? as u64 == u64::MAX - 1 {
-        return None;
-    }
-    let avatar = cell + AVATAR_AT;
-    let mut size = [0u8; 1];
-    if !mem.read(avatar + SIZE_AT, &mut size) {
-        return None;
-    }
-    let side = *SIDES.get(usize::from(size[0]))?;
+    read_seen(mem, state).ok()
+}
+
+/// What [`read`] saw of one avatar: its picture, or why none (for the log's first lines).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// The cell is not readable, borrowed or empty.
+    NoAvatar,
+    /// The size byte is past the client's table of sides.
+    OddSize(u8),
+    /// Drawn smaller than [`MIN_SIDE`].
+    Small(u16),
+    /// Drawn at this side, with no user's avatar link among its words.
+    NoLink(u16),
+}
+
+/// [`read`], saying why an avatar gives no picture.
+pub fn read_seen(mem: &dyn Memory, state: usize) -> Result<Picture, Seen> {
+    read_cell(mem, state, Cell::Ref)
+}
+
+/// How a closure keeps the avatar it renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    /// `RefCell<Option<Avatar>>`: the borrow flag, then the avatar ([`AVATAR_AT`]).
+    Ref,
+    /// A plain `Option<Avatar>`: the avatar from the cell's start (Linux 2.0.101321's popout,
+    /// 3.4.4).
+    Plain,
+}
+
+/// [`read_seen`] for a cell of `kind`.
+pub fn read_cell(mem: &dyn Memory, state: usize, kind: Cell) -> Result<Picture, Seen> {
+    let (avatar, side) = avatar_of(mem, state, kind)?;
     if side < MIN_SIDE {
-        return None;
+        return Err(Seen::Small(side));
     }
-    find_link(mem, avatar)
+    find_link(mem, avatar).ok_or(Seen::NoLink(side))
+}
+
+/// Where the avatar of the cell `state` points at starts, and the side it is drawn at.
+pub fn avatar_of(mem: &dyn Memory, state: usize, kind: Cell) -> Result<(usize, u16), Seen> {
+    let cell = mem.word(state).ok_or(Seen::NoAvatar)?;
+    let avatar = match kind {
+        Cell::Ref => {
+            // A borrowed cell is the client's business.
+            if mem.word(cell) != Some(0) {
+                return Err(Seen::NoAvatar);
+            }
+            cell + AVATAR_AT
+        }
+        Cell::Plain => cell,
+    };
+    // An empty one has no avatar.
+    if mem.word(avatar).is_none_or(|w| w as u64 == u64::MAX - 1) {
+        return Err(Seen::NoAvatar);
+    }
+    let mut size = [0u8; 1];
+    if !mem.read(avatar + layout().size_at, &mut size) {
+        return Err(Seen::NoAvatar);
+    }
+    let side = *SIDES
+        .get(usize::from(size[0]))
+        .ok_or(Seen::OddSize(size[0]))?;
+    Ok((avatar, side))
 }
 
 thread_local! {
@@ -192,7 +355,7 @@ impl AvatarClicks {
         let _ = self.menu.set(menu);
     }
 
-    fn key(&self, picture: &Picture) -> usize {
+    pub(crate) fn key(&self, picture: &Picture) -> usize {
         self.actions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -235,9 +398,21 @@ pub struct AvatarHook<M> {
     clicks: Arc<AvatarClicks>,
     log: LogFn,
     off: AtomicBool,
+    /// How the closure this hook is on keeps its avatar.
+    cell: Cell,
+    /// Which first lines were logged: a render, a large avatar without a link, an odd size, a
+    /// clickable avatar (3.4.4: the avatar's click went unseen on Linux, with no line to say why).
+    said: [AtomicBool; 4],
 }
 
 impl<M: Memory + Send + Sync + 'static> AvatarHook<M> {
+    /// Logs `line` the first time for `which` ([`AvatarHook::said`]).
+    fn once(&self, which: usize, line: impl FnOnce() -> String) {
+        if !self.said[which].swap(true, Ordering::AcqRel) {
+            (self.log)(&line());
+        }
+    }
+
     /// # Safety
     /// `builders` must be the client's own functions (with the click functions), and the hook
     /// may run only around the avatar's render closure, on the thread that draws it, with the
@@ -254,6 +429,8 @@ impl<M: Memory + Send + Sync + 'static> AvatarHook<M> {
             clicks,
             log,
             off: AtomicBool::new(false),
+            cell: Cell::Ref,
+            said: [const { AtomicBool::new(false) }; 4],
         }
     }
 }
@@ -263,7 +440,37 @@ impl<M: Memory + Send + Sync + 'static> ViewHook for AvatarHook<M> {
         let picture = if self.off.load(Ordering::Acquire) || self.builders.clicks.is_none() {
             None
         } else {
-            read(&self.memory, call.state)
+            let seen = read_cell(&self.memory, call.state, self.cell);
+            self.once(0, || {
+                format!(
+                    "avatar clicks: first avatar render ({:?} cell: {seen:?})",
+                    self.cell
+                )
+            });
+            match &seen {
+                Err(Seen::NoLink(side)) => self.once(1, || {
+                    let at = self
+                        .memory
+                        .word(call.state)
+                        .map(|cell| match self.cell {
+                            Cell::Ref => cell + AVATAR_AT,
+                            Cell::Plain => cell,
+                        })
+                        .unwrap_or(0);
+                    format!(
+                        "avatar clicks: an avatar of {side} px holds no user's avatar link \
+                         (its words: {})",
+                        word_kinds(&self.memory, at, layout().len)
+                    )
+                }),
+                Err(Seen::OddSize(byte)) => self.once(2, || {
+                    format!(
+                        "avatar clicks: an avatar's size byte {byte} is past the table of sides"
+                    )
+                }),
+                _ => {}
+            }
+            seen.ok()
         };
         PENDING.with(|p| *p.borrow_mut() = picture);
     }
@@ -283,6 +490,11 @@ impl<M: Memory + Send + Sync + 'static> ViewHook for AvatarHook<M> {
         // SAFETY: what `new` requires: the client's builders, right after the avatar's render
         // wrote its element to `out`, on the UI thread.
         let done = unsafe { self.builders.clickable(&self.memory, call.out, click) };
+        if done.is_ok() {
+            self.once(3, || {
+                "avatar clicks: a large avatar made clickable".to_owned()
+            });
+        }
         if let Err(e) = done
             && !self.off.swap(true, Ordering::AcqRel)
         {
@@ -296,20 +508,37 @@ impl<M: Memory + Send + Sync + 'static> ViewHook for AvatarHook<M> {
     }
 }
 
-/// Registers the surface on [`View::Avatar`].
+/// Registers the surface on [`View::Avatar`] and its twin ([`View::Avatar2`], where the client
+/// compiles a second copy of the closure).
 ///
 /// # Safety
 /// As [`AvatarHook::new`].
-pub unsafe fn add<M: Memory + Send + Sync + 'static>(
+pub unsafe fn add<M: Memory + Clone + Send + Sync + 'static>(
     hooks: &mut ViewHooks,
     memory: M,
     builders: Builders,
     clicks: Arc<AvatarClicks>,
     log: LogFn,
 ) {
-    // SAFETY: forwarded from the caller's contract.
-    let hook = unsafe { AvatarHook::new(memory, builders, clicks, log) };
-    hooks.add(View::Avatar, hook);
+    // The plain-cell closures are on Linux only until they are seen live on Windows, where
+    // they were found too (3.4.4).
+    let views: &[(View, Cell)] = if cfg!(target_os = "linux") {
+        &[
+            (View::Avatar, Cell::Ref),
+            (View::Avatar2, Cell::Ref),
+            (View::Avatar3, Cell::Plain),
+            (View::Avatar4, Cell::Plain),
+        ]
+    } else {
+        &[(View::Avatar, Cell::Ref), (View::Avatar2, Cell::Ref)]
+    };
+    for &(view, cell) in views {
+        // SAFETY: forwarded from the caller's contract.
+        let mut hook =
+            unsafe { AvatarHook::new(memory.clone(), builders, clicks.clone(), log.clone()) };
+        hook.cell = cell;
+        hooks.add(view, hook);
+    }
 }
 
 #[cfg(test)]
@@ -504,7 +733,26 @@ mod tests {
             hook.before(&call(0xdead_0000));
             hook.after(&call(0xdead_0000));
         }
-        assert_eq!(said.lock().unwrap().len(), 1);
+        // The first render's line, then the one turning the surface off.
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("avatar clicks: first avatar render"));
         assert!(hook.off.load(Ordering::Acquire));
+    }
+
+    #[cfg(native_hooks)]
+    #[test]
+    fn a_link_held_one_pointer_down_is_found_and_the_words_are_summed_up() {
+        let link =
+            "https://cdn.discordapp.com/avatars/715548813896581222/a_0123456789abcdef.png?size=128";
+        // A struct the avatar points at: some word, then the link as (pointer, length).
+        let inner: [usize; 4] = [7, link.as_ptr() as usize, link.len(), 0];
+        let mut avatar = [0usize; 8];
+        avatar[3] = inner.as_ptr() as usize;
+        let mem = crate::hooks::ProcessMemory;
+        let at = avatar.as_ptr() as usize;
+        let found = find_link_in(&mem, at, 64, |_| true).expect("found one level down");
+        assert_eq!(found.user, 715_548_813_896_581_222);
+        assert_eq!(word_kinds(&mem, at, 64), "000P0000");
     }
 }

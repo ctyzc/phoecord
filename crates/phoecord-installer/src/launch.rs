@@ -10,7 +10,7 @@
 use crate::Channel;
 use crate::discover::{Client, Source};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// No Discord client was found; the CLI shows a localized message for this error.
@@ -92,6 +92,196 @@ pub fn choose(clients: &[Client], want: Option<Channel>) -> Result<Client> {
     }
 }
 
+/// [`choose`], or with `root` the client of `want` in that folder (`phoecord launch --client`:
+/// PhoeCord's own Phoenix install next to the early-access one). A folder that holds no such
+/// client any more (Discord replaced an early-access build) falls back to [`choose`].
+pub fn choose_in(clients: &[Client], want: Option<Channel>, root: Option<&Path>) -> Result<Client> {
+    if let Some(root) = root {
+        if let Some(c) = clients.iter().find(|c| {
+            want.is_none_or(|w| c.channel == w)
+                && (c.root == root
+                    || crate::discover::clients_at(root)
+                        .iter()
+                        .any(|r| r.root == c.root))
+        }) {
+            return Ok(c.clone());
+        }
+        // A Phoenix copy the user points `--client` at directly that global discovery did not list
+        // (one kept outside Discord's own folders, e.g. to get past the TCC block on macOS, P.89).
+        if let Some(c) = crate::discover::clients_at(root)
+            .into_iter()
+            .find(|c| want.is_none_or(|w| c.channel == w))
+        {
+            return Ok(c);
+        }
+    }
+    choose(clients, want)
+}
+
+/// Why the Phoenix build that `launch --build` or `--client` asked for cannot start. The CLI
+/// shows a localized message: a request for one build never quietly starts another (the
+/// installed Stable).
+#[derive(Debug, PartialEq, Eq)]
+pub enum BuildError {
+    /// `--build VERSION`: no Phoenix here is that build or keeps it beside it. `kept` lists the
+    /// versions that are here.
+    Missing { version: String, kept: Vec<String> },
+    /// `--client DIR`: the folder holds no Discord Phoenix, nor a build kept beside one.
+    NoClient(PathBuf),
+    /// `--client DIR` names a kept build and `--build` another one.
+    Conflict { client: String, build: String },
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::Missing { version, kept } => write!(
+                f,
+                "Discord Phoenix build {version} is not on this PC (here: {})",
+                kept.join(", ")
+            ),
+            BuildError::NoClient(dir) => write!(f, "no Discord Phoenix in {}", dir.display()),
+            BuildError::Conflict { client, build } => {
+                write!(f, "--client is build {client} but --build asks for {build}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// The Phoenix `launch` starts for an explicit `--client` or `--build`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Requested {
+    /// The client to start: Discord's early-access Phoenix, or PhoeCord's own install, whose
+    /// executable the launch replaces with the build kept beside it.
+    pub client: Client,
+    /// The build to start (`--build`, or the version of the kept build `--client` points at);
+    /// `None`: what the launch would pick anyway.
+    pub build: Option<String>,
+}
+
+/// The Phoenix to start for `--client DIR` (`dir`) and `--build VERSION` (`build`), or `None`
+/// when neither asks for one (the release is followed as usual). `clients` is what
+/// [`crate::discover::discover_with`] found, early-access Phoenix first.
+///
+/// - `dir` is a Phoenix client's folder (or a folder holding one): that client.
+/// - `dir` is a build kept beside PhoeCord's install (`…\DiscordPhoenix\phoecord-builds\<version>`,
+///   whose executable may be `DiscordCanary.exe`): that install, with that build.
+/// - `build` names a version: the client that is that build, else the install that keeps it.
+///   `latest` and `installed` are not versions: the launch handles them.
+///
+/// # Errors
+/// [`BuildError`] when the folder or build is not here: never another build in its place.
+pub fn phoenix_requested(
+    clients: &[Client],
+    dir: Option<&Path>,
+    build: Option<&str>,
+) -> Result<Option<Requested>, BuildError> {
+    let phoenix = || clients.iter().filter(|c| c.channel == Channel::Phoenix);
+    let version = build.filter(|b| !b.is_empty() && !matches!(*b, "latest" | "installed"));
+    let Some(dir) = dir else {
+        let Some(v) = version else {
+            return Ok(None);
+        };
+        // The client that is the build first (the early-access one comes first), then the
+        // install that keeps it beside it.
+        let found = phoenix()
+            .find(|c| is_build(c, v))
+            .or_else(|| phoenix().find(|c| keeps(c, v)));
+        return match found {
+            Some(c) => Ok(Some(Requested {
+                client: c.clone(),
+                build: Some(v.to_string()),
+            })),
+            None => Err(missing(clients, v)),
+        };
+    };
+    // A build kept beside an install: that install, with that build.
+    for c in phoenix().filter(|c| !crate::discover::is_early_access(c)) {
+        for (kept, exe) in crate::discord_build::beside_builds(&c.root) {
+            if exe.parent().is_some_and(|p| same_dir(p, dir)) {
+                if let Some(v) = version
+                    && !crate::discord_build::same_build(&kept, v)
+                {
+                    return Err(BuildError::Conflict {
+                        client: kept,
+                        build: v.to_string(),
+                    });
+                }
+                return Ok(Some(Requested {
+                    client: c.clone(),
+                    build: Some(kept),
+                }));
+            }
+        }
+    }
+    let at = crate::discover::clients_at(dir);
+    // A client in the global list at (or beside) `dir`, else one `clients_at(dir)` finds there
+    // directly that global discovery did not list (a Phoenix copy kept outside Discord's folders,
+    // P.89).
+    let c: Client =
+        match phoenix().find(|c| same_dir(&c.root, dir) || at.iter().any(|a| a.root == c.root)) {
+            Some(c) => c.clone(),
+            None => match at.into_iter().find(|a| a.channel == Channel::Phoenix) {
+                Some(a) => a,
+                None => return Err(BuildError::NoClient(dir.to_path_buf())),
+            },
+        };
+    if let Some(v) = version
+        && !is_build(&c, v)
+        && (crate::discover::is_early_access(&c) || !keeps(&c, v))
+    {
+        return Err(missing(clients, v));
+    }
+    Ok(Some(Requested {
+        client: c,
+        build: build.map(str::to_string),
+    }))
+}
+
+/// Whether `client` itself is build `version`.
+fn is_build(client: &Client, version: &str) -> bool {
+    client
+        .version
+        .as_deref()
+        .is_some_and(|i| crate::discord_build::same_build(i, version))
+}
+
+/// Whether `client` (PhoeCord's install; Discord's early-access one keeps nothing) keeps build
+/// `version` beside it.
+fn keeps(client: &Client, version: &str) -> bool {
+    !crate::discover::is_early_access(client)
+        && crate::discord_build::beside_build(&client.root, version).is_some()
+}
+
+fn missing(clients: &[Client], version: &str) -> BuildError {
+    let mut kept: Vec<String> = Vec::new();
+    for c in clients.iter().filter(|c| c.channel == Channel::Phoenix) {
+        let own = c.version.iter().cloned();
+        let beside = (!crate::discover::is_early_access(c))
+            .then(|| crate::discord_build::beside_builds(&c.root))
+            .into_iter()
+            .flatten()
+            .map(|(v, _)| v);
+        for v in own.chain(beside) {
+            if !kept.iter().any(|k| crate::discord_build::same_build(k, &v)) {
+                kept.push(v);
+            }
+        }
+    }
+    BuildError::Missing {
+        version: version.to_string(),
+        kept,
+    }
+}
+
+/// The same folder, after links, junctions, case and separators (a typed `--client` path).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(a) == real(b)
+}
+
 /// What answers on the proxy's address.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Occupant {
@@ -113,11 +303,18 @@ fn parse_identity(answer: &str) -> Option<String> {
     (!version.is_empty() && !version.contains(char::is_whitespace)).then(|| version.to_string())
 }
 
+/// How long [`probe_proxy`] waits for a loopback connection.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// Ask whoever listens on `addr` (a loopback `host:port`) whether it is a PhoeCord proxy.
 pub fn probe_proxy(addr: &str) -> Occupant {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::time::Duration;
+    // Reading the answer of a live peer may take a moment; reaching it does not: a listener on
+    // this computer accepts at once. Where nothing listens Windows does not refuse a loopback
+    // connection, it retries for about 2 s, so a long connect timeout held every launch without
+    // a running proxy for that long (measured 2007 ms, 2026-12-12).
     let timeout = Duration::from_secs(2);
     let Some(sock) = addr
         .to_socket_addrs()
@@ -127,7 +324,7 @@ pub fn probe_proxy(addr: &str) -> Occupant {
         // Not a loopback address: the proxy never serves it, so there is nothing to reuse.
         return Occupant::Other;
     };
-    let Ok(mut s) = TcpStream::connect_timeout(&sock, timeout) else {
+    let Ok(mut s) = TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT) else {
         return Occupant::Nobody;
     };
     let _ = s.set_read_timeout(Some(timeout));
@@ -413,6 +610,36 @@ mod tests {
     }
 
     #[test]
+    fn phoenix_is_the_early_access_one_unless_a_folder_is_named() {
+        let early = client(
+            Channel::Phoenix,
+            Source::Native,
+            r"C:\L\Discord\phoenix-2.0.101321",
+            r"C:\L\Discord\phoenix-2.0.101321\Discord.exe",
+        );
+        let own = client(
+            Channel::Phoenix,
+            Source::Native,
+            r"C:\L\DiscordPhoenix\app",
+            r"C:\L\DiscordPhoenix\app\Discord.exe",
+        );
+        // Discovery lists the early-access one first (`discover::order`).
+        let all = [native(Channel::Stable), early.clone(), own.clone()];
+        let want = Some(Channel::Phoenix);
+        assert_eq!(choose(&all, want).unwrap(), early);
+        assert_eq!(choose_in(&all, want, None).unwrap(), early);
+        assert_eq!(
+            choose_in(&all, want, Some(Path::new(r"C:\L\DiscordPhoenix\app"))).unwrap(),
+            own
+        );
+        // A folder that holds no client any more (an early-access build Discord replaced).
+        assert_eq!(
+            choose_in(&all, want, Some(Path::new(r"C:\L\Discord\phoenix-2.0.1"))).unwrap(),
+            early
+        );
+    }
+
+    #[test]
     fn a_channel_that_is_not_installed_is_an_error_not_a_fallback() {
         let all = [native(Channel::Stable)];
         let e = choose(&all, Some(Channel::Canary)).unwrap_err();
@@ -535,5 +762,156 @@ mod tests {
         );
         assert_eq!(f.get_program().to_string_lossy(), "flatpak");
         assert_eq!(args(&f)[..2], ["run", "com.discordapp.DiscordCanary"]);
+    }
+
+    /// The machine the 2.4.32 probes ran on (2026-12-12): ordinary Discord's early-access Phoenix
+    /// 2.0.101321 (listed first), PhoeCord's install, and beside it Stable 2.0.101321 and Canary
+    /// 2.0.101441, whose executable is `DiscordCanary.exe`.
+    struct Machine {
+        _t: tempfile::TempDir,
+        clients: Vec<Client>,
+        early: Client,
+        install: Client,
+        canary_dir: PathBuf,
+    }
+
+    fn machine() -> Machine {
+        let t = tempfile::tempdir().unwrap();
+        let file = |p: PathBuf, body: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let early_root = t.path().join("Discord/phoenix-2.0.101321");
+        file(early_root.join("Discord.exe"), "");
+        let app = t.path().join("DiscordPhoenix/app");
+        file(app.join("Discord.exe"), "");
+        let builds = t.path().join("DiscordPhoenix/phoecord-builds");
+        file(builds.join("2.0.101321/Discord.exe"), "");
+        let canary_dir = builds.join("2.0.101441");
+        file(canary_dir.join("DiscordCanary.exe"), "");
+        file(
+            canary_dir.join("discord-packaging.json"),
+            r#"{"channel": "canary", "runtime_executable": "DiscordCanary.exe"}"#,
+        );
+        let phoenix = |root: &Path| Client {
+            channel: Channel::Phoenix,
+            source: Source::Native,
+            root: root.to_path_buf(),
+            exe: root.join("Discord.exe"),
+            version: Some("2.0.101321".into()),
+        };
+        let early = phoenix(&early_root);
+        let install = phoenix(&app);
+        assert!(crate::discover::is_early_access(&early));
+        Machine {
+            clients: vec![native(Channel::Stable), early.clone(), install.clone()],
+            _t: t,
+            early,
+            install,
+            canary_dir,
+        }
+    }
+
+    fn requested(client: &Client, build: &str) -> Option<Requested> {
+        Some(Requested {
+            client: client.clone(),
+            build: Some(build.into()),
+        })
+    }
+
+    #[test]
+    fn no_client_and_no_version_leave_the_launch_to_follow_the_release() {
+        let m = machine();
+        assert_eq!(phoenix_requested(&m.clients, None, None), Ok(None));
+        for b in ["latest", "installed", ""] {
+            assert_eq!(
+                phoenix_requested(&m.clients, None, Some(b)),
+                Ok(None),
+                "{b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_kept_beside_the_install_starts_through_the_install_not_the_early_access_one() {
+        let m = machine();
+        // The bug: the early-access Stable 2.0.101321 started, which cannot run another build.
+        assert_eq!(
+            phoenix_requested(&m.clients, None, Some("2.0.101441")),
+            Ok(requested(&m.install, "2.0.101441"))
+        );
+        assert_eq!(
+            phoenix_requested(&m.clients, None, Some("2.0.101441.0")),
+            Ok(requested(&m.install, "2.0.101441.0"))
+        );
+    }
+
+    #[test]
+    fn the_installed_build_by_its_version_is_the_early_access_client() {
+        let m = machine();
+        assert_eq!(
+            phoenix_requested(&m.clients, None, Some("2.0.101321")),
+            Ok(requested(&m.early, "2.0.101321"))
+        );
+    }
+
+    #[test]
+    fn a_kept_build_folder_is_that_build_whatever_its_executable_is_called() {
+        let m = machine();
+        let want = requested(&m.install, "2.0.101441");
+        assert_eq!(
+            phoenix_requested(&m.clients, Some(&m.canary_dir), None),
+            Ok(want.clone())
+        );
+        assert_eq!(
+            phoenix_requested(&m.clients, Some(&m.canary_dir), Some("2.0.101441")),
+            Ok(want)
+        );
+        assert_eq!(
+            phoenix_requested(&m.clients, Some(&m.canary_dir), Some("2.0.101321")),
+            Err(BuildError::Conflict {
+                client: "2.0.101441".into(),
+                build: "2.0.101321".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_install_folder_is_that_install() {
+        let m = machine();
+        assert_eq!(
+            phoenix_requested(&m.clients, Some(&m.install.root), Some("2.0.101441")),
+            Ok(requested(&m.install, "2.0.101441"))
+        );
+        assert_eq!(
+            phoenix_requested(&m.clients, Some(&m.early.root), None),
+            Ok(Some(Requested {
+                client: m.early.clone(),
+                build: None
+            }))
+        );
+    }
+
+    #[test]
+    fn a_build_that_is_not_here_is_an_error_not_the_installed_stable() {
+        let m = machine();
+        let missing = Err(BuildError::Missing {
+            version: "2.0.999999".into(),
+            kept: vec!["2.0.101321".into(), "2.0.101441".into()],
+        });
+        assert_eq!(
+            phoenix_requested(&m.clients, None, Some("2.0.999999")),
+            missing
+        );
+        // The early-access client runs only its own build.
+        assert!(matches!(
+            phoenix_requested(&m.clients, Some(&m.early.root), Some("2.0.101441")),
+            Err(BuildError::Missing { .. })
+        ));
+        let gone = m.canary_dir.with_file_name("2.0.100000");
+        assert_eq!(
+            phoenix_requested(&m.clients, Some(&gone), None),
+            Err(BuildError::NoClient(gone.clone()))
+        );
     }
 }

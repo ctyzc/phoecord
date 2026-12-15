@@ -8,7 +8,7 @@
 //! panel is placed against the bottom left corner. In a new unstyled `div` that root lost its
 //! height and the panel went to the window's top left, over the title bar. So the switches are
 //! now a card pinned over the root ([`Builders::overlay`], which keeps the root's size), just
-//! above the panel: [`CARD_AT`], from the panel's place and height as drawn on 0.1.0.2208. A
+//! above the panel: [`card_at`], from the panel's place and height as drawn on 0.1.0.2208. A
 //! taller panel (a voice call's controls above the user) is not followed: the card may cover
 //! the top of it.
 
@@ -43,16 +43,35 @@ const ID_PREFIX: &str = "phoecord-quick";
 
 /// The account panel on 0.1.0.2208: 8 pixels from the window's left and bottom edges, 58 high,
 /// 359 wide (measured on a screenshot of the running client).
-const PANEL_INSET: f32 = 8.0;
-const PANEL_HEIGHT: f32 = 58.0;
-const PANEL_WIDTH: f32 = 359.0;
+pub(crate) const PANEL_INSET: f32 = 8.0;
+pub(crate) const PANEL_HEIGHT: f32 = 58.0;
+pub(crate) const PANEL_WIDTH: f32 = 359.0;
+/// The height of the Spotify player's card (2.3.17) and the gap above it: it sits between the
+/// panel and the quick toggles' card when it is on.
+pub(crate) const PLAYER_ROOM: f32 = 76.0;
+/// Set at start when the Spotify player is wanted: the card then leaves [`PLAYER_ROOM`] under it.
+static PLAYER_RESERVED: AtomicBool = AtomicBool::new(false);
+
+/// Leaves room for the Spotify player's card between the panel's row and the quick toggles'.
+pub fn reserve_for_player() {
+    PLAYER_RESERVED.store(true, Ordering::Release);
+}
+
 /// The card sits on the panel's left edge, a gap above it.
-pub const CARD_AT: Placement = Placement {
-    top: PANEL_INSET + PANEL_HEIGHT + PANEL_INSET,
-    right: PANEL_INSET,
-    from_bottom: true,
-    from_left: true,
-};
+pub fn card_at() -> Placement {
+    card_placement(PLAYER_RESERVED.load(Ordering::Acquire))
+}
+
+/// [`card_at`] with the player's room given.
+fn card_placement(player: bool) -> Placement {
+    let room = if player { PLAYER_ROOM } else { 0.0 };
+    Placement {
+        top: PANEL_INSET + PANEL_HEIGHT + PANEL_INSET + room,
+        right: PANEL_INSET,
+        from_bottom: true,
+        from_left: true,
+    }
+}
 /// The panel's own colours, so the card looks like a part of it.
 const CARD_BACKGROUND: u32 = 0x161618;
 const CARD_BORDER: u32 = 0x2b2b2e;
@@ -146,7 +165,7 @@ impl<M: Memory + Send + Sync + 'static, S: Source> ViewHook for QuickToggles<M, 
                 // The children are used in the card: never again.
                 Ok(built) if built.styled => {
                     self.builders
-                        .overlay(&self.memory, call.out, &[built.element], CARD_AT)
+                        .overlay(&self.memory, call.out, &[built.element], card_at())
                 }
                 // An unstyled card would not stand out from the channel list under it; the
                 // element made is the frame's and goes with it.
@@ -183,6 +202,14 @@ fn card_style() -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_card_moves_up_by_the_players_room_when_it_is_reserved() {
+        assert_eq!(
+            card_placement(true).top,
+            card_placement(false).top + PLAYER_ROOM
+        );
+    }
     use crate::found::View;
     use crate::hooks::element::stand_in;
     use crate::hooks::switch::stand_in as switches;

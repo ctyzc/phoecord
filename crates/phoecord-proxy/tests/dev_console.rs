@@ -272,20 +272,37 @@ async fn the_stream_shows_logs_events_verdicts_and_timings() {
     drop_frame.set("t", Val::Str("DROPME".into()));
     assert!(r.proxy.on_dispatch(drop_frame).drop);
 
-    let got = c.until(5).await;
-    let log = &got[1];
-    assert_eq!(log["type"], "log");
+    // Wait for the drop's run line; other lines (a "slow" log on a busy runner) may come in
+    // between, so the lines are found by what they are, not by position.
+    let mut n = 5;
+    let got = loop {
+        let got = c.until(n).await;
+        if got
+            .iter()
+            .any(|v| v["type"] == "run" && v["event"] == "DROPME")
+        {
+            break got;
+        }
+        n = got.len() + 1;
+    };
+    let log = got
+        .iter()
+        .find(|v| v["type"] == "log" && v["message"] == "got MESSAGE_CREATE")
+        .expect("the plugin's log line");
     assert_eq!(log["plugin"], "probe");
-    assert_eq!(log["message"], "got MESSAGE_CREATE");
-    let run = &got[2];
-    assert_eq!(run["type"], "run");
+    let run = got
+        .iter()
+        .find(|v| v["type"] == "run" && v["event"] == "MESSAGE_CREATE")
+        .expect("the MESSAGE_CREATE run line");
     assert_eq!(run["kind"], "dispatch");
-    assert_eq!(run["event"], "MESSAGE_CREATE");
     assert_eq!(run["plugin"], "probe");
     assert_eq!(run["verdict"], "pass");
     assert!(run["micros"].is_u64());
-    assert_eq!(got[4]["event"], "DROPME");
-    assert_eq!(got[4]["verdict"], "drop");
+    let dropped = got
+        .iter()
+        .find(|v| v["type"] == "run" && v["event"] == "DROPME")
+        .unwrap();
+    assert_eq!(dropped["verdict"], "drop");
 
     // The console going away detaches it.
     drop(c);
@@ -364,9 +381,20 @@ async fn settings_and_kv_are_shown_and_replay_runs_one_plugin_dry() {
     assert_eq!(rep["result"]["verdict"], "pass");
     assert_eq!(rep["result"]["event"], "MESSAGE_CREATE");
     // The replay shows in the stream like any run.
-    let more = c.until(5).await;
-    assert_eq!(more[3]["message"], "got MESSAGE_CREATE", "{more:?}");
-    assert_eq!(more[4]["verdict"], "pass");
+    // Found by kind, not position: a "slow" log line on a busy runner may come in between.
+    let count = |v: &[Value], f: &dyn Fn(&Value) -> bool| v.iter().filter(|x| f(x)).count();
+    let is_log = |x: &Value| x["type"] == "log" && x["message"] == "got MESSAGE_CREATE";
+    let is_pass =
+        |x: &Value| x["type"] == "run" && x["event"] == "MESSAGE_CREATE" && x["verdict"] == "pass";
+    let mut n = 5;
+    let more = loop {
+        let got = c.until(n).await;
+        if count(&got, &is_log) >= 2 && count(&got, &is_pass) >= 2 {
+            break got;
+        }
+        n = got.len() + 1;
+    };
+    assert_eq!(count(&more, &is_log), 2, "{more:?}");
 
     let settings = command(&r, json!({"cmd": "settings", "plugin": "probe"})).await;
     assert_eq!(settings["result"]["enabled"], true);

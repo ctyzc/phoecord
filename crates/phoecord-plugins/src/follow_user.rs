@@ -12,30 +12,39 @@
 //! queued gateway op 4 (`guild_id`, `channel_id`, your last `self_mute` and `self_deaf`); leaving
 //! is the same with `channel_id: null`. The script's toasts are written to the log.
 //!
-//! Switching it on: `[plugins.follow_user] enabled = true`. Picking the user (the context menu
-//! "Follow User" and the header icon are UI, Phase 2):
+//! Switching it on: `[plugins.follow_user] enabled = true`. Picking the user (the header icon is
+//! UI, task P.18):
+//! - the user menu's "Follow / Unfollow User" (task P.18, [`MenuKind::User`]): the script's
+//!   `toggleFollow`, so it follows that user (and joins them at once when `executeOnFollow` is
+//!   on), or unfollows them when they are the one followed. A menu entry's label is fixed, so
+//!   the one entry does both and a notification says which it did; the script's two labels and
+//!   icons are not ported;
 //! - setting `followUserId` (a user id), or
 //! - `/phoecord follow <user>` (an id or a mention; sets the target, and joins them at once when
 //!   `executeOnFollow` is on), `/phoecord follow` with no user (the header icon's click: join the
 //!   followed user's channel now), `/phoecord unfollow` (the right-click). The command's choice
-//!   lives in memory and wins over the setting until the proxy restarts.
+//!   (and the menu's) lives in memory and wins over the setting until the proxy restarts.
 //!
 //! Settings (`[plugins.follow_user]`, the script's names and defaults): `executeOnFollow` (`true`),
 //! `onlyManualTrigger` (`false`), `followLeave` (`false`), `autoMoveBack` (`false`),
 //! `followUserId` (`""`), `channelFull` (`true`).
 //!
-//! Not ported: the context menu item, the header icon and tooltip, toasts as on-screen toasts
-//! (UI, Phase 2); the CONNECT and MOVE_MEMBERS permission checks (the host exposes no
-//! permissions: CONNECT is assumed, MOVE_MEMBERS is assumed missing); the choice made with the
-//! command is not written back to `followUserId`. The commands
+//! Not ported: the header icon and tooltip (P.18, not located yet), toasts as on-screen toasts;
+//! the CONNECT and MOVE_MEMBERS permission checks (the host exposes no permissions: CONNECT is
+//! assumed, MOVE_MEMBERS is assumed missing); the choice made with the command or the menu is
+//! not written back to `followUserId` (a plugin cannot write its own settings). The commands
 //! queue their op 4 themselves and it goes out at once.
 
 use crate::commands::{Args, FnCmd, Subcommand};
 use crate::state::{Shared, VoiceChange, VoiceStates, is_one_of};
-use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Val, Verdict};
+use phoecord_core::{
+    Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Plugin, UiEvent, Val, Verdict,
+};
 use std::collections::HashMap;
 
 const PLUGIN_ID: &str = "follow_user";
+/// The user menu's entry (task P.18): follow this user, or stop when they are the one followed.
+const MENU_FOLLOW: &str = "follow_user";
 /// Gateway op 4: voice state update.
 const VOICE_STATE_UPDATE: i64 = 4;
 /// Dispatches that carry a channel's `user_limit`.
@@ -170,6 +179,24 @@ impl State {
         }
     }
 
+    /// The script's `toggleFollow(userId)`, from the user menu: the user followed now, or
+    /// unfollowed when they already were. The answer as a notification, since the entry's label
+    /// cannot say which it will do.
+    fn toggle(&mut self, host: &mut dyn Host, user: u64) {
+        if self.followed(&*host) == Some(user) {
+            self.target = Some(String::new());
+            let body = host.t("follow_user-menu-unfollowed", &[]);
+            host.notify("FollowUser", &body);
+            return;
+        }
+        self.target = Some(user.to_string());
+        let body = host.t("follow_user-menu-following", &[]);
+        host.notify("FollowUser", &body);
+        if flag(&*host, "executeOnFollow", true) {
+            self.trigger_now(host);
+        }
+    }
+
     /// `triggerFollow()` with its default: the followed user's current channel.
     fn trigger_now(&mut self, host: &mut dyn Host) {
         if let Some(f) = self.followed(&*host) {
@@ -242,6 +269,11 @@ impl FollowUser {
                 );
                 m.authors = vec!["Cheterin Group".into()];
                 m.vencord = Some("FollowUser".into());
+                m.menu = vec![
+                    MenuEntry::new(MENU_FOLLOW, "menu-follow-user")
+                        .with_icon("UserArrowDiagonalBottomRight")
+                        .in_menu(MenuKind::User),
+                ];
                 m
             },
             state: Shared::default(),
@@ -317,6 +349,7 @@ impl Plugin for FollowUser {
         match event {
             EventKind::Dispatch { name } => wanted(name),
             EventKind::Send { op } => *op == VOICE_STATE_UPDATE,
+            EventKind::Ui { name } => *name == "user_menu_action",
             _ => false,
         }
     }
@@ -336,6 +369,11 @@ impl Plugin for FollowUser {
                     st.voice_change(host, change);
                 }
             }
+            Event::Ui(UiEvent::UserMenuAction {
+                entry: MENU_FOLLOW,
+                user_id,
+                ..
+            }) => self.state.lock().toggle(host, user_id),
             Event::Send {
                 op: VOICE_STATE_UPDATE,
                 payload,
@@ -523,6 +561,96 @@ mod tests {
         );
         cmds[0].run(&mut off, &args(None));
         assert!(joined(&off, "20"));
+    }
+
+    fn menu(chain: &Chain, h: &mut Rec, user_id: u64) {
+        chain.ui_to(
+            h,
+            PLUGIN_ID,
+            UiEvent::UserMenuAction {
+                entry: MENU_FOLLOW,
+                user_id,
+                guild_id: Some(10),
+                channel_id: None,
+            },
+        );
+    }
+
+    #[test]
+    fn the_entry_is_in_the_user_menu() {
+        let p = FollowUser::new();
+        let menu: Vec<(&str, MenuKind)> = p
+            .manifest()
+            .menu
+            .iter()
+            .map(|e| (e.id.as_str(), e.menu))
+            .collect();
+        assert_eq!(menu, [(MENU_FOLLOW, MenuKind::User)]);
+        assert_eq!(
+            Rec::default().t("menu-follow-user", &[]),
+            "Follow / Unfollow User"
+        );
+    }
+
+    #[test]
+    fn the_menu_follows_a_user_and_joins_them_at_once() {
+        let (chain, mut h, _) = setup();
+        voice(&chain, &mut h, 8, Some(20));
+        h.sent.clear();
+        menu(&chain, &mut h, 8);
+        assert!(joined(&h, "20"), "executeOnFollow is on by default");
+        assert_eq!(
+            h.notes.last().map(|(t, b)| (t.as_str(), b.as_str())),
+            Some(("FollowUser", "Following this user into voice channels."))
+        );
+        // Now 8 is followed, not the setting's BOB.
+        h.sent.clear();
+        voice(&chain, &mut h, BOB, Some(20));
+        assert!(h.sent.is_empty());
+        voice(&chain, &mut h, 8, Some(21));
+        assert!(joined(&h, "21"));
+    }
+
+    #[test]
+    fn the_menu_on_the_followed_user_unfollows() {
+        let (chain, mut h, _) = setup();
+        // BOB is followed through the setting: the entry on BOB unfollows.
+        menu(&chain, &mut h, BOB);
+        assert_eq!(
+            h.notes.last().map(|(_, b)| b.as_str()),
+            Some("No longer following this user.")
+        );
+        voice(&chain, &mut h, BOB, Some(20));
+        assert!(h.sent.is_empty());
+        // A second click follows again.
+        menu(&chain, &mut h, BOB);
+        assert!(joined(&h, "20"));
+    }
+
+    #[test]
+    fn following_from_the_menu_waits_with_execute_on_follow_off() {
+        let (chain, _, _) = setup();
+        let mut h = Rec {
+            self_id: Some(ME),
+            ..Rec::default()
+        }
+        .with("executeOnFollow", Val::Bool(false));
+        voice(&chain, &mut h, 8, Some(20));
+        menu(&chain, &mut h, 8);
+        assert!(h.sent.is_empty());
+        voice(&chain, &mut h, 8, Some(21));
+        assert!(joined(&h, "21"), "followed: the next move is joined");
+    }
+
+    #[test]
+    fn the_menu_speaks_russian() {
+        let (chain, mut h, _) = setup();
+        h.lang = "ru";
+        menu(&chain, &mut h, 8);
+        assert_eq!(
+            h.notes.last().map(|(_, b)| b.as_str()),
+            Some("Теперь вы следуете за этим пользователем по голосовым каналам.")
+        );
     }
 
     #[test]

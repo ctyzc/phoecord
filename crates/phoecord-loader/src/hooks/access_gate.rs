@@ -103,7 +103,7 @@ mod imp {
     /// missing or unreadable file (a write that fails just means the next launch searches again,
     /// not an install error, so nothing here needs to tell that case apart from a cache miss).
     fn load_cache() -> Cache {
-        Cache::default_path(std::env::var_os("LOCALAPPDATA"))
+        Cache::default_path(phoecord_core::portable::local_app_data())
             .map(|p| Cache::load(&p))
             .unwrap_or_default()
     }
@@ -112,7 +112,7 @@ mod imp {
     /// `%LOCALAPPDATA%`, a read-only profile) is silently not fatal, for the reason [`load_cache`]
     /// gives.
     fn save_rva(version: &str, rva: u32) {
-        let Some(path) = Cache::default_path(std::env::var_os("LOCALAPPDATA")) else {
+        let Some(path) = Cache::default_path(phoecord_core::portable::local_app_data()) else {
             return;
         };
         let mut cache = Cache::load(&path);
@@ -138,6 +138,11 @@ mod imp {
     /// kept for [`status`]. The search is live (module doc): nothing here depends on
     /// `signatures/*.toml` having an entry for this build.
     pub fn early_install() {
+        // Used to skip this for Discord's early-access Phoenix (`Discord\phoenix-x.y.z`) on the
+        // assumption that copy's account already had access, so there was no gate to bypass. A
+        // live report (boggymc, 2026-12-12) showed that account blocked on exactly that build, so
+        // the assumption was wrong: the gate is per-account on Discord's side, not tied to which
+        // folder the exe runs from. The hook now always installs.
         let started = Instant::now();
         let line = match std::panic::catch_unwind(try_install) {
             Ok(Ok(rva)) => {

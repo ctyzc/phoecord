@@ -79,6 +79,8 @@ After v1.0. Every plugin marked `1.x` in `docs/PLUGINS.md`, on Phoenix in-proces
 
 ### 3.2.1. Chat input and messages (owner: not assigned)
 
+**Moved (ruling 2026-12-07):** these plugins are now tasks P.26–P.45 of [`docs/phase-2-plugins/`](../../phase-2-plugins/README.md); the ones with code to port are Phase 2's 2.4.27. The text below is kept for history.
+
 **Plugins:** AddAttachments, BetterGifPicker, BetterUploadButton, CharacterCounter, CopyEmojiMarkdown, CopyFileContents, DontRoundMyTimestamps, GifPaste, GreetStickerPicker, IrcColors, MentionAvatars, NoMaskedUrlPaste, NoMiddleClickPaste, NoServerEmojis, NoTypingAnimation, PreviewMessage, QuickMention, RevealAllSpoilers, StickerPaste, SuperReactionTweaks.
 
 **Where:** the chat input, message rows, reactions, pickers.
@@ -86,6 +88,8 @@ After v1.0. Every plugin marked `1.x` in `docs/PLUGINS.md`, on Phoenix in-proces
 **Done when:** each plugin works on Phoenix as in Vencord (or its row in `docs/PLUGINS.md` says what is left out and why), with its settings, strings in English and Russian, tests on stand-ins, and a live run on the current Phoenix build.
 
 ### 3.2.2. Media, embeds and links (owner: not assigned)
+
+**Moved (ruling 2026-12-07):** these plugins are now tasks P.46–P.56 of [`docs/phase-2-plugins/`](../../phase-2-plugins/README.md); the ones with code to port are Phase 2's 2.4.27. The text below is kept for history.
 
 **Plugins:** AlwaysAnimate, BetterGifAltText, BetterYouTubeEmbeds, DirectFileDownload, FixSpotifyEmbeds, HideMedia, ImageFilename, ImageLink, OpenInApp, ReplaceGoogleSearch, UnlockedAvatarZoom.
 
@@ -95,6 +99,8 @@ After v1.0. Every plugin marked `1.x` in `docs/PLUGINS.md`, on Phoenix in-proces
 
 ### 3.2.3. Servers, channels, members and friends (owner: not assigned)
 
+**Moved (ruling 2026-12-07):** these plugins are now tasks P.57–P.68 of [`docs/phase-2-plugins/`](../../phase-2-plugins/README.md); the ones with code to port are Phase 2's 2.4.27. The text below is kept for history.
+
 **Plugins:** AlwaysExpandRoles, BetterRoleDot, ColorSighted, JumpToTop, KeepCurrentChannel, MutedServersActivityBadge, NoOnboardingDelay, NoPendingCount, NoSystemBadge, OnePingPerDM, PermissionFreeWill, PlainFolderIcon, ServerListIndicators, SortFriendRequests.
 
 **Where:** the server rail, channel and member lists, roles, permissions, friend requests, notifications.
@@ -102,6 +108,8 @@ After v1.0. Every plugin marked `1.x` in `docs/PLUGINS.md`, on Phoenix in-proces
 **Done when:** each plugin works on Phoenix as in Vencord (or its row in `docs/PLUGINS.md` says what is left out and why), with its settings, strings in English and Russian, tests on stand-ins, and a live run on the current Phoenix build.
 
 ### 3.2.4. Account, profiles and activities (owner: not assigned)
+
+**Moved (ruling 2026-12-07):** these plugins are now tasks P.69–P.70 of [`docs/phase-2-plugins/`](../../phase-2-plugins/README.md); the ones with code to port are Phase 2's 2.4.27. The text below is kept for history.
 
 **Plugins:** AccountPanelServerProfile, BetterActivities.
 
@@ -111,6 +119,8 @@ After v1.0. Every plugin marked `1.x` in `docs/PLUGINS.md`, on Phoenix in-proces
 
 ### 3.2.5. Voice, calls and sounds (owner: not assigned)
 
+**Moved (ruling 2026-12-07):** these plugins are now tasks P.71–P.74 of [`docs/phase-2-plugins/`](../../phase-2-plugins/README.md); the ones with code to port are Phase 2's 2.4.27. The text below is kept for history.
+
 **Plugins:** DisableCallIdle, NotificationVolume, SecretRingToneEnabler, SoundboardToVoice, StreamerModeOnStream, VoiceChatDoubleClick.
 
 **Where:** voice channels, calls, streams, ringtones and notification sounds.
@@ -118,6 +128,8 @@ After v1.0. Every plugin marked `1.x` in `docs/PLUGINS.md`, on Phoenix in-proces
 **Done when:** each plugin works on Phoenix as in Vencord (or its row in `docs/PLUGINS.md` says what is left out and why), with its settings, strings in English and Russian, tests on stand-ins, and a live run on the current Phoenix build.
 
 ### 3.2.6. Search, settings and the rest (owner: not assigned)
+
+**Moved (ruling 2026-12-07):** these plugins are now tasks P.75–P.79 of [`docs/phase-2-plugins/`](../../phase-2-plugins/README.md); the ones with code to port are Phase 2's 2.4.27. The text below is kept for history.
 
 **Plugins:** BetterSearch, BetterSettings, FullSearchContext, LoadingQuotes, NoF1, oneko.
 
@@ -148,3 +160,51 @@ New task (ruling, 2026-12-06), after v1.0. The site already has the catalogue (`
 - English and Russian, like the rest of the site; nothing written by hand that `docs/PLUGINS.md` already holds.
 
 **Done when:** every plugin in `docs/PLUGINS.md` has its page in both languages, the catalogue filters by status, release and type together, `npm test` covers the parsing of the new fields and `npm run build` passes; no reverse engineering and no `phoecord-recon` access are needed.
+
+### 3.3.2. The site's full redesign (owner: ctyzc)
+
+New task (ruling, 2026-12-06), after v1.0. The whole site (`site/`, Astro + TypeScript): every page, in English and Russian.
+
+**Goal:** the most beautiful and easy-to-use site we can make: a new visual identity (colour palette, fonts, spacing, components), real motion (page and section transitions, hover and scroll effects, the hero), and a mobile version that is designed, not only squeezed. Usability matters as much as looks: clear navigation, fast to find the download, the plugins and the docs.
+
+**Three steps, each approved by ken before the next (rulings 2026-12-07).** No code before step 3:
+1. **References.** Find 5–10 very beautiful and convenient sites (any field, not only mods or Discord tools) and post them in a draft PR or a design issue and in the team's Discord: the link, a screenshot, and in one or two lines what we take from each (palette, type, motion, layout, navigation, mobile). ken picks the direction from them.
+2. **Samples.** From the chosen references: a short spec (the pages and their layout; the palette with hex values and a WCAG AA contrast check for text; the fonts, free for the web and self-hosted, no third-party font CDN; the motion: what moves, how long, the easing; the mobile breakpoints) and samples: mock-ups of the main page and one inner page, desktop and mobile, plus the motion shown as a short screen recording or a clickable prototype. ken approves in the PR; a change he asks for goes back to step 1 or 2.
+3. **Code**, only after step 2 is approved.
+
+**Advice and approval:** ctyzc asks **ken** (Kennurken), who has a lot of experience with this, for questions and design advice; ken also approves the references and the samples (ruling 2026-12-07).
+
+**Rules for the code:** motion follows `prefers-reduced-motion` (none, or a fade only); no heavy runtime (CSS and small scripts first; a library only if the spec names it and ken approves it); the pages stay fast and work without JavaScript where they do now; the plugin catalogue keeps reading `docs/PLUGINS.md` (3.3.1); the existing pages, links and their English and Russian texts stay.
+
+**Credits:** in the same PR, after his first commit, ctyzc adds himself to the site's credits team (`site/src/lib/credits.ts`, `TEAM`: name, role and area in English and Russian, his GitHub link), as the other members are listed.
+
+**Done when:** ken approved the references, then the spec, palette, fonts and samples in the PR; every page has the new design on desktop and mobile in both languages; motion respects reduced motion; `npm test` and `npm run build` pass in `site/`; the 3.3.2 row and `docs/CHANGELOG.md` ("Unreleased") are updated; ctyzc is in the site's credits.
+
+## Stage 3.4. Discord Phoenix on Linux
+
+New stage (ruling, 2026-12-11), after v1.0. What is known is in the README's stage text (a community tester's Arch install of Stable 2.0.101321). Order: 3.4.1 and 3.4.2 first (no code on screen until `phoecord sigs` finds the core targets in the ELF), then 3.4.3, 3.4.4, 3.4.5.
+
+### 3.4.1. Recon (owner: not assigned)
+
+**Done when:** `docs/research/phoenix-linux.md` says where each channel installs, how Discord's launcher starts it, how to download a build from Discord's manifest for Linux, whether the client takes `HTTPS_PROXY` and the system CA store (so the proxy works), and X11/Wayland behaviour; a build is downloadable by `phoecord phoenix install` on Linux.
+
+### 3.4.2. ELF in `phoecord-sigs` (owner: not assigned)
+
+**Done when:** `phoecord sigs` on `bin/discord-phoenix` of Stable 2.0.101321 reports the same core targets it finds on Windows (http transport, gateway, settings layouts, builders), with tests on stand-ins; the Windows results unchanged.
+
+### 3.4.3. The Linux loader (owner: not assigned)
+
+**Done when:** `phoecord launch --channel phoenix` on Linux starts the client with the loader preloaded, `loader.log` shows it started and found its targets, the proxy sees the gateway; no crash on a build it cannot hook (it stays out).
+
+### 3.4.4. Core hooks and plugins on Linux (owner: not assigned)
+
+**Done when:** PhoeCord's settings section, menus and the plugins that work on Windows Phoenix work on Linux Phoenix, checked live by a Linux tester.
+
+### 3.4.5. Installer and app on Linux (owner: not assigned)
+
+**Done when:** the packages ship the loader, the app shows the Linux Phoenix and starts it, a `.desktop` entry "Discord Phoenix (PhoeCord)" exists, uninstall removes it.
+
+### 3.4.6. The in-process transport on Linux (owner: Claude, Nanda's session; 1.x)
+
+Follow-up of 3.4.4 (a proxy-only Linux release is fine, 2026-12-12). **Done when:** on Linux the network detours have System V entries, `phoecord launch --channel phoenix` with `auto` can choose the in-process transport and the early hooks place, the proxy stays as the fallback, a Linux tester confirms it live; Windows unchanged.
+

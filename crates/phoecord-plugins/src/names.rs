@@ -106,22 +106,25 @@ struct Member {
 
 struct State {
     users: Bounded<u64, User>,
+    /// Each user's avatar hash, for the typing line's avatars (TypingTweaks, 2.3.15).
+    avatars: Bounded<u64, String>,
     members: Bounded<(u64, u64), Member>,
     servers: HashMap<u64, Server>,
+    /// The signed-in user (`READY`'s `user`): a server the REST list calls `owner: true` is theirs.
+    me: Option<u64>,
     /// The nicknames ShowMeYourName wrote into the traffic, by [`ours`]: not the users' own.
     ours: Bounded<u64, ()>,
-    /// The server whose member list the client shows ([`Names::member_list_guild`]).
-    list_guild: Option<u64>,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
             users: Bounded::new(USERS),
+            avatars: Bounded::new(USERS),
             members: Bounded::new(MEMBERS),
             servers: HashMap::new(),
+            me: None,
             ours: Bounded::new(USERS),
-            list_guild: None,
         }
     }
 }
@@ -136,6 +139,14 @@ impl State {
             .str_at(&["global_name"])
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        match u.str_at(&["avatar"]).filter(|h| plausible_hash(h)) {
+            Some(hash) => self.avatars.insert(id, hash.to_string()),
+            // `null`: the default avatar. A user object without the field says nothing.
+            None if u.get("avatar").is_some() => {
+                self.avatars.remove(&id);
+            }
+            None => {}
+        }
         self.users.insert(
             id,
             User {
@@ -178,12 +189,23 @@ impl State {
             .insert(id, Role { color, position });
     }
 
-    /// A server from `READY`, `GUILD_CREATE` or `GUILD_UPDATE`.
+    /// A server from `READY`, `GUILD_CREATE`, `GUILD_UPDATE` or a REST answer. The owner is
+    /// `properties.owner_id` (the new object shape), `owner_id` (the old one and REST's), a
+    /// `guild` wrapper around either, or, in `GET /users/@me/guilds`, `owner: true` (the signed-in
+    /// user).
     fn server(&mut self, g: &Val) {
+        if let Some(inner) = g.get("guild").filter(|inner| inner.get("id").is_some()) {
+            return self.server(inner);
+        }
         let Some(id) = g.id_at(&["id"]) else { return };
         let owner = g
             .id_at(&["properties", "owner_id"])
-            .or_else(|| g.id_at(&["owner_id"]));
+            .or_else(|| g.id_at(&["owner_id"]))
+            .or_else(|| {
+                (g.get("owner").and_then(Val::as_bool) == Some(true))
+                    .then_some(self.me)
+                    .flatten()
+            });
         // An unavailable server says nothing about itself.
         if owner.is_none() && g.get("roles").is_none() {
             return;
@@ -198,6 +220,11 @@ impl State {
         }
     }
 
+    /// Learns the owner of `id` from a REST answer, creating the server's entry.
+    fn owner_only(&mut self, id: u64, owner: u64) {
+        self.servers.entry(id).or_default().owner = Some(owner);
+    }
+
     fn forget_server(&mut self, id: u64) {
         self.servers.remove(&id);
         self.members.retain(|&(guild, _)| guild != id);
@@ -208,6 +235,7 @@ impl State {
             *self = State::default();
             if let Some(u) = d.get("user") {
                 self.user(u);
+                self.me = u.id_at(&["id"]);
             }
             for u in d.get("users").map(Val::as_list).unwrap_or(&[]) {
                 self.user(u);
@@ -250,19 +278,6 @@ impl State {
                     (d.id_at(&["guild_id"]), d.id_at(&["user", "id"]))
                 {
                     self.members.remove(&(guild, user));
-                }
-            }
-            "GUILD_MEMBER_LIST_UPDATE" => {
-                // A `SYNC` answers the client's own request for the list it shows; an `UPDATE` may
-                // be for a server it subscribed to earlier.
-                let sync = d
-                    .get("ops")
-                    .map(Val::as_list)
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(|op| op.str_at(&["op"]) == Some("SYNC"));
-                if sync && let Some(guild) = d.id_at(&["guild_id"]) {
-                    self.list_guild = Some(guild);
                 }
             }
             "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
@@ -342,6 +357,12 @@ impl Names {
         Some(Who { user: own, nick })
     }
 
+    /// `user`'s avatar hash (`a_` first when animated); `None` for the default avatar or a user
+    /// never seen.
+    pub fn avatar(&self, user: u64) -> Option<String> {
+        self.lock().avatars.get(&user).cloned()
+    }
+
     /// The colour of `user`'s highest role on `guild` that has one, as `0xRRGGBB`; `None` when
     /// none of their roles has a colour, or their roles are not known.
     pub fn role_color(&self, guild: u64, user: u64) -> Option<u32> {
@@ -363,29 +384,6 @@ impl Names {
         self.lock().ours.insert(ours(nick), ());
     }
 
-    /// Reads one client → server gateway payload: the member list the client asks for (op 14, a
-    /// server's lazy request; op 37, subscriptions, when they name one server).
-    pub fn observe_send(&self, op: i64, payload: &Val) {
-        let d = dispatch_data(payload);
-        let guild = match op {
-            14 => d.id_at(&["guild_id"]),
-            37 => match d.get("subscriptions") {
-                Some(Val::Map(subs)) if subs.len() == 1 => subs[0].0.snowflake(),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(guild) = guild {
-            self.lock().list_guild = Some(guild);
-        }
-    }
-
-    /// The server whose member list the client shows: the last one it asked for (op 14 or 37) or
-    /// was sent a `SYNC` of. A member row gives the user, not the server.
-    pub fn member_list_guild(&self) -> Option<u64> {
-        self.lock().list_guild
-    }
-
     /// `user`'s own nickname on `guild` (`Some(None)`: none); `None` when that membership is not
     /// known.
     pub(crate) fn real_nick(&self, guild: u64, user: u64) -> Option<Option<String>> {
@@ -400,13 +398,79 @@ impl Names {
         self.lock().ours.get(&ours(nick)).is_some()
     }
 
+    /// Records `owner` as the owner of `guild`, as told by something other than a gateway event
+    /// the model reads (the proxy's answer to the loader, which cannot read REST answers).
+    pub fn set_owner(&self, guild: u64, owner: u64) {
+        self.lock().owner_only(guild, owner);
+    }
+
     /// Whether `user` owns server `guild`; `false` when the owner is not known.
     pub fn is_owner(&self, guild: u64, user: u64) -> bool {
-        self.lock()
-            .servers
-            .get(&guild)
-            .is_some_and(|s| s.owner == Some(user))
+        self.owner(guild) == Some(user)
     }
+
+    /// Who owns server `guild`, when the gateway (or a REST answer) has said so.
+    pub fn owner(&self, guild: u64) -> Option<u64> {
+        self.lock().servers.get(&guild).and_then(|s| s.owner)
+    }
+
+    /// Why [`Names::owner`] is `None` for `guild`, for `loader.log`: whether the server was seen
+    /// at all.
+    pub fn owner_missing(&self, guild: u64) -> &'static str {
+        match self.lock().servers.get(&guild) {
+            None => "the server was never in READY or a GUILD_CREATE the model read",
+            Some(_) => "the server was seen, but its object has no owner_id",
+        }
+    }
+
+    /// Whether [`Names::observe_rest`] reads this REST answer: a server (`GET /guilds/{id}`) or the
+    /// signed-in user's servers (`GET /users/@me/guilds`).
+    pub fn reads_rest(method: &str, route: &str) -> bool {
+        method == "GET" && (guild_route(route).is_some() || is_my_guilds(route))
+    }
+
+    /// Reads a REST answer for [`Names::reads_rest`]: the last resort for a server whose owner the
+    /// gateway never told.
+    pub fn observe_rest(&self, method: &str, route: &str, body: &Val) {
+        if method != "GET" {
+            return;
+        }
+        let mut state = self.lock();
+        if let Some(id) = guild_route(route) {
+            if let Some(owner) = body.id_at(&["owner_id"]) {
+                state.owner_only(id, owner);
+            }
+        } else if is_my_guilds(route) {
+            for g in body.as_list() {
+                let (Some(id), Some(me)) = (g.id_at(&["id"]), state.me) else {
+                    continue;
+                };
+                if let Some(owner) = g.id_at(&["owner_id"]) {
+                    state.owner_only(id, owner);
+                } else if g.get("owner").and_then(Val::as_bool) == Some(true) {
+                    state.owner_only(id, me);
+                }
+            }
+        }
+    }
+}
+
+/// `/guilds/{id}` (a query is already cut off): the server's id.
+fn guild_route(route: &str) -> Option<u64> {
+    route
+        .split('?')
+        .next()?
+        .trim_end_matches('/')
+        .strip_prefix("/guilds/")?
+        .parse()
+        .ok()
+}
+
+fn is_my_guilds(route: &str) -> bool {
+    route
+        .split('?')
+        .next()
+        .is_some_and(|r| r.trim_end_matches('/') == "/users/@me/guilds")
 }
 
 /// The key a nickname ShowMeYourName wrote is kept by.
@@ -415,6 +479,13 @@ fn ours(nick: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     nick.hash(&mut h);
     h.finish()
+}
+
+/// An avatar hash as Discord writes one: 32 hex digits, `a_` first when animated. Anything else
+/// is never put into a CDN address.
+fn plausible_hash(hash: &str) -> bool {
+    let hex = hash.strip_prefix("a_").unwrap_or(hash);
+    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The model the built-in name plugins fill, which the loader's name surfaces read.
@@ -513,6 +584,25 @@ mod tests {
         );
         assert_eq!(names.who(Some(G), ALICE).unwrap().shown(), "alice");
         assert_eq!(names.who(Some(G), BOB).unwrap().shown(), "B");
+    }
+
+    #[test]
+    fn an_avatar_hash_is_kept_only_when_it_looks_like_one() {
+        let names = Names::default();
+        let hash = "0123456789abcdef0123456789abcdef";
+        let user = |avatar: &str| {
+            j(&format!(
+                r#"{{"guild_id":"{G}","author":{{"id":"{ALICE}","username":"alice","avatar":{avatar}}}}}"#
+            ))
+        };
+        names.observe("MESSAGE_CREATE", &user(&format!(r#""a_{hash}""#)));
+        assert_eq!(names.avatar(ALICE), Some(format!("a_{hash}")));
+        names.observe("MESSAGE_CREATE", &user(r#""../../evil""#));
+        assert_eq!(names.avatar(ALICE), None, "not a hash: dropped, never kept");
+        names.observe("MESSAGE_CREATE", &user(&format!(r#""{hash}""#)));
+        names.observe("MESSAGE_CREATE", &user("null"));
+        assert_eq!(names.avatar(ALICE), None, "null is the default avatar");
+        assert_eq!(names.avatar(BOB), None);
     }
 
     #[test]

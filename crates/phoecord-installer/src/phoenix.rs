@@ -326,6 +326,93 @@ pub fn injected(
     })
 }
 
+/// Why a launch is gate-only (2.4.30).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateOnlyWhy {
+    /// `--gate-only`, `[phoenix] gate_only = "on"`, or the gate-only start this one restarts.
+    Asked,
+    /// `[phoenix] gate_only = "auto"` and no signature table names this build (its version).
+    Unchecked(String),
+}
+
+/// Gate-only launches (2.4.30): the access gate's bypass and no other hook.
+pub mod gate_only {
+    use super::{Client, GateOnlyWhy, Injected};
+    use phoecord_loader::signatures::SignatureSet;
+    use std::path::{Path, PathBuf};
+
+    /// [`GateOnlyWhy::Unchecked`] when no signature table, compiled in or in `signatures`, names
+    /// the build of `exe` and the structural locators do not find what a full start rests on
+    /// (`phoecord_loader::check::structurally_ready`: seconds on a build's first start, then
+    /// cached): its hooks would stay off or miss. A build whose version cannot be read is
+    /// unchecked too.
+    #[must_use]
+    pub fn unchecked_build(exe: &Path, signatures: Option<&Path>) -> Option<GateOnlyWhy> {
+        let version = crate::pe_version::file_version(exe);
+        let (set, _) = SignatureSet::load_with_builtin(signatures.filter(|d| d.is_dir()));
+        match version {
+            Some(v) if has_table(&set, &v) => None,
+            Some(_) if phoecord_loader::check::structurally_ready(exe) => None,
+            Some(v) => Some(GateOnlyWhy::Unchecked(v)),
+            None => Some(GateOnlyWhy::Unchecked("?".into())),
+        }
+    }
+
+    /// For a full start of a build no signature table names: runs the structural locators on
+    /// `exe` now (seconds the first time, then cached), so the loader's early hooks, placed before
+    /// the client's code runs and before the loader could locate anything itself, find their
+    /// targets in `%LOCALAPPDATA%\PhoeCord\locators.json` on this very start. `None` for a build
+    /// with a table (nothing to do), else whether the core targets were found.
+    #[must_use]
+    pub fn warm_structural(exe: &Path, signatures: Option<&Path>) -> Option<bool> {
+        let version = crate::pe_version::file_version(exe)?;
+        let (set, _) = SignatureSet::load_with_builtin(signatures.filter(|d| d.is_dir()));
+        (!has_table(&set, &version)).then(|| phoecord_loader::check::structurally_ready(exe))
+    }
+
+    /// Whether `set` holds a table for `version`, plain or with a `.text` hash suffix.
+    fn has_table(set: &SignatureSet, version: &str) -> bool {
+        set.builds()
+            .any(|(key, count)| count > 0 && key.split('+').next() == Some(version))
+    }
+
+    /// The injected start: no proxy, no transport mode, the loader told to hook the gate only.
+    /// The user's other DLLs (`also`) are still loaded after it: they are not PhoeCord's.
+    #[must_use]
+    pub fn injected(client: &Client, dll: PathBuf, also: &[PathBuf]) -> Injected {
+        Injected {
+            exe: client.exe.clone(),
+            args: Vec::new(),
+            env: vec![(
+                phoecord_loader::choice::ENV_GATE_ONLY.to_string(),
+                "1".to_string(),
+            )],
+            dll,
+            also: also.to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_build_with_a_table_is_checked_and_one_without_is_not() {
+            let set = SignatureSet::parse(
+                "[build.\"0.1.0.2498\"]
+a = { aob = \"90 90\" }
+[build.\"2.0.3.0+abcdef12\"]
+b = { aob = \"90\" }
+",
+            )
+            .unwrap();
+            assert!(has_table(&set, "0.1.0.2498"));
+            assert!(has_table(&set, "2.0.3.0"));
+            assert!(!has_table(&set, "2.0.101081.0"));
+        }
+    }
+}
+
 /// Starts `start` suspended, injects its loader and lets it run (`phoecord_loader::inject`, 2.1.7);
 /// returns the process id. The target's current folder is the exe's own, as Phoenix's shortcut
 /// starts it.
@@ -347,11 +434,23 @@ pub fn spawn(start: &Injected) -> Result<u32> {
         .with_context(|| format!("starting {}", start.exe.display()))?;
     // Queued APCs run in order on the main thread before any of Phoenix's code: PhoeCord's
     // loader first, then the user's other DLLs.
-    for dll in std::iter::once(&start.dll).chain(&start.also) {
+    for dll in dlls_to_inject(start) {
         inject::queue_load_library(&p, dll)
             .with_context(|| format!("injecting {}", dll.display()))?;
     }
     Ok(inject::resume(p)?)
+}
+
+/// The DLLs [`spawn`] queues into the suspended client, in order: PhoeCord's loader first, then
+/// the user's other DLLs. Always PhoeCord's own, whatever lies beside the exe: a Phoenix resolves
+/// its static imports from System32 only, so a `version.dll` next to it (one an earlier build
+/// placed in an early-access folder) is never loaded and does not stand in for the injection.
+#[must_use]
+pub fn dlls_to_inject(start: &Injected) -> Vec<&Path> {
+    std::iter::once(&start.dll)
+        .chain(&start.also)
+        .map(PathBuf::as_path)
+        .collect()
 }
 
 /// Blocks until the Phoenix started by [`spawn`] as `pid` exits, however it ends (closed, crashed,
@@ -388,6 +487,28 @@ mod tests {
     use crate::Channel;
     use crate::discover::Source;
     use phoecord_loader::plan::{EntryPoint, Probe as LocatorProbe, Target};
+
+    #[test]
+    fn the_loader_is_injected_even_with_a_stale_version_dll_beside_the_exe() {
+        // An early-access folder an earlier build placed `version.dll` and its file in.
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("Discord/phoenix-2.0.101321");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Discord.exe"), b"exe").unwrap();
+        std::fs::write(dir.join("version.dll"), b"phoecord loader").unwrap();
+        std::fs::write(dir.join("phoecord-loader.txt"), b"mode=in-process\n").unwrap();
+        let start = Injected {
+            exe: dir.join("Discord.exe"),
+            args: Vec::new(),
+            env: Vec::new(),
+            dll: t.path().join("phoecord/version.dll"),
+            also: vec![t.path().join("mods/a.dll")],
+        };
+        assert_eq!(
+            dlls_to_inject(&start),
+            vec![start.dll.as_path(), t.path().join("mods/a.dll").as_path()]
+        );
+    }
 
     /// Fake locator results, the way `phoecord_loader::plan` is tested: everything resolves except
     /// `missing`.

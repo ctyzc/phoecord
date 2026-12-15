@@ -3,8 +3,9 @@
 //! [`sections`] turns what is known about one user ([`Facts`]) into the sections and rows the
 //! enabled plugins put on the profile, as plain data. The sections are those of the v1.0 plugins
 //! that show something there: ShowConnections, UserVoiceShow, PlatformIndicators,
-//! MutualGroupDMs, ReviewDB (reading only) and ViewIcons (what they show follows Vencord's
-//! plugins of the same names, GPL-3.0-or-later, by Vendicated and contributors).
+//! MutualGroupDMs, ReviewDB (reading only), ViewIcons, ShowHiddenThings' moderator view and BetterActivities' activities (what
+//! they show follows Vencord's plugins of the same names, GPL-3.0-or-later, by Vendicated and
+//! contributors).
 //! PermissionsViewer's permissions are here too (task 2.4.9).
 //!
 //! # The hook, and what is still missing
@@ -19,8 +20,8 @@
 //!    lines are unstyled and nothing can be clicked.
 //! 2. **Some facts:** [`Seen`] keeps the linked accounts of the client's own profile answers and
 //!    the server a profile was asked for; platforms, pictures, permissions and reviews (2.4.23)
-//!    come from the plugins' shared models ([`Models`]). Voice and group DMs live in the plugins'
-//!    private state, which the Plugin API does not expose.
+//!    come from the plugins' shared models ([`Models`]). Where the user is in voice is
+//!    UserVoiceShow's (P.82); the group DMs are MutualGroupDMs' (P.2).
 //! 3. **The popout and the full-profile modal:** whether they are the same view with the same
 //!    layout is not checked; the popout has no located render function of its own.
 
@@ -28,12 +29,16 @@ use crate::found::View;
 use crate::hooks::view_wrap::{RenderCall, ViewHook, ViewHooks};
 use crate::ui::labels;
 use phoecord_core::Val;
+use phoecord_plugins::better_activities::{Activities, Activity, shared_activities};
+use phoecord_plugins::mutual_group_dms::{Groups, shared_groups};
 use phoecord_plugins::permissions_viewer::{Permissions, shared_permissions};
 use phoecord_plugins::platform_indicators::{Presences, shared_presences};
 use phoecord_plugins::review_db::{Reviews, shared_reviews};
 use phoecord_plugins::show_connections::{
     Model as ConnectionModel, profile_url, service, shared_options,
 };
+use phoecord_plugins::show_hidden_things::{Hidden, ModView, shared_hidden};
+use phoecord_plugins::user_voice_show::{Voice as VoiceModel, shared_voice};
 use phoecord_plugins::view_icons::{Icons, shared_icons};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -52,12 +57,25 @@ pub struct Connection {
     pub verified: bool,
 }
 
+/// A badge GlobalBadges put into the profile answer: its name and its picture's address (the
+/// client cannot draw another host's picture, so the name is what shows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Badge {
+    pub name: String,
+    pub link: String,
+}
+
+/// The start of the ids GlobalBadges gives its badges.
+const BADGE_ID_PREFIX: &str = "phoecord_global_";
+
 /// A group DM you share with the user (MutualGroupDMs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub channel_id: u64,
     pub title: String,
     pub members: usize,
+    /// The group's icon URL, if it has one.
+    pub icon: Option<String>,
 }
 
 /// One review (ReviewDB). `author` and `text` are other people's words, shown as they are.
@@ -89,6 +107,8 @@ pub struct Facts {
     /// The server the profile was opened in; `None` outside one.
     pub guild: Option<u64>,
     pub connections: Vec<Connection>,
+    /// Other client mods' badges (GlobalBadges).
+    pub badges: Vec<Badge>,
     /// ShowConnections' `iconSize` and `iconSpacing`; the defaults until [`Models::fill`] reads
     /// them for a user with linked accounts.
     pub connection_options: ConnectionOptions,
@@ -103,6 +123,13 @@ pub struct Facts {
     pub mutual_groups: Vec<Group>,
     /// `None`: not fetched. An empty list: fetched, and there are none.
     pub reviews: Option<Vec<Review>>,
+    /// The member's moderator view in `guild` (ShowHiddenThings); `None` outside a server.
+    pub mod_view: Option<ModView>,
+    /// Every activity but the custom status (BetterActivities' `userPopout`, P.70).
+    pub activities: Vec<Activity>,
+    /// The profile's Nitro theme, `[primary, accent]` as `0xRRGGBB` (the member's own in a server
+    /// before the account's): what the sections' colours have to read on.
+    pub theme: Option<[u32; 2]>,
 }
 
 pub use phoecord_plugins::show_connections::Options as ConnectionOptions;
@@ -140,7 +167,8 @@ pub const PLUGINS: &[&str] = &[
     "mutual_group_dms",
     "review_db",
     "view_icons",
-    "permissions_viewer",
+    "global_badges",
+    "better_activities",
 ];
 
 /// A string of PhoeCord's bundle with its `{ $name }` values.
@@ -152,6 +180,7 @@ pub const KEYS: &[&str] = &[
     "phoenix-profile-verified",
     "phoenix-profile-voice",
     "phoenix-profile-voice-in",
+    "phoenix-profile-voice-call",
     "phoenix-profile-platforms",
     "phoenix-profile-platform-desktop",
     "phoenix-profile-platform-mobile",
@@ -169,6 +198,21 @@ pub const KEYS: &[&str] = &[
     "phoenix-profile-permissions",
     "phoenix-profile-owner",
     "phoenix-profile-granted-by",
+    "phoenix-profile-mod-view",
+    "phoenix-profile-mod-timeout",
+    "phoenix-profile-mod-joined",
+    "phoenix-profile-activities",
+    "phoenix-activity-0",
+    "phoenix-activity-1",
+    "phoenix-activity-2",
+    "phoenix-activity-3",
+    "phoenix-activity-5",
+    "phoenix-profile-mod-rejoined",
+    "phoenix-profile-mod-onboarded",
+    "phoenix-profile-mod-bypasses",
+    "phoenix-profile-mod-quarantined",
+    "phoenix-profile-mod-unusual-dms",
+    "phoenix-profile-badges",
 ];
 
 impl Facts {
@@ -188,8 +232,32 @@ impl Facts {
                 })
             })
             .collect();
+        let badges = body
+            .get("badges")
+            .map(Val::as_list)
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| {
+                b.str_at(&["id"])
+                    .is_some_and(|id| id.starts_with(BADGE_ID_PREFIX))
+            })
+            .filter_map(|b| {
+                Some(Badge {
+                    name: b.str_at(&["description"])?.to_string(),
+                    link: b.str_at(&["link"]).unwrap_or_default().to_string(),
+                })
+            })
+            .collect();
+        let theme = ["guild_member_profile", "user_profile"]
+            .iter()
+            .find_map(|key| {
+                let colors = body.at(&[key, "theme_colors"])?.as_list();
+                super::contrast::theme_of(colors)
+            });
         Facts {
             connections,
+            badges,
+            theme,
             ..Facts::default()
         }
     }
@@ -203,6 +271,14 @@ pub struct Models {
     pub permissions: Arc<Permissions>,
     pub reviews: Arc<Reviews>,
     pub connections: Arc<ConnectionModel>,
+    /// Who is in voice (UserVoiceShow, P.82).
+    pub voice: VoiceModel,
+    /// Your group DMs (MutualGroupDMs, P.2).
+    pub groups: Arc<Groups>,
+    /// Timeouts and moderator view fields (ShowHiddenThings, P.3).
+    pub hidden: Arc<Hidden>,
+    /// Each member's activities (BetterActivities, P.70).
+    pub activities: Arc<Activities>,
 }
 
 impl Models {
@@ -214,11 +290,39 @@ impl Models {
             permissions: shared_permissions(),
             reviews: shared_reviews(),
             connections: shared_options(),
+            voice: shared_voice(),
+            groups: shared_groups(),
+            hidden: shared_hidden(),
+            activities: shared_activities(),
         }
     }
 
     /// Adds to `facts` what the models know about `user`, in the server `facts.guild`.
     pub fn fill(&self, facts: &mut Facts, user: u64) {
+        facts.voice = self.voice.channel_of(user).map(|channel_id| Voice {
+            channel_id,
+            // Empty for a call, which has no server channel to name.
+            label: if self.voice.in_call(user) {
+                String::new()
+            } else {
+                self.voice.label(channel_id)
+            },
+        });
+        facts.mutual_groups = self
+            .groups
+            .mutual(user)
+            .into_iter()
+            .map(|g| Group {
+                channel_id: g.channel_id,
+                title: g.title,
+                members: g.members,
+                icon: g.icon,
+            })
+            .collect();
+        facts.mod_view = facts
+            .guild
+            .and_then(|guild| self.hidden.mod_view(guild, user));
+        facts.activities = self.activities.profile(user);
         if !facts.connections.is_empty() {
             facts.connection_options = self.connections.options();
         }
@@ -368,10 +472,16 @@ pub fn register(hooks: &mut ViewHooks, client: impl ProfileClient) {
 pub fn sections(facts: &Facts, ui: Ui<'_>, enabled: &dyn Fn(&str) -> bool) -> Vec<Section> {
     let reviews = facts.reviews.as_ref().map(|r| review_rows(r, ui));
     [
+        // First: right under the profile's own content, where Vencord puts the icons.
         (
             "show_connections",
             "phoenix-profile-connections",
             connection_rows(&facts.connections, ui),
+        ),
+        (
+            "global_badges",
+            "phoenix-profile-badges",
+            badge_rows(&facts.badges),
         ),
         (
             "user_voice_show",
@@ -384,11 +494,6 @@ pub fn sections(facts: &Facts, ui: Ui<'_>, enabled: &dyn Fn(&str) -> bool) -> Ve
             platform_rows(&facts.platforms, ui),
         ),
         (
-            "mutual_group_dms",
-            "phoenix-profile-groups",
-            group_rows(&facts.mutual_groups, ui),
-        ),
-        (
             "review_db",
             "phoenix-profile-reviews",
             reviews.unwrap_or_default(),
@@ -398,18 +503,20 @@ pub fn sections(facts: &Facts, ui: Ui<'_>, enabled: &dyn Fn(&str) -> bool) -> Ve
             "phoenix-profile-pictures",
             picture_rows(&facts.pictures, ui),
         ),
-        // Last: it can be long.
-        (
-            "permissions_viewer",
-            "phoenix-profile-permissions",
-            permission_rows(facts, ui),
-        ),
     ]
     .into_iter()
+    // PermissionsViewer and ShowHiddenThings have no section of their own on a profile: the
+    // roles button (P.1) is beside the client's own roles, and the profile's content is the
+    // client's alone.
     .filter(|(plugin, _, rows)| !rows.is_empty() && enabled(plugin))
     .map(|(plugin, title, rows)| Section {
         plugin,
-        title: ui(title, &[]),
+        // MutualGroupDMs' heading is Vencord's tab label, "N Mutual Groups".
+        title: if plugin == "mutual_group_dms" {
+            ui(title, &[("count", &rows.len().to_string())])
+        } else {
+            ui(title, &[])
+        },
         rows,
     })
     .collect()
@@ -426,7 +533,7 @@ pub fn lines(sections: &[Section]) -> Vec<String> {
             .iter()
             .filter(|row| {
                 !matches!(row.action, Some(Action::OpenUrl(_)))
-                    || section.plugin == "show_connections"
+                    || matches!(section.plugin, "show_connections" | "global_badges")
             })
             .map(|row| match &row.detail {
                 Some(detail) => format!("{} · {detail}", row.text),
@@ -447,6 +554,17 @@ fn plain_row(text: String, detail: Option<String>) -> Row {
         detail,
         action: None,
     }
+}
+
+fn badge_rows(badges: &[Badge]) -> Vec<Row> {
+    badges
+        .iter()
+        .map(|b| Row {
+            text: b.name.clone(),
+            detail: None,
+            action: (!b.link.is_empty()).then(|| Action::OpenUrl(b.link.clone())),
+        })
+        .collect()
 }
 
 fn connection_rows(connections: &[Connection], ui: Ui<'_>) -> Vec<Row> {
@@ -477,7 +595,15 @@ fn voice_rows(voice: Option<&Voice>, ui: Ui<'_>) -> Vec<Row> {
     voice
         .into_iter()
         .map(|v| Row {
-            text: ui("phoenix-profile-voice-in", &[("channel", &v.label)]),
+            text: format!(
+                "{} {}",
+                phoecord_plugins::user_voice_show::icon(None).0,
+                if v.label.is_empty() {
+                    ui("phoenix-profile-voice-call", &[])
+                } else {
+                    ui("phoenix-profile-voice-in", &[("channel", &v.label)])
+                }
+            ),
             detail: None,
             action: Some(Action::OpenChannel(v.channel_id)),
         })
@@ -492,20 +618,6 @@ fn platform_rows(platforms: &[(Platform, Status)], ui: Ui<'_>) -> Vec<Row> {
                 ui(labels::platform(platform), &[]),
                 Some(ui(labels::status(status), &[])),
             )
-        })
-        .collect()
-}
-
-fn group_rows(groups: &[Group], ui: Ui<'_>) -> Vec<Row> {
-    groups
-        .iter()
-        .map(|g| Row {
-            text: g.title.clone(),
-            detail: Some(ui(
-                "phoenix-profile-group-members",
-                &[("count", &g.members.to_string())],
-            )),
-            action: Some(Action::OpenChannel(g.channel_id)),
         })
         .collect()
 }
@@ -531,24 +643,11 @@ fn picture_rows(pictures: &[(Kind, String)], ui: Ui<'_>) -> Vec<Row> {
         .collect()
 }
 
-fn permission_rows(facts: &Facts, ui: Ui<'_>) -> Vec<Row> {
-    let owner = facts
-        .owner
-        .then(|| plain_row(ui("phoenix-profile-owner", &[]), None));
-    let granted = facts.permissions.iter().map(|p| {
-        let bit = p.bit.to_string();
-        plain_row(
-            ui(&labels::permission(p.bit), &[("bit", &bit)]),
-            Some(ui("phoenix-profile-granted-by", &[("role", &p.role)])),
-        )
-    });
-    owner.into_iter().chain(granted).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use phoecord_i18n::{Args, Localizer};
+    use phoecord_plugins::show_hidden_things::MemberFlag;
     use std::sync::{Arc, Mutex};
 
     fn val(json: &str) -> Val {
@@ -563,6 +662,8 @@ mod tests {
 
     fn everything() -> Facts {
         Facts {
+            badges: Vec::new(),
+            theme: None,
             guild: Some(3),
             owner: false,
             permissions: vec![Permission {
@@ -589,11 +690,25 @@ mod tests {
                 channel_id: 9,
                 title: "Raid night".into(),
                 members: 3,
+                icon: Some("https://cdn.discordapp.com/channel-icons/9/abc.png?size=64".into()),
             }],
             reviews: Some(vec![Review {
                 author: "ann".into(),
                 text: "nice".into(),
             }]),
+            mod_view: Some(ModView {
+                timeout_until: Some("2999-02-02T10:00:00+00:00".into()),
+                joined_at: Some("2024-05-06T07:08:09.000000+00:00".into()),
+                flags: vec![MemberFlag::DidRejoin],
+                unusual_dm_until: None,
+            }),
+            activities: vec![Activity {
+                kind: 0,
+                name: "Game".into(),
+                details: Some("Ranked".into()),
+                state: Some("In a match".into()),
+                ..Activity::default()
+            }],
         }
     }
 
@@ -715,6 +830,37 @@ mod tests {
     }
 
     #[test]
+    fn the_voice_model_fills_a_channel_or_a_call() {
+        let models = Models::default();
+        let see = |name: &str, d: &str| {
+            let d = Val::from_json(serde_json::from_str(d).unwrap());
+            models.voice.observe(name, &d);
+        };
+        see(
+            "GUILD_CREATE",
+            r#"{"id":"3","name":"Guild","channels":[{"id":"5","name":"talk","type":2}],
+               "voice_states":[{"user_id":"7","channel_id":"5"}]}"#,
+        );
+        see("VOICE_STATE_UPDATE", r#"{"user_id":"8","channel_id":"40"}"#);
+        let voice = |user| {
+            let mut facts = Facts::default();
+            models.fill(&mut facts, user);
+            facts.voice
+        };
+        let expect = |channel_id, label: &str| {
+            Some(Voice {
+                channel_id,
+                label: label.into(),
+            })
+        };
+        assert_eq!(voice(7), expect(5, "Guild / #talk"));
+        assert_eq!(voice(8), expect(40, ""));
+        assert_eq!(voice(9), None);
+        let rows = voice_rows(voice(8).as_ref(), &|key, _| key.to_string());
+        assert_eq!(rows[0].text, "🔊 phoenix-profile-voice-call");
+    }
+
+    #[test]
     fn the_review_model_fills_the_reviews() {
         use phoecord_plugins::review_db::ProfileReview;
         let models = Models::default();
@@ -739,6 +885,74 @@ mod tests {
         );
         models.fill(&mut facts, 6);
         assert_eq!(facts.reviews, Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_hidden_model_fills_the_mod_view_in_a_server_only() {
+        use phoecord_plugin_runtime::Chain;
+        use phoecord_plugins::show_hidden_things::ShowHiddenThings;
+        let models = Models::default();
+        let chain = Chain::new(vec![Box::new(ShowHiddenThings::with_model(
+            models.hidden.clone(),
+        ))]);
+        let mut host = phoecord_plugin_runtime::NullHost::default();
+        // A whole gateway frame: the plugin reads its `d`.
+        let mut d = val(r#"{"d":{"guild_id":"3","user":{"id":"7"},"flags":4,
+                "joined_at":"2024-05-06T07:08:09.000000+00:00"}}"#);
+        chain.dispatch(&mut host, "GUILD_MEMBER_ADD", &mut d, &mut Vec::new());
+        let mut facts = Facts::default();
+        models.fill(&mut facts, 7);
+        assert_eq!(facts.mod_view, None, "outside a server");
+        facts.guild = Some(3);
+        models.fill(&mut facts, 7);
+        let view = facts.mod_view.clone().unwrap();
+        assert_eq!(view.flags, [MemberFlag::BypassesVerification]);
+        // The model is kept for the member list's marks; no profile section draws it.
+        let all = sections(&facts, &keys, &|_| true);
+        assert!(
+            all.iter().all(|s| s.plugin != "show_hidden_things"),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn the_group_model_fills_the_mutual_groups_but_draws_no_section() {
+        use phoecord_plugin_runtime::Chain;
+        use phoecord_plugins::mutual_group_dms::MutualGroupDms;
+        let models = Models::default();
+        let chain = Chain::new(vec![Box::new(MutualGroupDms::with_model(
+            models.groups.clone(),
+        ))]);
+        let mut host = phoecord_plugin_runtime::NullHost::default();
+        // A whole gateway frame: the plugin reads its `d`.
+        let mut d = val(r#"{"d":{"private_channels":[
+                {"id":"100","type":3,"name":"Raid night","recipient_ids":["5","6"]},
+                {"id":"101","type":3,"recipients":[{"id":"5","username":"ann"}]},
+                {"id":"102","type":1,"recipient_ids":["5"]}]}}"#);
+        chain.dispatch(&mut host, "READY", &mut d, &mut Vec::new());
+        let mut facts = Facts::default();
+        models.fill(&mut facts, 5);
+        assert_eq!(
+            facts.mutual_groups,
+            [
+                Group {
+                    channel_id: 100,
+                    title: "Raid night".into(),
+                    members: 3,
+                    icon: None,
+                },
+                Group {
+                    channel_id: 101,
+                    title: "ann".into(),
+                    members: 2,
+                    icon: None,
+                },
+            ]
+        );
+        // The popout draws no section for them: Phoenix's own profile has a Mutual Groups tab.
+        assert!(sections(&facts, &keys, &|_| true).is_empty());
+        models.fill(&mut facts, 9);
+        assert!(facts.mutual_groups.is_empty(), "nothing shared");
     }
 
     #[test]
@@ -811,10 +1025,8 @@ mod tests {
                 ("show_connections", "phoenix-profile-connections"),
                 ("user_voice_show", "phoenix-profile-voice"),
                 ("platform_indicators", "phoenix-profile-platforms"),
-                ("mutual_group_dms", "phoenix-profile-groups"),
                 ("review_db", "phoenix-profile-reviews"),
                 ("view_icons", "phoenix-profile-pictures"),
-                ("permissions_viewer", "phoenix-profile-permissions"),
             ]
         );
         let rows: Vec<Vec<Row>> = out.into_iter().map(|s| s.rows).collect();
@@ -827,7 +1039,7 @@ mod tests {
                     Some(Action::OpenUrl("https://github.com/octocat".into()))
                 )],
                 vec![row(
-                    "phoenix-profile-voice-in channel=Guild / #talk",
+                    "🔊 phoenix-profile-voice-in channel=Guild / #talk",
                     None,
                     Some(Action::OpenChannel(5))
                 )],
@@ -836,11 +1048,6 @@ mod tests {
                     Some("phoenix-profile-status-dnd"),
                     None
                 )],
-                vec![row(
-                    "Raid night",
-                    Some("phoenix-profile-group-members count=3"),
-                    Some(Action::OpenChannel(9))
-                )],
                 vec![row("nice", Some("ann"), None)],
                 vec![row(
                     "phoenix-profile-view-avatar",
@@ -848,11 +1055,6 @@ mod tests {
                     Some(Action::OpenUrl(
                         "https://cdn.discordapp.com/avatars/1/ab.png?size=4096".into()
                     ))
-                )],
-                vec![row(
-                    "phoenix-permission-view-channel bit=10",
-                    Some("phoenix-profile-granted-by role=Mod"),
-                    None
                 )],
             ]
         );
@@ -873,14 +1075,14 @@ mod tests {
             section(
                 "Voice",
                 vec![
-                    row("In #talk", None, Some(Action::OpenChannel(5))),
+                    row("🔊 In #talk", None, Some(Action::OpenChannel(5))),
                     row("View", None, link()),
                 ],
             ),
         ]);
         assert_eq!(
             out,
-            ["Connections", "octocat · GitHub", "Voice", "In #talk"]
+            ["Connections", "octocat · GitHub", "Voice", "🔊 In #talk"]
         );
     }
 
@@ -895,6 +1097,30 @@ mod tests {
     #[test]
     fn nothing_known_means_no_sections() {
         assert!(sections(&Facts::default(), &keys, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn permissions_and_the_mod_view_have_no_profile_section() {
+        let facts = Facts {
+            guild: Some(3),
+            owner: true,
+            permissions: vec![Permission {
+                bit: 10,
+                role: "@everyone".into(),
+            }],
+            ..everything()
+        };
+        let out = sections(&facts, &keys, &|_| true);
+        assert!(
+            out.iter()
+                .all(|s| !matches!(s.plugin, "permissions_viewer" | "show_hidden_things")),
+            "{out:?}"
+        );
+        let member = Facts {
+            guild: Some(3),
+            ..Facts::default()
+        };
+        assert!(sections(&member, &keys, &|_| true).is_empty());
     }
 
     #[test]

@@ -52,9 +52,13 @@ window_chrome_render      = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 E
 # rail items before it builds its rows; the item size (0x48) and alignment (8) it passes on are left
 # unmasked on purpose: PhoeCord hands it a reordered copy of those items, so a build that changes
 # them has to miss. `dm_list_ids` returns the DM list's channel ids, read from the selectors model
-# at `+0xb40` of the list's state (unmasked for the same reason).
-rail_items_clone          = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 30 FE FF FF FF 4C 89 C6 48 89 D3 48 89 4D 10 6A 08 5A 6A 48 41 58 48 89 F1 E8 ?? ?? ?? ??" }
+# at `+0xb40` of the list's state (unmasked for the same reason). `rail_items_clone`'s stack size and
+# frame slot are masked (2.4.25); the masked pattern is still unique on 0.1.0.2208.
+rail_items_clone          = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 80 00 00 00 48 C7 45 ?? FE FF FF FF 4C 89 C6 48 89 D3 48 89 4D 10 6A 08 5A 6A 48 41 58 48 89 F1 E8 ?? ?? ?? ??" }
 dm_list_ids               = { aob = "48 83 EC 28 48 81 C1 40 0B 00 00 E8 ?? ?? ?? ?? 48 8B 40 20 48 85 C0 74 0E" }
+# `chat::typing::TypingIndicator`'s render (2.3.15): the head reads the view's two flags at
+# +0x408/+0x409. Unique on 0.1.0.2208 (RVA 0x5914e8b), hit live by the 2.3.15 probe.
+typing_render             = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 80 00 00 00 0F 29 BD ?? ?? ?? ?? 0F 29 B5 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4C 89 85 ?? ?? ?? ?? 48 89 D3 8A 82 09 04 00 00 0A 82 08 04 00 00" }
 # The profile view's render function (2.3.14), checked with `phoecord check` on 0.1.0.2208.
 profile_render            = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 80 00 00 00 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4D 89 CF 4D 89 C4 49 89 D6 48 89 CB C6 82 ?? ?? ?? ?? 00 80 BA ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 4C 89 F1 4C 89 FA E8 ?? ?? ?? ?? 3C 02" }
 # GPUI's div(), the push of a child onto a Div and Div's into_any_element (2.3.14), checked with
@@ -81,6 +85,18 @@ layer_host_render         = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 E
 # tells it from the other components' closures of the same shape, so it stays literal: a build
 # whose avatar is laid out otherwise (0.1.0.2498: 0x178) must miss, as the hook reads its fields.
 avatar_render             = { aob = "55 41 57 41 56 56 57 53 48 81 EC ?? ?? 00 00 48 8D AC 24 80 00 00 00 48 C7 85 ?? ?? 00 00 FE FF FF FF 4C 8B 3A 49 83 3F 00 75 ?? 49 C7 07 FF FF FF FF 4D 8B 77 08 49 C7 47 08 FE FF FF FF 49 83 FE FE 74 ?? 4C 89 CF 4C 89 C3 48 89 CE 49 8D 57 10 48 8D 4D ?? 41 B8 70 01 00 00 E8" }
+# ViewIcons' banner click (P.1): the three closures rendering `BaseUserProfileBanner`, ken's own
+# static RE on 0.1.0.2208 (0x149c44710, 0x149c44780, 0x1505d62b0). Two take a bare
+# `Option<Banner>` and are byte-identical but for the render call's displacement, which stays
+# literal so each matches once; the third takes a `RefCell`, as all three do on 0.1.0.2498 (found
+# structurally there, `banner_render*`). The banner's 0x8c-byte copy is left unmasked on purpose.
+banner_render             = { aob = "56 57 53 48 81 EC D0 00 00 00 48 8B 32 8B 06 C7 06 02 00 00 00 83 F8 02 74 41 48 89 CB 48 83 C6 04 48 8D 7C 24 44 89 47 FC B9 8C 00 00 00 F3 A4 48 8D 74 24 20 48 8D 54 24 40 48 89 F1 E8 1D 70 34 FC" }
+banner_render_2           = { aob = "56 57 53 48 81 EC D0 00 00 00 48 8B 32 8B 06 C7 06 02 00 00 00 83 F8 02 74 41 48 89 CB 48 83 C6 04 48 8D 7C 24 44 89 47 FC B9 8C 00 00 00 F3 A4 48 8D 74 24 20 48 8D 54 24 40 48 89 F1 E8 AD 6F 34 FC" }
+banner_render_3           = { aob = "55 56 57 53 48 81 EC E8 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 60 FE FF FF FF 4C 8B 12 49 83 3A 00 75 ?? 49 83 0A FF 41 8B 52 08 41 C7 42 08 02 00 00 00 83 FA 02 74 ?? 48 89 CB 49 8D 72 0C 48 8D 45 AC B9 8C 00 00 00 48 89 C7 F3 A4 49 83 22 00 89 50 FC 48 8D 75 38 48 8D 55 A8 48 89 F1 E8" }
+# PermissionsViewer's button beside the role pills (P.1): the profile's roles section builder,
+# the one function loading "Collapse Roles" (0x14b7ff2da), ken's own static RE on 0.1.0.2208; its
+# frame size and stack offsets are masked, the roles list's offset (`[r8+0x470]`) is not.
+profile_roles_render      = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00 48 8D AC 24 80 00 00 00 48 C7 85 ?? ?? 00 00 FE FF FF FF 4D 89 CE 4C 89 C3 49 89 D7 48 89 CE 49 8B B8 70 04 00 00" }
 # GPUI's text element, into_any_element of a SharedString, checked with `phoecord check` on
 # 0.1.0.2208.
 element_text              = { aob = "55 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 80 00 00 00 48 C7 45 ?? FE FF FF FF 48 89 D7 48 89 CE 31 C9 E8 ?? ?? ?? ?? 80 38 00 0F 84 ?? ?? ?? ?? 48 8B 47 10 48 89 45 ?? 0F 10 07 0F 29 45 ??" }
@@ -218,14 +234,16 @@ server_menu_push          = { aob = "E8 ?? ?? ?? ?? 90 48 8D 75 B0 48 C7 06 04 0
 server_menu_after_anchor  = { aob = "90 48 8D 75 B0 48 C7 06 04 00 00 00 4C 8D BD ?? ?? ?? ?? B9 10 02 00 00" }
 
 # Settings: PhoeCord's sidebar section (2.3.24). `settings_sidebar_clone_context` copies the sidebar's
-# context, which has one more `Arc` field than on 0.1.0.2208 (+0x28).
+# context, which has one more `Arc` field than on 0.1.0.2208 (+0x28); its entry is the `push rsi` before
+# the 2208 pattern (the loader calls the function, so the match starts at its entry: without the `56`
+# the call lands after the push and the final `pop rsi; ret` returned into garbage, live 2026-12-07).
 settings_header           = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4D 89 CE 4C 89 C7 48 89 D3 48 89 CE 44 8A BA BC 05 00 00" }
 settings_title            = { aob = "56 48 83 EC 50 48 89 CE 0F B6 C2 48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 FF E0 48 8D 05 ?? ?? ?? ?? 48 8D 4C 24 30 48 89 01 48 C7 41 08 08 00 00 00 48 C7 41 10 01 00 00 00 48 83 61 18 00 48 89 4C 24 20 48 8D 15 ?? ?? ?? ?? 49 B9 BE 2E DF FA A9 40 C0 48 41 B8 16 00 00 00 E9" }
 settings_sidebar_list     = { aob = "55 41 56 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 45 28 FE FF FF FF 4C 89 C3 48 89 CE 48 8B 0A 48 8B 42 10" }
 settings_sidebar_row      = { aob = "55 41 57 41 56 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 66 45 89 CE 4C 89 45 70" }
 settings_sidebar_row_vtable= { aob = "0F 11 43 38 48 8B 4D 50 48 89 4B 48 48 89 43 50 48 8D 05 ?? ?? ?? ?? 48 89 43 58", rip = 19 }
 settings_sidebar_push     = { aob = "C7 85 ?? ?? ?? ?? 07 00 00 00 C6 85 ?? ?? ?? ?? 01 48 8D 8D ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ?? E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ??", rip = 32 }
-settings_sidebar_clone_context= { aob = "83 3A 01 75 12 48 8B 42 08 F0 48 FF 00 41 B8 01 00 00 00 7F 0F EB 4D 48 8B 42 08 F0 48 FF 00 7E 43 45 31 C0 4C 8B 4A 20" }
+settings_sidebar_clone_context= { aob = "56 83 3A 01 75 12 48 8B 42 08 F0 48 FF 00 41 B8 01 00 00 00 7F 0F EB 4D 48 8B 42 08 F0 48 FF 00 7E 43 45 31 C0 4C 8B 4A 20" }
 # The clone of a `Weak` is unchanged since 0.1.0.2208.
 settings_sidebar_clone_weak= { aob = "F2 0F 10 02 48 8B 42 08 48 83 F8 FF 74 07 F0 48 FF 40 08 7E 13 0F 13 01 0F 10 42 10 0F 11 41 10 48 89 41 08 48 89 C8 C3 0F 0B" }
 
@@ -242,11 +260,16 @@ picture_size_second       = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 E
 picture_attachment_url    = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 44 0F 29 85 ?? ?? ?? ?? 66 0F 29 BD A0 00 00 00" }
 
 # MessageLogger's reactions (2.4.11): `reaction_add` is `PUT .../reactions/{e}/@me`. 0.1.0.2498 has two
-# copies of the composer command's future that only differ in their `rel32` calls (the twin of
-# 0x0a59c9c0 is 0x0a9d1750), so `reaction_command_step` keeps the first copy's `rel32` unmasked; which
-# copy `+:emoji:` runs through is for the live run (2.5.1).
+# copies of the composer command's future that only differ in their `rel32` calls (0x0a59c9c0 and its
+# twin 0x0a9d1750, two monomorphs of one generic; both end in the same call of the reaction toggle
+# 0x0a76e182). Which of them `+:emoji:` runs through is not known statically, so both are hooked
+# (2.4.21): the step's detour only marks the thread while it runs, and the reaction detour only
+# retargets a message MessageLogger keeps after its deletion, so a step that is not `+:emoji:`
+# changes nothing. `reaction_command_step` keeps the first copy's last `rel32` unmasked,
+# `reaction_command_step_twin` the second's.
 reaction_add              = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 48 8D 45 B0 48 83 A0 44 02 00 00 00" }
 reaction_command_step     = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4C 89 C6 48 89 CB 0F B6 82 98 07 00 00 48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 48 89 95 ?? ?? ?? ?? FF E0 C6 82 99 07 00 00 00 4C 8D 05 ?? ?? ?? ?? 48 8D 8D ?? ?? ?? ?? 6A 07 41 59 E8 5A 17 1D 00" }
+reaction_command_step_twin = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4C 89 C6 48 89 CB 0F B6 82 98 07 00 00 48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 48 89 95 ?? ?? ?? ?? FF E0 C6 82 99 07 00 00 00 4C 8D 05 ?? ?? ?? ?? 48 8D 8D ?? ?? ?? ?? 6A 07 41 59 E8 CA C9 D9 FF" }
 
 # The root view and the layer host (2.3.21, 2.3.12).
 app_render                = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4D 89 CF 4C 89 85 ?? ?? ?? ?? 48 89 D3 49 89 CD" }
@@ -267,11 +290,17 @@ element_layout            = { aob = "48 83 EC 28 48 89 C8 0F 57 C0 0F 11 44 24 1
 element_click             = { aob = "48 8B 83 F8 02 00 00 48 89 45 ?? 0F 10 83 E8 02 00 00 0F 29 45 ?? 48 C7 83 E8 02 00 00 00 00 00 00 48 C7 83 F0 02 00 00 08 00 00 00 48 C7 83 F8 02 00 00 00 00 00 00" }
 element_id                = { aob = "48 8B 93 88 00 00 00 80 BA 90 03 00 00 FF 74 ?? 48 81 C2 90 03 00 00 48 8D 4D ?? E8 ?? ?? ?? ??" }
 element_style_default     = { aob = "B9 80 02 00 00 BA 08 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 89 85 ?? ?? ?? ?? 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ??", rip = 39 }
+# The client's dismiss stack (settings UI fixes, 2026-12-09), so Escape closes PhoeCord's modal
+# and not User Settings: the builder of an entry, found by its one call, and the registrar.
+dismiss_build             = { aob = "40 6A 17 41 58 41 B1 0F E8 ?? ?? ?? ??", rip = 9 }
+dismiss_register          = { aob = "48 83 EC 68 48 89 C8 4C 89 44 24 28 48 89 54 24 20 48 8D 4C 24 38 48 89 C2 45 31 C0 E8 ?? ?? ??" }
+# On this build the field is Mana's plain `TextInput` (`TextInput::new` over the same `FieldState`
+# and its `into_any_element`), not the search bar with its magnifier (settings UI fixes, 2026-12-09).
 element_input_new         = { aob = "55 41 57 41 56 56 57 53 48 83 EC 48 48 8D 6C 24 40 48 C7 45 00 FE FF FF FF 4C 89 CB 4D 89 C6 48 89 D7 48 89 CE 49 8B 11 4C 8D 7D E0 4C 89 F9 E8 ?? ?? ?? ?? 90 48 89 D9", rip = 48 }
 element_input_read        = { aob = "55 56 57 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F8 FE FF FF FF 48 89 CE 48 8D 4A 50 4C 89 C2 E8 ?? ?? ?? ?? 48 8D 7D E0", rip = 31 }
 element_input_value       = { aob = "55 56 57 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F8 FE FF FF FF 48 89 CE 48 8D 4A 50 4C 89 C2 E8 ?? ?? ?? ?? 48 8D 7D E0 48 89 F9 48 89 C2 E8 ?? ?? ?? ?? 90 48 89 F9", rip = 46 }
-element_input_bar         = { aob = "56 48 83 EC 20 48 89 CE 48 81 C1 80 00 00 00 E8 ?? ?? ?? ?? C6 46 28 FF C6 46 50 FF C6 46 68 FF 48 C7 06 00 00 00 00 48 B8 00 00 00 00 00 01 02 02" }
-element_input_into_any    = { aob = "56 48 81 EC ?? ?? ?? ?? 48 89 CE 48 8D 4C 24 38 41 B8 F0 00 00 00 E8 ?? ?? ?? ?? C7 84 24 ?? ?? ?? ?? 00 00 00 00 48 C7 84 24 ?? ?? ?? ?? 02 00 00 00" }
+element_input_bar         = { aob = "56 48 83 EC 20 48 89 CE 48 81 C1 88 02 00 00 E8 ?? ?? ?? ?? C7 86 F8 00 00 00 00 00 00 00 C7 86 00 01 00 00 00 00 00 00 C6 86 28 02 00 00 FE C6 86 48 02 00 00 FE C6 86 68 01 00 00 FF C6 86 80" }
+element_input_into_any    = { aob = "56 48 81 EC 70 06 00 00 48 89 CE 48 8D 4C 24 30 41 B8 F8 02 00 00 E8 ?? ?? ?? ?? C7 84 24 58 06 00 00 00 00 00 00 48 C7 84 24 28 03 00 00 02 00 00 00 48 C7 84 24 60 06 00 00 00 00 00 00 48 C7 44 24 20 00 00 00 00 C6 84 24 68 06 00 00 00 48 C7 84 24 A8 05 00 00 02 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 84 24 48 06" }
 
 # 2.4.21, the shares of buslan and meeeooooowwwwwww (ruling 2026-12-06, DECISIONS.md). First the
 # 2208 patterns that are still unique on 2498 and whose function has the same shape there
@@ -283,6 +312,10 @@ rail_folder_render        = { aob = "55 41 57 41 56 56 57 53 48 81 EC A8 01 00 0
 dm_row_render             = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 68 02 00 00 48 8D AC 24 80 00 00 00 48 C7 85 E0 01 00 00 FE FF FF FF 4D 89 CF 4D 89 C6 49 89 D5 48" }
 element_image             = { aob = "55 56 57 53 48 81 EC D8 02 00 00 48 8D AC 24 80 00 00 00 48 C7 85 50 02 00 00 FE FF FF FF 48 89 D6 48 89 CB C6 85 28 02 00 00 18 4C 89 85 30 02 00 00 4C 89 8D 38 02 00 00 C6 85 20 02 00 00 02 48 89 95 48 02 00 00 48 8D 4D A0 E8 ?? ?? ?? ?? 90 0F 57 C0 0F 11 83 E8 02 00 00 0F 10 85 20 02 00 00 0F 10 8D 30 02 00 00 0F 11 83 B8 02 00 00 0F 11 8B C8 02 00 00 48 8B 85 40 02 00 00 48 89 83 D8 02 00 00 48 89 B3 E0 02 00 00 48 8D 75 A0 B9 80 02 00 00 48 89 DF F3 A4" }
 element_image_source      = { aob = "E8 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 48 8D BC 24 40 03 00 00 41 B9 0C 00 00 00 48 89 F9 48 89 C2 E8 ?? ?? ?? ??", rip = 1 }
+# #438: the image element's `into_any_element`, loading `mana_gpui::media::layout_image::ImageElement`: its frame grew
+# from 0x600 (2208) to 0x6a0 here, the 0x320-byte copy is the same; unique (`phoecord-sigs` `image element` finds the same
+# function structurally, and the loader takes that first).
+element_image_into_any    = { aob = "56 48 81 EC A0 06 00 00 48 89 CE 48 8D 4C 24 38 41 B8 20 03 00 00 E8 ?? ?? ?? ??" }
 volume_user_ceiling       = { aob = "48 89 0B 45 84 FF 0F 85 ?? ?? ?? ?? 0F 57 C9 0F 57 C0 F3 0F 5F C6 F3 0F 10 35" }
 volume_stream_ceiling     = { aob = "49 89 0E 45 84 FF 0F 85 ?? ?? ?? ?? 0F 57 C9 0F 57 C0 F3 0F 5F C6 F3 0F 10 35" }
 volume_menu_slider_call   = { aob = "4C 8D 85 ?? ?? ?? ?? F3 41 0F 11 00 48 8D 4D ?? 4C 89 FA E8" }
@@ -325,7 +358,37 @@ modifier_update           = { aob = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 E
 window_chrome_render      = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4D 89 CD 4D 89 C6 49 89 D4 48 89 CB 48 81 C2 10 02 00 00" }
 video_view_render         = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 0F 29 BD ?? ?? ?? ?? 0F 29 B5 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 48 8B BA 78 0A 00 00" }
 
+# `chat::typing::TypingIndicator`'s render (2.3.15), found on 2498 by name (the type is in the
+# `discord_desktop_chat` crate there; phoecord-recon/tools/viewmap.py: the closure of its cached view calls
+# it) and checked against 2208's by shape. Unique at 0x7ef3c3a; the view's flags moved to +0x3f0/+0x3f1
+# and are masked here.
+typing_render             = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 80 00 00 00 0F 29 BD ?? ?? ?? ?? 0F 29 B5 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 4D 89 C7 49 89 D5 8A 9A ?? ?? 00 00 0A 9A ?? ?? 00 00" }
+
+# The builder of a voice user's row under a voice channel (CallTimer's hover card, P.25), found
+# statically on 2498; no 2208 entry. Not run on Phoenix.
+voice_user_row            = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 80 00 00 00 48 C7 85 ?? ?? ?? ?? FE FF FF FF 48 89 95 ?? ?? ?? ?? 49 89 CF 4C 8B B5 ?? ?? ?? ?? 4C 89 85 ?? ?? ?? ?? 4C 89 8D ?? ?? ?? ??" }
+
+# The builder of a member list row, called by `member_row_render` (ForceOwnerCrown): the row item
+# it is given carries an "is owner" flag at +3, which Phoenix 0.1.0.2498 leaves 0 on every row
+# (seen live 2026-12-09, as was the crown it draws when the flag is set). Unique on 2498; no 2208
+# entry.
+member_row_build          = { aob = "55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 66 0F 7F B5 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF 44 89 85" }
+
+# The avatar crop window's zoom slider (UnlockedAvatarZoom, P.56): the end of its builder, up to the call of the
+# generic range constructor (`movss xmm3, [rbx]` value, `movss xmm1` min 1.0, `movss xmm2` max 2.0, `call`). Written
+# from the 48 bytes probe v6 logged before the call (buslan, 2026-12-09; phoecord-recon
+# `re-2-3-18-viewer-2498-2026-12-08.md` §7), with the `[rbp+disp32]` and the two `rip` displacements masked. Unique
+# among the image's 34 calls of that constructor; NOT yet checked against the whole `.text` with `phoecord check`
+# (no 2498 binary at hand): the loader refuses the patch unless the two loads read exactly 1.0 and 2.0.
+avatar_crop_zoom_slider_call = { aob = "4D 68 0F 10 01 0F 10 49 10 0F 11 4D F8 0F 11 45 E8 48 8B 85 ?? ?? ?? ?? 48 89 45 E0 F3 0F 10 1B F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? E8" }
+
 # Not in this table: `rail_items_clone`, `dm_list_ids`, `link_website_trusted` (no safe candidate) and the
-# avatar and image twins `avatar_render`, `element_image_into_any` (byte-identical copies); those hooks
-# stay off on 2498 (phoecord-recon/re-2-4-21-leftovers-2026-12-06.md). The gateway and HTTP hooks come
+# avatar twin `avatar_render` (byte-identical copies); that hook
+# stays off on 2498 (phoecord-recon/re-2-4-21-leftovers-2026-12-06.md). The gateway and HTTP hooks come
 # from the structural locators (`phoecord check`), not from this table.
+
+# PinDMs' DM order on 2498 (found from the `dm-item` strings of `ui/sidebar/dms.rs`): the same
+# function as 2208's `dm_list_ids`, `(state, cx) -> &[u64]`, now reading the selectors model through
+# two state words at +0x830/+0x834. Same result (`Arc+0x18`/`+0x20`, empty `(8, 0)`); unique in
+# `.text` of 0.1.0.2498, its callers are the DM list's row and count code.
+dm_list_ids               = { aob = "56 57 48 83 EC 48 48 8D 42 28 8B 91 30 08 00 00 44 8B 81 34 08 00 00 48 89 C1 E8 ?? ?? ?? ?? 48 85 C0 74 ??" }

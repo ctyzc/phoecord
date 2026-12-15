@@ -47,6 +47,22 @@ pub fn releases_url() -> String {
     format!("https://api.github.com/repos/{path}/releases?per_page=20")
 }
 
+/// The repository's own pages (`https://github.com/<owner>/<repo>`), the fallback when the API
+/// refuses the release list (GitHub's 60 requests an hour per IP without a token answer 403, often
+/// on a shared or VPN address): `releases/latest/download/…` is not rate-limited. `None` when
+/// `PHOECORD_UPDATE_URL` points at a local mirror.
+pub fn site_url() -> Option<String> {
+    if std::env::var_os("PHOECORD_UPDATE_URL").is_some() {
+        return None;
+    }
+    let repo = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
+    Some(if repo.starts_with("https://github.com/") {
+        repo.to_string()
+    } else {
+        "https://github.com/nanda070/phoecord".to_string()
+    })
+}
+
 /// The version of this build.
 pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver")
@@ -61,6 +77,9 @@ pub const SUMS_SIG: &str = "SHA256SUMS.minisig";
 /// the key). A file with no key line makes every update refused ([`Refused::NoKey`]);
 /// `release.yml` refuses to build a release from such a tree.
 pub const UPDATE_KEY: &str = include_str!("../update-key.pub");
+/// A second release key: a release signed with either key is accepted (only for [`UPDATE_KEY`]
+/// builds, not for a test key).
+pub const UPDATE_KEY_2: &str = include_str!("../update-key-2.pub");
 /// The trusted comment the owner signs `SHA256SUMS` of `version` with (`minisign -t`). Tied to the
 /// version, so a signed list of one release cannot be reused under another tag.
 pub fn trusted_comment(version: &Version) -> String {
@@ -69,8 +88,12 @@ pub fn trusted_comment(version: &Version) -> String {
 /// Folder in the data folder for downloads and [`State`].
 pub const DIR: &str = "updates";
 const STATE_FILE: &str = "state.json";
-/// Seconds between two automatic checks.
-pub const CHECK_EVERY: u64 = 24 * 60 * 60;
+/// Seconds between two automatic checks (owner, 2026-12-12: was a day, which let a release
+/// miss a restart that came hours after the install). One request an hour per install; the
+/// time is written before the request, so a failing network is not asked again on every start,
+/// and the API list falls back to the unlimited `releases/latest/download/` files, so the
+/// unauthenticated 60-per-hour API limit cannot stop a check.
+pub const CHECK_EVERY: u64 = 60 * 60;
 /// Size caps: the release list, the sums file, an installer.
 const LIST_LIMIT: u64 = 4 << 20;
 const SUMS_LIMIT: u64 = 1 << 20;
@@ -146,6 +169,10 @@ pub fn newest_after<'a>(releases: &'a [Release], current: &Version) -> Option<&'
         .filter(|r| r.version > *current)
         .max_by(|a, b| a.version.cmp(&b.version))
 }
+
+/// Said once in the log when portable mode skips the self-update.
+pub const PORTABLE_NOTE: &str =
+    "PhoeCord's self-update (updates come from the PhoeCord Portable launcher)";
 
 /// How this copy of PhoeCord was installed, which decides the file an update needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,28 +286,72 @@ pub struct HttpFetch;
 
 impl Fetch for HttpFetch {
     fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
-        let local = is_loopback_http(url);
-        if !local && !url.starts_with("https://") {
-            bail!("not an https:// link: {url}");
-        }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .https_only(!local)
-            .max_redirects(if local { 0 } else { 5 })
-            .timeout_global(Some(std::time::Duration::from_secs(300)))
-            .user_agent(concat!("PhoeCord/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
-        let mut resp = agent
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(|e| anyhow!("{url}: {e}"))?;
-        resp.body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
-            .map_err(|e| anyhow!("{url}: {e}"))
+        http_get(url, limit, std::time::Duration::from_secs(300))
     }
+}
+
+/// The network for the check `phoecord launch` makes before the client starts: looking for a
+/// release (the list, `SHA256SUMS` and its signature) shares one short budget, so a slow or dead
+/// network cannot hold Discord's start; the installer itself gets [`LaunchFetch::DOWNLOAD`].
+pub struct LaunchFetch {
+    started: std::time::Instant,
+}
+
+impl LaunchFetch {
+    /// All the lookups of one check together.
+    pub const LOOKUP: std::time::Duration = std::time::Duration::from_secs(5);
+    /// The installer download (the lookups before it are already over).
+    pub const DOWNLOAD: std::time::Duration = std::time::Duration::from_secs(120);
+
+    pub fn new() -> Self {
+        LaunchFetch {
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for LaunchFetch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fetch for LaunchFetch {
+    fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
+        let timeout = if limit >= ASSET_LIMIT {
+            Self::DOWNLOAD
+        } else {
+            // What is left of the budget, but never so little that a request cannot start.
+            Self::LOOKUP
+                .saturating_sub(self.started.elapsed())
+                .max(std::time::Duration::from_secs(1))
+        };
+        http_get(url, limit, timeout)
+    }
+}
+
+fn http_get(url: &str, limit: u64, timeout: std::time::Duration) -> Result<Vec<u8>> {
+    let local = is_loopback_http(url);
+    if !local && !url.starts_with("https://") {
+        bail!("not an https:// link: {url}");
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(!local)
+        .max_redirects(if local { 0 } else { 5 })
+        .timeout_global(Some(timeout))
+        .user_agent(concat!("PhoeCord/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut resp = agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    resp.body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| anyhow!("{url}: {e}"))
 }
 
 fn is_loopback_http(url: &str) -> bool {
@@ -310,6 +381,10 @@ pub struct State {
     /// Why the last check or install failed, for the window and `phoecord upgrade`.
     #[serde(default)]
     pub error: Option<String>,
+    /// The pending version Discord's "ready, installs at the next start" toast was shown for
+    /// (the loader writes it, once per version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_toast: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +414,10 @@ pub struct Applied {
     pub page: String,
     #[serde(default)]
     pub shown: bool,
+    /// Discord's "PhoeCord updated" toast was shown (the loader writes it); apart from `shown`,
+    /// which is the window's.
+    #[serde(default)]
+    pub toast_shown: bool,
 }
 
 /// The result of [`Updater::check`].
@@ -349,6 +428,9 @@ pub enum Checked {
     UpToDate,
     /// Downloaded and verified; installed at the next start.
     Ready(Pending),
+    /// Portable mode: PhoeCord never updates itself (and asks nobody); the PhoeCord Portable
+    /// launcher does ([`PORTABLE_NOTE`]).
+    Portable,
     /// A newer release exists, but this kind of install is not updated automatically.
     Manual {
         version: String,
@@ -362,6 +444,8 @@ pub enum Refused {
     /// This build carries no usable [`UPDATE_KEY`].
     NoKey,
     NoAsset(String),
+    /// An Intel Mac and the release has no `_x64.dmg`: releases since 0.10.1 are Apple Silicon only.
+    NoIntelMac,
     NoSums,
     NoSignature,
     /// The signature is malformed, made with another key, or does not match `SHA256SUMS`.
@@ -382,6 +466,11 @@ impl std::fmt::Display for Refused {
                 write!(f, "{SUMS_SIG} was made for another release ({c:?})")
             }
             Refused::NoAsset(n) => write!(f, "the release has no {n}"),
+            Refused::NoIntelMac => write!(
+                f,
+                "macOS Intel builds are no longer published (Apple Silicon only); \
+                 build PhoeCord from source to keep up to date"
+            ),
             Refused::NoSums => write!(f, "the release has no {SUMS}"),
             Refused::NotListed(n) => write!(f, "{n} is not listed in {SUMS}"),
             Refused::Mismatch(n) => write!(f, "{n} does not match its line in {SUMS}"),
@@ -400,9 +489,13 @@ pub struct Updater<'a> {
     /// `std::env::consts::ARCH`.
     pub arch: String,
     pub url: String,
+    /// [`site_url`]: where to find the latest release when the API list fails.
+    pub site: Option<String>,
     /// `minisign.pub` text; [`UPDATE_KEY`] outside tests.
     pub key: String,
     pub fetch: &'a dyn Fetch,
+    /// Portable mode (`phoecord_core::portable`): never asks for, downloads or runs a setup.
+    pub portable: bool,
 }
 
 impl<'a> Updater<'a> {
@@ -414,8 +507,10 @@ impl<'a> Updater<'a> {
             kind: detect(Os::current(), exe, &|p| p.exists()),
             arch: std::env::consts::ARCH.to_string(),
             url: releases_url(),
+            site: site_url(),
             key: UPDATE_KEY.to_string(),
             fetch,
+            portable: phoecord_core::portable::current().is_some(),
         }
     }
 
@@ -438,6 +533,9 @@ impl<'a> Updater<'a> {
     /// Look for a newer release and download it. `now` is Unix seconds; `force` ignores
     /// [`CHECK_EVERY`]. The error text is also kept in [`State::error`].
     pub fn check(&self, now: u64, force: bool) -> Result<Checked> {
+        if self.skip_portable() {
+            return Ok(Checked::Portable);
+        }
         let mut s = self.state();
         if !force
             && s.last_check
@@ -472,9 +570,31 @@ impl<'a> Updater<'a> {
         r
     }
 
+    /// Portable mode: `true`, and the skip said once in the log. No request, no download, no setup.
+    pub fn skip_portable(&self) -> bool {
+        if self.portable
+            && let Some(line) = phoecord_core::portable::note_skipped(PORTABLE_NOTE)
+        {
+            tracing::info!("{line}");
+        }
+        self.portable
+    }
+
     fn check_now(&self, s: &mut State) -> Result<Checked> {
-        let list = self.fetch.get(&self.url, LIST_LIMIT)?;
-        let releases = parse_releases(&list)?;
+        let releases = match self
+            .fetch
+            .get(&self.url, LIST_LIMIT)
+            .and_then(|list| parse_releases(&list))
+        {
+            Ok(r) => r,
+            Err(api) => match &self.site {
+                Some(site) => vec![
+                    self.latest_from_site(site)
+                        .map_err(|e| anyhow!("{api:#}; the releases page: {e:#}"))?,
+                ],
+                None => return Err(api),
+            },
+        };
         let Some(rel) = newest_after(&releases, &self.current) else {
             return Ok(Checked::UpToDate);
         };
@@ -491,11 +611,15 @@ impl<'a> Updater<'a> {
         {
             return Ok(Checked::Ready(p.clone()));
         }
-        let asset = rel
-            .assets
-            .iter()
-            .find(|a| a.name == name)
-            .ok_or_else(|| Refused::NoAsset(name.clone()))?;
+        let Some(asset) = rel.assets.iter().find(|a| a.name == name) else {
+            let intel_mac = matches!(self.kind, Kind::MacApp { .. }) && self.arch != "aarch64";
+            return Err(if intel_mac {
+                Refused::NoIntelMac
+            } else {
+                Refused::NoAsset(name.clone())
+            }
+            .into());
+        };
         let sums = rel
             .assets
             .iter()
@@ -509,7 +633,15 @@ impl<'a> Updater<'a> {
         let key = minisign_verify::PublicKey::decode(&self.key).map_err(|_| Refused::NoKey)?;
         let sums = self.fetch.get(&sums.url, SUMS_LIMIT)?;
         let sig = self.fetch.get(&sig.url, SIG_LIMIT)?;
-        verify_sums(&key, &sums, &sig, &rel.version)?;
+        match verify_sums(&key, &sums, &sig, &rel.version) {
+            // The build's own key set: the second release key is accepted too.
+            Err(Refused::BadSignature) if self.key == UPDATE_KEY => {
+                let second =
+                    minisign_verify::PublicKey::decode(UPDATE_KEY_2).map_err(|_| Refused::NoKey)?;
+                verify_sums(&second, &sums, &sig, &rel.version)?;
+            }
+            other => other?,
+        }
         let sums = String::from_utf8_lossy(&sums).into_owned();
         let expected = parse_sums(&sums)
             .remove(&name)
@@ -537,6 +669,40 @@ impl<'a> Updater<'a> {
         Ok(Checked::Ready(p))
     }
 
+    /// The latest published release, read from the repository's pages instead of the API: its
+    /// version is the trusted comment of `releases/latest/download/SHA256SUMS.minisig`, and the
+    /// files are named from it. Nothing here is trusted yet: [`Self::check_now`] checks the
+    /// signature (and that its comment is this version) before any file is used, as for the API.
+    fn latest_from_site(&self, site: &str) -> Result<Release> {
+        let sig = self.fetch.get(
+            &format!("{site}/releases/latest/download/{SUMS_SIG}"),
+            SIG_LIMIT,
+        )?;
+        let sig = std::str::from_utf8(&sig).map_err(|_| Refused::BadSignature)?;
+        let sig = minisign_verify::Signature::decode(sig).map_err(|_| Refused::BadSignature)?;
+        let comment = sig.trusted_comment().trim_end();
+        let version = comment
+            .strip_prefix("phoecord ")
+            .filter(|v| !v.contains('-'))
+            .and_then(|v| Version::parse(v).ok())
+            .ok_or_else(|| Refused::WrongRelease(comment.to_string()))?;
+        let tag = format!("v{version}");
+        let file = |name: &str| Asset {
+            name: name.to_string(),
+            url: format!("{site}/releases/download/{tag}/{name}"),
+        };
+        let mut assets = vec![file(SUMS), file(SUMS_SIG)];
+        if let Some(name) = asset_name(&self.kind, &version, &self.arch) {
+            assets.push(file(&name));
+        }
+        Ok(Release {
+            page: format!("{site}/releases/tag/{tag}"),
+            tag,
+            version,
+            assets,
+        })
+    }
+
     fn is_newer(&self, version: &str) -> bool {
         Version::parse(version).is_ok_and(|v| v > self.current)
     }
@@ -548,6 +714,9 @@ impl<'a> Updater<'a> {
     /// The downloaded installer to apply now, hashed again; a file that changed on disk is
     /// deleted and forgotten.
     pub fn ready(&self) -> Result<Option<(Pending, PathBuf)>> {
+        if self.skip_portable() {
+            return Ok(None);
+        }
         let mut s = self.state();
         let Some(p) = s.pending.clone() else {
             return Ok(None);
@@ -581,6 +750,7 @@ impl<'a> Updater<'a> {
                 to: p.version.clone(),
                 page: p.page,
                 shown: false,
+                toast_shown: false,
             });
             self.save(&s)?;
         }
@@ -619,11 +789,15 @@ impl<'a> Updater<'a> {
     }
 }
 
-/// Who applies the update: the installer window or `phoecord run` (autostart).
+/// Who applies the update: the installer window, `phoecord run` (autostart), or `phoecord launch`
+/// (the "Discord Phoenix (PhoeCord)" shortcut) before it starts the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
     Window,
     Proxy,
+    /// Like `Proxy`, and the new build then starts the client the click asked for
+    /// ([`NSIS_RUN_CLIENT`], [`save_relaunch`]).
+    Launch,
 }
 
 /// One step of applying an update.
@@ -647,6 +821,16 @@ pub enum Action {
 pub const NSIS_SILENT: &str = "/S";
 pub const NSIS_RELAUNCH: &str = "/R";
 pub const NSIS_RUN_PROXY: &str = "/LAUNCHPROXY";
+/// Start `phoecord resume-launch` afterwards (and after a failed install too): the launch that
+/// handed over to the setup, with the arguments [`save_relaunch`] kept.
+pub const NSIS_RUN_CLIENT: &str = "/LAUNCHCLIENT";
+
+/// The `/D=<folder>` switch of the setup: the folder of the running install, which `window` (the
+/// installer window binary) sits in, next to `phoecord`. `None` when it has no folder.
+pub fn nsis_install_dir(window: &Path) -> Option<String> {
+    let dir = window.parent().filter(|d| !d.as_os_str().is_empty())?;
+    Some(format!("/D={}", dir.display()))
+}
 
 /// How to install `file` from `who`. `window` is the installer window binary; `autostart` says
 /// whether the proxy starts at login (so it is started again after the update). `None`: this
@@ -659,9 +843,16 @@ pub fn plan(
     window: &Path,
     autostart: bool,
 ) -> Option<Vec<Action>> {
+    // NSIS `/D=` must be the last argument and is not quoted. It pins the setup to the folder
+    // of the running install: without it the setup takes the folder from the registry, and a
+    // stale entry (an install that was moved or removed) sends the update to the wrong place.
     let spawn = |args: &[&str]| Action::Spawn {
         program: file.to_path_buf(),
-        args: args.iter().map(|a| a.to_string()).collect(),
+        args: args
+            .iter()
+            .map(|a| a.to_string())
+            .chain(nsis_install_dir(window))
+            .collect(),
     };
     Some(match (kind, who) {
         // The setup stops PhoeCord's proxies (`phoecord stop`) and the window before it copies
@@ -671,6 +862,11 @@ pub fn plan(
         }
         (Kind::Nsis, Who::Window) => vec![spawn(&[NSIS_SILENT, NSIS_RELAUNCH])],
         (Kind::Nsis, Who::Proxy) => vec![spawn(&[NSIS_SILENT, NSIS_RUN_PROXY])],
+        // The proxy first (when it starts at login), so the client's launch finds it.
+        (Kind::Nsis, Who::Launch) if autostart => {
+            vec![spawn(&[NSIS_SILENT, NSIS_RUN_PROXY, NSIS_RUN_CLIENT])]
+        }
+        (Kind::Nsis, Who::Launch) => vec![spawn(&[NSIS_SILENT, NSIS_RUN_CLIENT])],
         // macOS and Linux replace the files of a running program without trouble; the proxy is
         // stopped after the new files are in place, so launchd / systemd start the new binary.
         (Kind::MacApp { app }, Who::Window) => vec![
@@ -707,7 +903,11 @@ pub fn plan(
                 },
             ]
         }
-        (Kind::Deb | Kind::Rpm, Who::Proxy) | (Kind::Portable, _) => return None,
+        // A launch on macOS and Linux leaves it to the proxy (launchd / systemd restart it) and
+        // the window: the client starts at once instead.
+        (Kind::Deb | Kind::Rpm | Kind::MacApp { .. }, Who::Launch)
+        | (Kind::Deb | Kind::Rpm, Who::Proxy)
+        | (Kind::Portable, _) => return None,
     })
 }
 
@@ -719,8 +919,12 @@ pub fn execute(actions: &[Action], restart_proxy: &dyn Fn() -> Result<()>) -> Re
     for a in actions {
         match a {
             Action::Spawn { program, args } => {
+                // The setup must not inherit the "this is the copy without a window" mark of a
+                // `phoecord launch` that started it: what it starts has to decide for itself
+                // (`phoecord-cli`'s `detach`).
                 Command::new(program)
                     .args(args)
+                    .env_remove("PHOECORD_DETACHED")
                     .spawn()
                     .with_context(|| format!("starting {}", program.display()))?;
                 exit = true;
@@ -819,6 +1023,125 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default()
+}
+
+/// How often a running `phoecord run` looks again (owner, 2026-12-12: every hour, like
+/// [`CHECK_EVERY`]): a found download is installed if no Discord runs.
+pub const RECHECK_EVERY: u64 = CHECK_EVERY;
+
+/// Whether `phoecord launch` looks for a release before it starts the client (owner,
+/// 2026-12-12): automatic updates on, nothing downloaded yet (a download is installed by
+/// [`apply_at_launch`] without a lookup), and the last check at least [`CHECK_EVERY`] ago or
+/// never. `now` and `State::last_check` are Unix seconds.
+pub fn launch_check_due(auto: bool, state: &State, now: u64) -> bool {
+    auto && state.pending.is_none()
+        && state
+            .last_check
+            .is_none_or(|t| now.saturating_sub(t) >= CHECK_EVERY)
+}
+
+/// The file in `<data>/updates/` with the arguments of the launch that handed over to the setup.
+pub const RELAUNCH_FILE: &str = "relaunch.json";
+/// A [`RELAUNCH_FILE`] older than this is not followed: that click is long forgotten.
+pub const RELAUNCH_MAX_AGE: u64 = 15 * 60;
+
+/// What [`save_relaunch`] keeps: the arguments of `phoecord launch` (after the program) and the
+/// environment that picked its client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relaunch {
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Unix seconds when it was written.
+    pub at: u64,
+}
+
+/// Keep how to start the client again after the setup ([`NSIS_RUN_CLIENT`]).
+pub fn save_relaunch(data_dir: &Path, r: &Relaunch) -> Result<()> {
+    let dir = data_dir.join(DIR);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let file = dir.join(RELAUNCH_FILE);
+    std::fs::write(&file, serde_json::to_vec_pretty(r)?)
+        .with_context(|| format!("writing {}", file.display()))
+}
+
+/// The launch to start again, read once (the file is removed): `None` when there is none, it
+/// cannot be read, or it is older than [`RELAUNCH_MAX_AGE`] at `now`.
+pub fn take_relaunch(data_dir: &Path, now: u64) -> Option<Relaunch> {
+    let file = data_dir.join(DIR).join(RELAUNCH_FILE);
+    let bytes = std::fs::read(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    let r: Relaunch = serde_json::from_slice(&bytes).ok()?;
+    (now.saturating_sub(r.at) <= RELAUNCH_MAX_AGE).then_some(r)
+}
+
+/// Why `phoecord launch` does not install the downloaded update before it starts the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchSkip {
+    /// `[update] auto = false`.
+    AutoOff,
+    /// No verified download waits ([`Updater::ready`] said none).
+    NothingReady,
+    /// A Discord client already runs: the setup would stop the proxy under it, and the click
+    /// only brings that client forward.
+    ClientRunning,
+}
+
+/// Whether `phoecord launch` installs the update before it starts the client (owner,
+/// 2026-12-11): only with automatic updates on, a verified download, and no Discord running.
+pub fn apply_at_launch(auto: bool, ready: bool, client_running: bool) -> Result<(), LaunchSkip> {
+    if !auto {
+        Err(LaunchSkip::AutoOff)
+    } else if !ready {
+        Err(LaunchSkip::NothingReady)
+    } else if client_running {
+        Err(LaunchSkip::ClientRunning)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a running `phoecord run` may install a download now: nobody uses it. `loaders` is the
+/// loader IPC connections it serves (one per Phoenix through PhoeCord), `client_running` whether
+/// any Discord client runs (an Electron client through the proxy has no loader).
+pub fn proxy_may_apply(auto: bool, loaders: usize, client_running: bool) -> bool {
+    auto && loaders == 0 && !client_running
+}
+
+/// Whether the process names in `listing` include a Discord client: one name per line, as
+/// `tasklist /FO CSV /NH` (first field, quoted) or `ps -A -o comm=` (a path or a name) prints it.
+pub fn discord_in(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        let first = match line.trim().strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or_default(),
+            None => line.trim(),
+        };
+        let name = first.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = name.to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        matches!(
+            name,
+            "discord" | "discordptb" | "discordcanary" | "discorddevelopment"
+        )
+    })
+}
+
+/// Whether a Discord client runs on this computer now. A listing that fails says yes: when in
+/// doubt, nothing is installed under a client.
+pub fn discord_running() -> bool {
+    let out = if cfg!(windows) {
+        phoecord_proxy::process::command("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+    } else {
+        phoecord_proxy::process::command("ps")
+            .args(["-A", "-o", "comm="])
+            .output()
+    };
+    match out {
+        Ok(o) if o.status.success() => discord_in(&String::from_utf8_lossy(&o.stdout)),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -952,8 +1275,10 @@ mod tests {
             kind,
             arch: "x86_64".into(),
             url: LIST.into(),
+            site: None,
             key: owner().public(),
             fetch,
+            portable: false,
         }
     }
 
@@ -1043,6 +1368,18 @@ mod tests {
     }
 
     #[test]
+    fn the_second_release_key_is_a_valid_minisign_key_and_not_the_first() {
+        let second = minisign_verify::PublicKey::decode(UPDATE_KEY_2).unwrap();
+        let first = minisign_verify::PublicKey::decode(UPDATE_KEY).unwrap();
+        assert_ne!(
+            UPDATE_KEY_2.lines().nth(1),
+            UPDATE_KEY.lines().nth(1),
+            "two different keys"
+        );
+        drop((first, second));
+    }
+
+    #[test]
     fn a_signature_made_by_the_minisign_tool_verifies() {
         // Made with minisign 0.12 and a throwaway key (`minisign -S -t "phoecord 0.6.0"`), so the
         // updater reads what scripts/sign-release.ps1 produces.
@@ -1081,6 +1418,80 @@ mod tests {
             minisign_verify::PublicKey::decode(UPDATE_KEY)
                 .expect("update-key.pub is a minisign key");
         }
+    }
+
+    const SITE: &str = "https://gh.test/o/r";
+
+    /// GitHub's pages without its API: release 0.6.0 signed with `key` under `comment`.
+    fn pages_only(key: &TestKey, comment: &str) -> FakeFetch {
+        let name = "PhoeCord_0.6.0_x64-setup.exe";
+        let sums = format!("{}  {name}\n", sha256_hex(b"setup"));
+        let sig = key.sign(sums.as_bytes(), comment);
+        let mut f = FakeFetch::default();
+        f.bodies.insert(
+            format!("{SITE}/releases/latest/download/{SUMS_SIG}"),
+            sig.clone(),
+        );
+        let dl = format!("{SITE}/releases/download/v0.6.0");
+        f.bodies.insert(format!("{dl}/{SUMS}"), sums.into_bytes());
+        f.bodies.insert(format!("{dl}/{SUMS_SIG}"), sig);
+        f.bodies.insert(format!("{dl}/{name}"), b"setup".to_vec());
+        f
+    }
+
+    #[test]
+    fn a_refused_release_list_falls_back_to_the_releases_page() {
+        let t = tempfile::tempdir().unwrap();
+        let f = pages_only(&owner(), "phoecord 0.6.0");
+        let mut u = updater(t.path(), Kind::Nsis, &f);
+        u.site = Some(SITE.into());
+        match u.check(1, true).unwrap() {
+            Checked::Ready(p) => {
+                assert_eq!(p.version, "0.6.0");
+                assert_eq!(p.file, "PhoeCord_0.6.0_x64-setup.exe");
+                assert_eq!(p.page, format!("{SITE}/releases/tag/v0.6.0"));
+            }
+            other => panic!("expected a download, got {other:?}"),
+        }
+        assert_eq!(f.asked.borrow()[0], LIST, "the API is still asked first");
+        assert!(u.state().error.is_none());
+    }
+
+    #[test]
+    fn the_releases_page_is_checked_like_the_api() {
+        let t = tempfile::tempdir().unwrap();
+        // Signed with another key: refused before the setup is downloaded.
+        let f = pages_only(&TestKey::new(9), "phoecord 0.6.0");
+        let mut u = updater(t.path(), Kind::Nsis, &f);
+        u.site = Some(SITE.into());
+        assert_eq!(
+            refused(u.check(1, true).unwrap_err()),
+            Refused::BadSignature
+        );
+        assert!(!f.asked.borrow().iter().any(|a| a.ends_with(".exe")));
+
+        // A prerelease is never taken from the page either.
+        let f = pages_only(&owner(), "phoecord 0.7.0-rc.1");
+        let mut u = updater(t.path(), Kind::Nsis, &f);
+        u.site = Some(SITE.into());
+        let e = format!("{:#}", u.check(1, true).unwrap_err());
+        assert!(e.contains("no route to https://api.test/releases"), "{e}");
+        assert!(e.contains("the releases page"), "{e}");
+
+        // An older release on the page is no update.
+        let mut u = updater(t.path(), Kind::Nsis, &f);
+        u.site = Some(SITE.into());
+        u.current = Version::new(0, 6, 0);
+        let f = pages_only(&owner(), "phoecord 0.6.0");
+        u.fetch = &f;
+        assert!(matches!(u.check(1, true).unwrap(), Checked::UpToDate));
+
+        // With no page to fall back on (a local mirror), the API's error is the answer.
+        let f = FakeFetch::default();
+        let e = updater(t.path(), Kind::Nsis, &f)
+            .check(1, true)
+            .unwrap_err();
+        assert_eq!(format!("{e:#}"), "no route to https://api.test/releases");
     }
 
     #[test]
@@ -1214,7 +1625,9 @@ mod tests {
         let mac = Kind::MacApp {
             app: PathBuf::from("/Applications/PhoeCord.app"),
         };
-        let e = updater(t.path(), mac, &f).check(1, true).unwrap_err();
+        let mut u = updater(t.path(), mac, &f);
+        u.arch = "aarch64".into();
+        let e = u.check(1, true).unwrap_err();
         assert!(matches!(
             e.downcast_ref::<Refused>(),
             Some(Refused::NoAsset(_))
@@ -1253,7 +1666,25 @@ mod tests {
     }
 
     #[test]
-    fn checks_run_once_a_day_unless_forced() {
+    fn an_intel_mac_is_told_that_intel_builds_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let f = github(b"x", None);
+        let mac = Kind::MacApp {
+            app: PathBuf::from("/Applications/PhoeCord.app"),
+        };
+        let mut u = updater(t.path(), mac, &f);
+        u.arch = "x86_64".into();
+        let e = u.check(1, true).unwrap_err();
+        assert_eq!(e.downcast_ref::<Refused>(), Some(&Refused::NoIntelMac));
+        let text = format!("{e:#}");
+        assert!(text.contains("Intel") && text.contains("from source"));
+        // Kept for the Settings line, and not asked again before the next daily check.
+        assert_eq!(u.state().error.as_deref(), Some(text.as_str()));
+        assert!(matches!(u.check(2, false), Ok(Checked::NotDue)));
+    }
+
+    #[test]
+    fn checks_run_once_an_hour_unless_forced() {
         let t = tempfile::tempdir().unwrap();
         let f = FakeFetch::default(); // every request fails
         let u = updater(t.path(), Kind::Nsis, &f);
@@ -1266,6 +1697,84 @@ mod tests {
         assert!(u.check(10_000 + CHECK_EVERY, false).is_err());
         assert!(u.check(10_000 + CHECK_EVERY, true).is_err());
         assert_eq!(f.asked.borrow().len(), 3);
+    }
+
+    fn state_at(last_check: Option<u64>, pending: bool) -> State {
+        State {
+            last_check,
+            pending: pending.then(|| Pending {
+                version: "1.0.0".into(),
+                from: "0.9.0".into(),
+                file: "x".into(),
+                sha256: "00".into(),
+                page: "p".into(),
+                attempts: 0,
+            }),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn launch_looks_for_a_release_when_the_last_check_is_old() {
+        let now = 1_000_000;
+        // Never checked, or an hour ago: look.
+        assert!(launch_check_due(true, &state_at(None, false), now));
+        assert!(launch_check_due(
+            true,
+            &state_at(Some(now - CHECK_EVERY), false),
+            now
+        ));
+        // The five hours of the owner's report.
+        assert!(launch_check_due(
+            true,
+            &state_at(Some(now - 5 * 3600), false),
+            now
+        ));
+        // Checked a moment ago: not again (also what keeps the GitHub API calls to one an hour).
+        assert!(!launch_check_due(
+            true,
+            &state_at(Some(now - CHECK_EVERY + 1), false),
+            now
+        ));
+        // A clock that went back is not "old".
+        assert!(!launch_check_due(
+            true,
+            &state_at(Some(now + 100), false),
+            now
+        ));
+    }
+
+    #[test]
+    fn launch_does_not_look_with_auto_off_or_a_download_waiting() {
+        let now = 1_000_000;
+        assert!(!launch_check_due(false, &state_at(None, false), now));
+        assert!(!launch_check_due(
+            false,
+            &state_at(Some(now - 10 * 3600), false),
+            now
+        ));
+        // A download waits: `apply_at_launch` installs it, no lookup first.
+        assert!(!launch_check_due(
+            true,
+            &state_at(Some(now - 10 * 3600), true),
+            now
+        ));
+        assert!(!launch_check_due(true, &state_at(None, true), now));
+    }
+
+    #[test]
+    fn a_launch_check_downloads_so_the_same_start_can_install() {
+        let t = tempfile::tempdir().unwrap();
+        let f = github(b"x", None);
+        let u = updater(t.path(), Kind::Nsis, &f);
+        // Checked 5 hours ago, nothing pending: due, and the check leaves a verified download.
+        let now = 1_000_000;
+        u.save(&state_at(Some(now - 5 * 3600), false)).unwrap();
+        assert!(launch_check_due(true, &u.state(), now));
+        assert!(matches!(u.check(now, false).unwrap(), Checked::Ready(_)));
+        let (p, _) = u.ready().unwrap().expect("ready at the same start");
+        assert!(!p.version.is_empty());
+        assert!(!launch_check_due(true, &u.state(), now + 1));
     }
 
     #[test]
@@ -1285,6 +1794,20 @@ mod tests {
         );
         // Nothing but the list was fetched for a portable copy.
         assert_eq!(f.asked.borrow().len(), 2);
+    }
+
+    #[test]
+    fn portable_mode_never_asks_downloads_or_applies() {
+        let t = tempfile::tempdir().unwrap();
+        let f = github(b"setup", None);
+        let mut u = updater(t.path(), Kind::Nsis, &f);
+        u.portable = true;
+        assert_eq!(u.check(1, true).unwrap(), Checked::Portable);
+        assert_eq!(u.check(2, false).unwrap(), Checked::Portable);
+        assert!(u.ready().unwrap().is_none());
+        // No request, no state, no download in the data folder.
+        assert!(f.asked.borrow().is_empty());
+        assert!(!t.path().join(DIR).exists());
     }
 
     #[test]
@@ -1362,11 +1885,11 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let w = plan(&Kind::Nsis, file, Who::Window, win, true).unwrap();
-        assert_eq!(args(&w), ["/S", "/R", "/LAUNCHPROXY"]);
+        assert_eq!(args(&w), ["/S", "/R", "/LAUNCHPROXY", "/D=/app"]);
         let w = plan(&Kind::Nsis, file, Who::Window, win, false).unwrap();
-        assert_eq!(args(&w), ["/S", "/R"]);
+        assert_eq!(args(&w), ["/S", "/R", "/D=/app"]);
         let p = plan(&Kind::Nsis, file, Who::Proxy, win, true).unwrap();
-        assert_eq!(args(&p), ["/S", "/LAUNCHPROXY"]);
+        assert_eq!(args(&p), ["/S", "/LAUNCHPROXY", "/D=/app"]);
 
         let app = Kind::MacApp {
             app: PathBuf::from("/Applications/PhoeCord.app"),
@@ -1393,6 +1916,130 @@ mod tests {
         assert!(matches!(&r[0], Action::Run { args, .. } if args[0] == "rpm"));
         assert_eq!(plan(&Kind::Deb, file, Who::Proxy, win, true), None);
         assert_eq!(plan(&Kind::Portable, file, Who::Window, win, true), None);
+
+        // A launch: the setup starts the proxy (login autostart) first, then the client again.
+        let l = plan(&Kind::Nsis, file, Who::Launch, win, true).unwrap();
+        assert_eq!(args(&l), ["/S", "/LAUNCHPROXY", "/LAUNCHCLIENT", "/D=/app"]);
+        let l = plan(&Kind::Nsis, file, Who::Launch, win, false).unwrap();
+        assert_eq!(args(&l), ["/S", "/LAUNCHCLIENT", "/D=/app"]);
+        // /D= is last, and the folder is not quoted (a space stays inside the one argument).
+        let spaced = Path::new("/My Apps/PhoeCord/phoecord-installer");
+        let l = plan(&Kind::Nsis, file, Who::Launch, spaced, false).unwrap();
+        assert_eq!(args(&l).last().unwrap(), "/D=/My Apps/PhoeCord");
+        assert_eq!(nsis_install_dir(Path::new("phoecord-installer")), None);
+        assert_eq!(plan(&app, file, Who::Launch, win, true), None);
+        assert_eq!(plan(&Kind::Deb, file, Who::Launch, win, true), None);
+        assert_eq!(plan(&Kind::Portable, file, Who::Launch, win, true), None);
+    }
+
+    #[test]
+    fn no_nsis_switch_is_a_prefix_of_another() {
+        // NSIS `GetOptions` matches the start of a switch.
+        let all = [NSIS_SILENT, NSIS_RELAUNCH, NSIS_RUN_PROXY, NSIS_RUN_CLIENT];
+        for a in all {
+            for b in all {
+                assert!(a == b || !b.starts_with(a), "{a} matches {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_setup_template_reads_every_switch() {
+        let nsi = include_str!("../../phoecord-installer-gui/assets/installer/nsis/installer.nsi");
+        for switch in [NSIS_RELAUNCH, NSIS_RUN_PROXY, NSIS_RUN_CLIENT] {
+            assert!(
+                nsi.contains(&format!("${{GetOptions}} $CMDLINE \"{switch}\"")),
+                "{switch}"
+            );
+        }
+        // The console programs are started hidden (a plain `Exec` opens a visible console).
+        assert!(nsi.contains("phoecord.exe' 'resume-launch' SW_HIDE"));
+        assert!(nsi.contains("phoecord.exe' 'run' SW_HIDE"));
+        assert!(nsi.contains("Function .onInstFailed"));
+    }
+
+    #[test]
+    fn a_launch_installs_only_with_auto_a_download_and_no_client() {
+        assert_eq!(apply_at_launch(true, true, false), Ok(()));
+        assert_eq!(
+            apply_at_launch(false, true, false),
+            Err(LaunchSkip::AutoOff)
+        );
+        assert_eq!(
+            apply_at_launch(true, false, false),
+            Err(LaunchSkip::NothingReady)
+        );
+        assert_eq!(
+            apply_at_launch(true, true, true),
+            Err(LaunchSkip::ClientRunning)
+        );
+    }
+
+    #[test]
+    fn the_running_proxy_installs_only_when_nobody_uses_it() {
+        assert!(proxy_may_apply(true, 0, false));
+        assert!(!proxy_may_apply(false, 0, false), "auto off");
+        assert!(
+            !proxy_may_apply(true, 1, false),
+            "a Phoenix through PhoeCord"
+        );
+        assert!(
+            !proxy_may_apply(true, 0, true),
+            "a client without the loader"
+        );
+    }
+
+    #[test]
+    fn discord_clients_are_found_in_process_listings() {
+        let tasklist = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\n\
+                        \"DiscordCanary.exe\",\"4242\",\"Console\",\"1\",\"90,000 K\"\n";
+        assert!(discord_in(tasklist));
+        assert!(discord_in("\"discord.EXE\",\"1\"\n"));
+        assert!(!discord_in(
+            "\"phoecord.exe\",\"1\"\n\"Update.exe\",\"2\"\n\"DiscordSetup.exe\",\"3\"\n"
+        ));
+        let ps = "/sbin/launchd\n/Applications/Discord.app/Contents/MacOS/Discord\n";
+        assert!(discord_in(ps));
+        assert!(discord_in("DiscordPTB\n"));
+        assert!(!discord_in("bash\n/usr/bin/phoecord\n"));
+        assert!(!discord_in(""));
+    }
+
+    #[test]
+    fn the_launch_to_resume_is_read_once_and_only_while_fresh() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(take_relaunch(t.path(), 100), None);
+        let r = Relaunch {
+            args: vec!["launch".into(), "--channel".into(), "phoenix".into()],
+            env: vec![("PHOECORD_CLIENT".into(), "C:\\p".into())],
+            at: 100,
+        };
+        save_relaunch(t.path(), &r).unwrap();
+        assert_eq!(take_relaunch(t.path(), 100 + 60), Some(r.clone()));
+        assert_eq!(take_relaunch(t.path(), 100 + 60), None, "read once");
+        save_relaunch(t.path(), &r).unwrap();
+        assert_eq!(take_relaunch(t.path(), 100 + RELAUNCH_MAX_AGE + 1), None);
+        assert!(!t.path().join(DIR).join(RELAUNCH_FILE).exists());
+    }
+
+    #[test]
+    fn the_loaders_toast_marks_survive_the_updater() {
+        let t = tempfile::tempdir().unwrap();
+        let f = github(b"setup", None);
+        let u = updater(t.path(), Kind::Nsis, &f);
+        u.check(1, false).unwrap();
+        // The loader marks the "ready" toast as shown for 0.6.0.
+        let file = t.path().join(DIR).join(STATE_FILE);
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v["ready_toast"] = "0.6.0".into();
+        std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+        u.record_error("x").unwrap();
+        assert_eq!(u.state().ready_toast.as_deref(), Some("0.6.0"));
+        let mut u = updater(t.path(), Kind::Nsis, &f);
+        u.current = Version::new(0, 6, 0);
+        let a = u.settle().unwrap().unwrap();
+        assert!(!a.toast_shown, "a new update is toasted once");
     }
 
     #[test]

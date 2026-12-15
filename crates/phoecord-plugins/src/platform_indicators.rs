@@ -29,7 +29,8 @@ use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Val, Verdict};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const PLUGIN_ID: &str = "platform_indicators";
-const EVENTS: &[&str] = &[
+/// The dispatches the presence model reads (RadialStatus feeds it too, P.85).
+pub const EVENTS: &[&str] = &[
     "READY",
     "READY_SUPPLEMENTAL",
     "GUILD_CREATE",
@@ -167,6 +168,9 @@ impl Platforms {
 
 struct State {
     online: Bounded<u64, Platforms>,
+    /// Each user's status as the client shows it (the presence's own `status`), bots included:
+    /// RadialStatus's ring (P.85). A bot's presence often has no `client_status` at all.
+    shown: Bounded<u64, Status>,
     bots: Bounded<u64, ()>,
     /// Your id and what your sessions say; kept apart, and never forgotten.
     me: Option<u64>,
@@ -178,6 +182,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             online: Bounded::new(CAP),
+            shown: Bounded::new(CAP),
             bots: Bounded::new(CAP),
             me: None,
             mine: None,
@@ -209,7 +214,21 @@ impl State {
             self.learn(u);
         }
         if let Some(id) = p.id_at(&["user", "id"]).or_else(|| p.id_at(&["user_id"])) {
-            self.set(id, Platforms::from_presence(p));
+            let platforms = Platforms::from_presence(p);
+            // The presence's own status, else the most present platform's.
+            match p
+                .str_at(&["status"])
+                .map(Status::from_id)
+                .unwrap_or_else(|| platforms.indicators().iter().map(|i| i.status).min())
+            {
+                Some(status) => {
+                    self.shown.insert(id, status);
+                }
+                None => {
+                    self.shown.remove(&id);
+                }
+            }
+            self.set(id, platforms);
         }
     }
 
@@ -261,6 +280,7 @@ impl State {
                 if name == "READY" {
                     // A new session: what the old one said no longer holds.
                     self.online.clear();
+                    self.shown.clear();
                     self.me = d.id_at(&["user", "id"]).or(self.me);
                     self.mine = d.get("sessions").map(Platforms::from_sessions);
                     for u in d.get("users").map(Val::as_list).unwrap_or(&[]) {
@@ -276,6 +296,15 @@ impl State {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The status the client shows for `user` (bots too): your own from your sessions, else the
+    /// last presence's.
+    fn shown_of(&self, user: u64) -> Option<Status> {
+        match self.mine {
+            Some(mine) if self.me == Some(user) => mine.indicators().iter().map(|i| i.status).min(),
+            _ => self.shown.get(&user).copied(),
         }
     }
 
@@ -329,6 +358,20 @@ impl Presences {
     /// The icons to draw next to `user`'s name.
     pub fn indicators(&self, user: u64) -> Vec<Indicator> {
         self.lock().platforms_of(user).indicators()
+    }
+
+    /// `user`'s status as the client shows it: the presence's own `status` (do not disturb on
+    /// the desktop stays do not disturb with the phone online), bots included; your own from
+    /// your sessions, the most present first; `None` while offline, invisible or unseen
+    /// (RadialStatus, P.85).
+    pub fn status(&self, user: u64) -> Option<Status> {
+        self.lock().shown_of(user)
+    }
+
+    /// Reads one dispatch's data `d`, as the built-in plugin does (RadialStatus feeds the model
+    /// while PlatformIndicators is off, P.85).
+    pub fn observe(&self, name: &str, d: &Val, me: Option<u64>) {
+        self.lock().observe(name, d, me);
     }
 }
 
@@ -427,6 +470,11 @@ impl Plugin for PlatformIndicators {
 
     fn wants(&self, event: &EventKind) -> bool {
         matches!(event, EventKind::Dispatch { name } if is_one_of(name, EVENTS))
+    }
+
+    /// Without this the gateway is not decoded for these dispatches when no other plugin asks.
+    fn wants_gateway(&self) -> bool {
+        true
     }
 
     fn on_event(&self, host: &mut dyn Host, event: Event<'_>) -> Verdict {

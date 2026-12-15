@@ -91,17 +91,26 @@ pub type FetchCall = (String, Vec<(String, String)>, Option<Val>);
 #[derive(Default)]
 pub struct Rec {
     pub settings: HashMap<String, Val>,
+    /// `(key, value)` pairs passed to `set_setting`, in order (`settings` is not changed, as the
+    /// real host applies the file later).
+    pub written: Vec<(String, Val)>,
     pub kv: HashMap<String, Val>,
     pub notes: Vec<(String, String)>,
     pub logs: Vec<String>,
     pub sent: Vec<(i64, Val)>,
     pub dispatched: Vec<Val>,
     pub self_id: Option<u64>,
+    /// The client's other accounts (`Host::self_ids` adds them to `self_id`).
+    pub other_accounts: Vec<u64>,
     pub plugins: HashMap<String, bool>,
     /// `"METHOD route"` -> answer; a call with no entry gets status 404.
     pub rest_answers: HashMap<String, phoecord_core::plugin::HostResponse>,
     /// Every `rest` call as `("METHOD route", body)`.
     pub rest_calls: Vec<(String, Option<Val>)>,
+    /// `rest` answers given once each, in order, before [`Rec::rest_answers`] (by
+    /// `"METHOD route"`): a route that answers differently on each call.
+    pub rest_queue:
+        HashMap<String, std::collections::VecDeque<phoecord_core::plugin::HostResponse>>,
     /// Language `Host::t` answers in (`""` = English).
     pub lang: &'static str,
     /// Every `schedule` call as `(after_ms, tag)`, in order (cancelled ones stay listed).
@@ -120,6 +129,17 @@ pub struct Rec {
     pub closed_modals: Vec<String>,
     /// The query of the request being handled.
     pub query: Option<String>,
+    /// Which server each channel is in, for `channel_guild`.
+    pub channel_guilds: HashMap<u64, u64>,
+    /// Every `message_command` the host ran, in order.
+    pub message_commands: Vec<(phoecord_core::MessageCommand, u64)>,
+    /// Why `message_command` refuses, when it does.
+    pub commands_refused: Option<String>,
+    /// What `guild_emojis` answers, by guild.
+    pub emojis: HashMap<u64, Vec<u64>>,
+    /// Every `rest_files` call as `("METHOD route", payload, files)`; answered from
+    /// [`Rec::rest_answers`] as `rest` is.
+    pub uploads: Vec<(String, Option<Val>, Vec<phoecord_core::plugin::FilePart>)>,
 }
 
 impl Rec {
@@ -142,6 +162,16 @@ impl Rec {
             r.body = Some(j(body));
             r
         });
+        self
+    }
+    /// Script the next `rest` answer of a route, used once (answers queue in call order).
+    pub fn answer_once(mut self, method: &str, route: &str, status: u16, body: &str) -> Rec {
+        let mut r = phoecord_core::plugin::HostResponse::new(status);
+        r.body = Some(j(body));
+        self.rest_queue
+            .entry(format!("{method} {route}"))
+            .or_default()
+            .push_back(r);
         self
     }
     /// Script a `rest` answer with a JSON body.
@@ -176,8 +206,18 @@ impl Host for Rec {
     fn kv_set(&mut self, key: &str, value: Val) {
         self.kv.insert(key.into(), value);
     }
+    fn set_setting(&mut self, key: &str, value: Val) -> Result<(), String> {
+        self.written.push((key.into(), value));
+        Ok(())
+    }
     fn self_id(&self) -> Option<u64> {
         self.self_id
+    }
+    fn self_ids(&self) -> Vec<u64> {
+        self.self_id
+            .into_iter()
+            .chain(self.other_accounts.iter().copied())
+            .collect()
     }
     fn request_query(&self) -> Option<String> {
         self.query.clone()
@@ -201,11 +241,22 @@ impl Host for Rec {
     fn cancel_schedule(&mut self, tag: &str) {
         self.cancelled.push(tag.to_string());
     }
-    fn guild_emojis(&self, _: u64) -> Vec<u64> {
-        Vec::new()
+    fn guild_emojis(&self, guild: u64) -> Vec<u64> {
+        self.emojis.get(&guild).cloned().unwrap_or_default()
     }
-    fn channel_guild(&self, _: u64) -> Option<u64> {
-        None
+    fn channel_guild(&self, channel: u64) -> Option<u64> {
+        self.channel_guilds.get(&channel).copied()
+    }
+    fn message_command(
+        &mut self,
+        command: phoecord_core::MessageCommand,
+        message_id: u64,
+    ) -> Result<(), String> {
+        if let Some(why) = &self.commands_refused {
+            return Err(why.clone());
+        }
+        self.message_commands.push((command, message_id));
+        Ok(())
     }
     fn rest(
         &mut self,
@@ -215,6 +266,25 @@ impl Host for Rec {
     ) -> Result<phoecord_core::plugin::HostResponse, String> {
         let key = format!("{method} {route}");
         self.rest_calls.push((key.clone(), body.cloned()));
+        if let Some(r) = self.rest_queue.get_mut(&key).and_then(|q| q.pop_front()) {
+            return Ok(r);
+        }
+        Ok(self
+            .rest_answers
+            .get(&key)
+            .cloned()
+            .unwrap_or(phoecord_core::plugin::HostResponse::new(404)))
+    }
+    fn rest_files(
+        &mut self,
+        method: &str,
+        route: &str,
+        payload: Option<&Val>,
+        files: &[phoecord_core::plugin::FilePart],
+    ) -> Result<phoecord_core::plugin::HostResponse, String> {
+        let key = format!("{method} {route}");
+        self.uploads
+            .push((key.clone(), payload.cloned(), files.to_vec()));
         Ok(self
             .rest_answers
             .get(&key)
@@ -249,6 +319,62 @@ impl Host for Rec {
 }
 
 impl phoecord_core::ChainHost for Rec {}
+
+/// A [`Host`] over a [`Rec`] that runs `during` while a `fetch_with` is in flight, as another
+/// event arriving on another thread would, then answers from the [`Rec`].
+pub struct DuringFetch<'a> {
+    pub rec: &'a mut Rec,
+    pub during: Box<dyn FnMut(&mut Rec) + 'a>,
+}
+
+impl Host for DuringFetch<'_> {
+    fn setting(&self, key: &str) -> Option<Val> {
+        self.rec.setting(key)
+    }
+    fn kv_get(&self, key: &str) -> Option<Val> {
+        self.rec.kv_get(key)
+    }
+    fn kv_set(&mut self, key: &str, value: Val) {
+        self.rec.kv_set(key, value)
+    }
+    fn set_setting(&mut self, key: &str, value: Val) -> Result<(), String> {
+        self.rec.set_setting(key, value)
+    }
+    fn self_id(&self) -> Option<u64> {
+        self.rec.self_id()
+    }
+    fn self_ids(&self) -> Vec<u64> {
+        self.rec.self_ids()
+    }
+    fn notify(&mut self, title: &str, body: &str) {
+        self.rec.notify(title, body)
+    }
+    fn log(&mut self, message: &str) {
+        self.rec.log(message)
+    }
+    fn emit_send(&mut self, op: i64, payload: Val) {
+        self.rec.emit_send(op, payload)
+    }
+    fn guild_emojis(&self, guild: u64) -> Vec<u64> {
+        self.rec.guild_emojis(guild)
+    }
+    fn channel_guild(&self, channel: u64) -> Option<u64> {
+        self.rec.channel_guild(channel)
+    }
+    fn schedule(&mut self, after_ms: u64, tag: &str) -> Result<(), String> {
+        self.rec.schedule(after_ms, tag)
+    }
+    fn fetch_with(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Val>,
+    ) -> Result<phoecord_core::plugin::HostResponse, String> {
+        (self.during)(self.rec);
+        self.rec.fetch_with(method, url, headers, body)
+    }
+}
 
 #[cfg(test)]
 mod tests {

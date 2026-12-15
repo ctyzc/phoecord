@@ -57,6 +57,10 @@ pub trait Subcommand: Send + Sync {
     fn options(&self) -> Vec<CommandOption> {
         Vec::new()
     }
+    /// The plugin the command belongs to; empty for the framework's own.
+    fn plugin_id(&self) -> &str {
+        ""
+    }
     /// Run it; the returned text is shown to the user as a local message.
     fn run(&self, host: &mut dyn Host, args: &Args) -> String;
 }
@@ -112,6 +116,10 @@ impl FnCmd {
 }
 
 impl Subcommand for FnCmd {
+    fn plugin_id(&self) -> &str {
+        self.plugin_id
+    }
+
     fn name(&self) -> &str {
         self.name
     }
@@ -266,9 +274,11 @@ impl Commands {
             .with(Box::new(ToggleCmd { plugins }))
     }
 
-    /// Register one more `/phoecord <name>` command.
+    /// Register one more `/phoecord <name>` command; an archived plugin's is left out.
     pub fn with(mut self, sub: Box<dyn Subcommand>) -> Commands {
-        self.subs.push(sub);
+        if phoecord_core::archived::reason(sub.plugin_id()).is_none() {
+            self.subs.push(sub);
+        }
         self
     }
 
@@ -303,6 +313,10 @@ impl Commands {
             ("name", s(COMMAND_NAME)),
             ("description", s("PhoeCord: plugins and settings")),
             ("dm_permission", Val::Bool(true)),
+            // Without these a DM's picker, fed only by the user's own command list, drops it.
+            ("integration_types", ints(&[0, 1])),
+            ("contexts", ints(&[0, 1, 2])),
+            ("global_popularity_rank", Val::Int(1)),
             ("nsfw", Val::Bool(false)),
             (
                 "options",
@@ -319,6 +333,7 @@ impl Commands {
             ("icon", Val::Null),
             ("description", s("PhoeCord, local to your client")),
             ("bot_id", s(APP_ID)),
+            ("flags", Val::Int(0)),
         ])
     }
 
@@ -424,14 +439,31 @@ impl Commands {
         }
         let mut frames = Vec::new();
         if let Some(nonce) = interaction.get("nonce") {
+            let id = self.next_snowflake();
             // The client waits for this; without it the command ends in "did not respond".
             frames.push(frame(
                 "INTERACTION_SUCCESS",
-                obj(vec![
-                    ("nonce", nonce.clone()),
-                    ("id", Val::Str(self.next_snowflake())),
-                ]),
+                obj(vec![("nonce", nonce.clone()), ("id", Val::Str(id.clone()))]),
             ));
+            // The client answers the success with an "App is thinking..." placeholder that only
+            // the app's own reply replaces. A command that sends its result itself (petpet
+            // uploads the GIF as the user) has no reply, so the placeholder stayed until Ctrl+R.
+            // Take it away before the answer, whatever it is: deleting what is not there is a
+            // no-op. The client keys the placeholder by the interaction's id; the nonce is
+            // the same placeholder before the success named it.
+            let mut gone = vec![id];
+            if let Some(n) = self::text(nonce).filter(|n| !n.is_empty() && *n != gone[0]) {
+                gone.push(n);
+            }
+            for id in gone {
+                let mut d = obj(vec![("id", Val::Str(id))]);
+                for key in ["channel_id", "guild_id"] {
+                    if let Some(v) = interaction.get(key) {
+                        d.set(key, v.clone());
+                    }
+                }
+                frames.push(frame("MESSAGE_DELETE", d));
+            }
         }
         // An empty answer shows nothing: the command already did its work in the open (for
         // example it sent a real message to the channel).
@@ -492,6 +524,10 @@ fn text(v: &Val) -> Option<String> {
     }
 }
 
+fn ints(v: &[i64]) -> Val {
+    Val::List(v.iter().copied().map(Val::Int).collect())
+}
+
 fn s(v: &str) -> Val {
     Val::Str(v.into())
 }
@@ -531,8 +567,9 @@ fn timestamp() -> String {
     )
 }
 
-/// `GET /channels/{id}/application-commands/search`, `GET /channels/{id}/application-command-index`
-/// and `GET /guilds/{id}/application-command-index`: the answers that list commands.
+/// `GET /channels/{id}/application-commands/search`, `GET /channels/{id}/application-command-index`,
+/// `GET /guilds/{id}/application-command-index` and `GET /users/@me/application-command-index`
+/// (the only one Phoenix asks for in a DM): the answers that list commands.
 fn is_command_list(method: &str, route: &str) -> bool {
     let seg: Vec<&str> = route.trim_matches('/').split('/').collect();
     method == "GET"
@@ -540,6 +577,7 @@ fn is_command_list(method: &str, route: &str) -> bool {
             seg.as_slice(),
             ["channels", _, "application-commands", "search"]
                 | ["channels" | "guilds", _, "application-command-index"]
+                | ["users", "@me", "application-command-index"]
         )
 }
 
@@ -833,6 +871,10 @@ mod tests {
             "GET",
             "/guilds/1/application-command-index"
         ));
+        assert!(is_command_list(
+            "GET",
+            "/users/@me/application-command-index"
+        ));
         assert!(!is_command_list(
             "POST",
             "/guilds/1/application-command-index"
@@ -871,6 +913,37 @@ mod tests {
         // A second pass adds nothing.
         assert_eq!(p.on_event(&mut h, list_event(&mut body)), Verdict::Pass);
         assert_eq!(body.get("application_commands").unwrap().as_list().len(), 2);
+    }
+
+    #[test]
+    fn the_users_own_index_gets_the_fields_a_dm_picker_filters_on() {
+        let p = plugin();
+        let mut h = TestHost::default();
+        let mut body = j(r#"{"application_commands":[],"applications":[],"version":"1"}"#);
+        let v = p.on_event(
+            &mut h,
+            Event::RestResponse {
+                method: "GET",
+                route: "/users/@me/application-command-index",
+                status: 200,
+                body: &mut body,
+            },
+        );
+        assert_eq!(v, Verdict::Changed);
+        let cmd = &body.get("application_commands").unwrap().as_list()[0];
+        let ints = |key: &str| {
+            cmd.get(key)
+                .unwrap()
+                .as_list()
+                .iter()
+                .filter_map(Val::as_i64)
+                .collect::<Vec<_>>()
+        };
+        // 0, 1, 2: in a server, a DM with the app, other DMs; installed for a server or a user.
+        assert_eq!(ints("contexts"), [0, 1, 2]);
+        assert_eq!(ints("integration_types"), [0, 1]);
+        let app = &body.get("applications").unwrap().as_list()[0];
+        assert_eq!(app.str_at(&["id"]), Some(APP_ID));
     }
 
     #[test]
@@ -915,10 +988,12 @@ mod tests {
                 body: None
             }
         );
-        assert_eq!(h.locals.len(), 2);
+        assert_eq!(h.locals.len(), 4);
         assert_eq!(h.locals[0].str_at(&["t"]), Some("INTERACTION_SUCCESS"));
         assert_eq!(h.locals[0].str_at(&["d", "nonce"]), Some("123"));
-        let m = &h.locals[1];
+        assert_eq!(h.locals[1].str_at(&["t"]), Some("MESSAGE_DELETE"));
+        assert_eq!(h.locals[3].str_at(&["t"]), Some("MESSAGE_CREATE"));
+        let m = &h.locals[3];
         assert_eq!(m.str_at(&["t"]), Some("MESSAGE_CREATE"));
         assert_eq!(m.str_at(&["d", "channel_id"]), Some("9"));
         assert_eq!(m.at(&["d", "flags"]).and_then(Val::as_i64), Some(64));
@@ -954,7 +1029,7 @@ mod tests {
             h.set.is_empty(),
             "unknown ids and the commands plugin are refused"
         );
-        assert_eq!(h.locals.len(), 4);
+        assert_eq!(h.locals.len(), 8);
     }
 
     #[test]
@@ -1008,7 +1083,7 @@ mod tests {
         assert_eq!(p.command().get("options").unwrap().as_list().len(), 3);
         let mut h = TestHost::default();
         run(&p, &mut h, &mut interaction("ping", "[]"));
-        assert_eq!(h.locals[1].str_at(&["d", "content"]), Some("pong"));
+        assert_eq!(h.locals[3].str_at(&["d", "content"]), Some("pong"));
     }
 
     #[test]
@@ -1091,13 +1166,27 @@ mod invocation_tests {
     }
 
     #[test]
-    fn an_empty_answer_only_ends_the_interaction() {
+    fn an_empty_answer_ends_the_interaction_and_removes_its_placeholder() {
         let p = Commands::empty();
         let body = j(r#"{"type":2,"channel_id":"9","nonce":"5","data":{"name":"phoecord"}}"#);
         let frames = p.local_frames(&body, "");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].str_at(&["t"]), Some("INTERACTION_SUCCESS"));
-        assert_eq!(p.local_frames(&body, "hi").len(), 2);
+        let names: Vec<_> = frames.iter().map(|f| f.str_at(&["t"]).unwrap()).collect();
+        assert_eq!(
+            names,
+            ["INTERACTION_SUCCESS", "MESSAGE_DELETE", "MESSAGE_DELETE"]
+        );
+        // The placeholder is deleted by the interaction's id and by the nonce, in its channel.
+        let success_id = frames[0].str_at(&["d", "id"]).unwrap();
+        assert_eq!(frames[1].str_at(&["d", "id"]), Some(success_id));
+        assert_eq!(frames[2].str_at(&["d", "id"]), Some("5"));
+        assert_eq!(frames[1].str_at(&["d", "channel_id"]), Some("9"));
+        // An answer is shown after the placeholder is gone, never before.
+        let frames = p.local_frames(&body, "hi");
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[3].str_at(&["t"]), Some("MESSAGE_CREATE"));
+        // No nonce, no placeholder: nothing to delete.
+        let no_nonce = j(r#"{"type":2,"channel_id":"9","data":{"name":"phoecord"}}"#);
+        assert_eq!(p.local_frames(&no_nonce, "").len(), 0);
     }
 }
 

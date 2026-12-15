@@ -22,10 +22,14 @@
 //! [`engine_commit`]: crate::ui::settings::engine_commit
 //! [`file_commit`]: crate::ui::settings::file_commit
 
+use super::settings_sidebar::PhoeCordPage;
 use crate::hooks::guard::LogFn;
 use crate::hooks::section_draw::{Presses, SWITCH_KEYS};
 use crate::hooks::settings_sidebar::Labels;
 use crate::ipc::{Msg, PluginInfo};
+use crate::ui::chat_buttons;
+use crate::ui::plugin_marks::{self, Marks};
+use crate::ui::plugin_pages;
 use crate::ui::section::{self, Effect, FieldId, Node, Pending, SectionPage, State};
 use crate::ui::settings::{self, EditError, Page};
 use crate::ui::settings_view::{self, Action, Actions, Item};
@@ -35,8 +39,9 @@ use phoecord_core::Manifest;
 use phoecord_i18n::Localizer;
 use phoecord_transport::Engine;
 use phoecord_transport::config::{Config, Paths};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -70,11 +75,16 @@ pub struct Host {
     log: LogFn,
     cache: Mutex<Cache>,
     actions: Mutex<Actions>,
+    /// The plugins' favourites and what was seen, read from their file once; the second part
+    /// is what this run found new.
+    marks: Mutex<Option<(Marks, BTreeSet<String>)>>,
     /// What PhoeCord's pages remember between draws.
     state: Mutex<State>,
     presses: Mutex<Presses>,
     /// A thread with a dialog or slow work is running.
     busy: AtomicBool,
+    /// Threads whose answer the page waits for: the proxy's plugin list and background work.
+    working: AtomicUsize,
     /// Whether the title bar's toolbox is open (2.3.23).
     toolbox: AtomicBool,
 }
@@ -91,9 +101,11 @@ impl Host {
             log,
             cache: Mutex::default(),
             actions: Mutex::default(),
+            marks: Mutex::default(),
             state: Mutex::default(),
             presses: Mutex::default(),
             busy: AtomicBool::new(false),
+            working: AtomicUsize::new(0),
             toolbox: AtomicBool::new(false),
         })
     }
@@ -188,6 +200,7 @@ impl Host {
             cache.asked = Some(Instant::now());
         }
         let (host, pipe) = (self.clone(), pipe.clone());
+        self.working.fetch_add(1, Ordering::AcqRel);
         std::thread::spawn(move || {
             let last = |m: &Msg| !matches!(m, Msg::PluginsList { more: true, .. });
             match crate::pipe::request_until(&pipe, &Msg::PluginsGet { id: 1 }, last) {
@@ -203,12 +216,24 @@ impl Host {
                     let mut cache = lock(&host.cache);
                     cache.infos = Some(Arc::new(infos));
                     cache.items = None;
+                    cache.section = None;
                 }
                 Err(e) => (host.log)(&format!(
                     "settings page: no plugin list from the proxy ({e})"
                 )),
             }
+            host.working.fetch_sub(1, Ordering::AcqRel);
         });
+    }
+
+    /// Whether the page drawn last may be out of date: an answer is still to come, or one came
+    /// since. The client does not render the view again by itself, so the draw asks for the next
+    /// frame while this holds.
+    pub fn stale(&self) -> bool {
+        // In this order: a thread drops the page before it counts itself out.
+        self.working.load(Ordering::Acquire) != 0
+            || plugin_pages::loading()
+            || lock(&self.cache).section.is_none()
     }
 
     /// The next [`Host::items`] and [`Host::section`] build their pages again, and the proxy is
@@ -228,18 +253,58 @@ impl Host {
     /// The page `which` of PhoeCord's section as it is now.
     pub fn section(self: &Arc<Host>, which: SectionPage) -> Arc<Vec<Node>> {
         self.ask_the_proxy();
-        if let Some((at, page, nodes)) = &lock(&self.cache).section
+        // A plugin's window arrives from its own thread: its page is never taken from the cache.
+        let window = matches!(
+            which,
+            SectionPage::Experiments
+                | SectionPage::Sessions
+                | SectionPage::Implicit
+                | SectionPage::Quests
+        );
+        if !window
+            && let Some((at, page, nodes)) = &lock(&self.cache).section
             && *page == which
             && at.elapsed() < FRESH
         {
             return nodes.clone();
         }
+        let infos = lock(&self.cache).infos.clone();
         let nodes = Arc::new(self.lay_out(which));
-        lock(&self.cache).section = Some((Instant::now(), which, nodes.clone()));
+        let mut cache = lock(&self.cache);
+        // A list that arrived meanwhile is not in these nodes: they are not kept.
+        if cache.infos.as_ref().map(Arc::as_ptr) == infos.as_ref().map(Arc::as_ptr) {
+            cache.section = Some((Instant::now(), which, nodes.clone()));
+        }
+        drop(cache);
         nodes
     }
 
+    /// The marks, with the visit counted the first time the plugins are known.
+    fn marks(&self) -> (Marks, BTreeSet<String>) {
+        let mut marks = lock(&self.marks);
+        if let Some(marks) = marks.as_ref() {
+            return marks.clone();
+        }
+        let ids: Vec<String> =
+            self.with_source(|src| src.manifests.iter().map(|m| m.id.clone()).collect());
+        let path = plugin_marks::path(&self.paths.data);
+        let mut read = Marks::load(&path);
+        if ids.is_empty() {
+            // The proxy has not answered: counted when it has.
+            return (read, BTreeSet::new());
+        }
+        let new = read.visit(ids.iter().map(String::as_str));
+        if let Err(e) = read.save(&path) {
+            (self.log)(&format!(
+                "settings page: {} not written ({e})",
+                path.display()
+            ));
+        }
+        marks.insert((read, new)).clone()
+    }
+
     fn lay_out(&self, which: SectionPage) -> Vec<Node> {
+        let marks = (which == SectionPage::Plugins).then(|| self.marks());
         let config = self.config();
         let lang = settings::language(&config);
         let tr = Localizer::new(&lang);
@@ -247,6 +312,17 @@ impl Host {
         let infos = lock(&self.cache).infos.clone();
         let mut state = lock(&self.state);
         state.enter(which);
+        if let Some((marks, new)) = marks {
+            state.view.favorites = marks.favorites;
+            state.view.new = new;
+            state.buttons = chat_buttons::offered()
+                .into_iter()
+                .map(|b| {
+                    let shown = !marks.hidden_buttons.contains(&b.id);
+                    (b, shown)
+                })
+                .collect();
+        }
         match which {
             SectionPage::PhoeCord => section::phoecord(&state, &config, &ui),
             SectionPage::Plugins => match &self.plugins {
@@ -267,7 +343,20 @@ impl Host {
                 section::themes(&state, model, &ui)
             }
             SectionPage::Backup => section::backup(&state, &ui),
+            SectionPage::Experiments => window_page(&state, PhoeCordPage::Experiments, &ui),
+            SectionPage::Sessions => window_page(&state, PhoeCordPage::Sessions, &ui),
+            SectionPage::Implicit => window_page(&state, PhoeCordPage::Implicit, &ui),
+            SectionPage::Quests => window_page(&state, PhoeCordPage::Quests, &ui),
         }
+    }
+
+    /// The pages the sidebar lists: PhoeCord's own, and a plugin's while it is on.
+    pub fn sidebar_pages(&self) -> Vec<PhoeCordPage> {
+        let config = self.config();
+        PhoeCordPage::ALL
+            .into_iter()
+            .filter(|page| page.plugin().is_none_or(|id| config.is_enabled(id)))
+            .collect()
     }
 
     /// The element of a page with the key `key` was clicked; a switch now shows `on`. Called on
@@ -284,6 +373,21 @@ impl Host {
         lock(&self.cache).items = None;
     }
 
+    /// Whether a modal is open on the page: a plugin's or a confirm step.
+    pub fn modal_open(&self) -> bool {
+        lock(&self.state).modal_open()
+    }
+
+    /// Closes the page's modal (Escape, or the page gone from the screen while one was open);
+    /// whether one was.
+    pub fn close_modal(&self) -> bool {
+        let closed = lock(&self.state).escape();
+        if closed {
+            lock(&self.cache).section = None;
+        }
+        closed
+    }
+
     /// Text was typed into the field `id` of a page. Called on the client's UI thread, after the
     /// page was drawn.
     pub fn section_typed(self: &Arc<Host>, id: &FieldId, text: &str) {
@@ -297,10 +401,27 @@ impl Host {
 
     fn run(self: &Arc<Host>, effect: Effect) {
         match effect {
+            Effect::Window {
+                plugin,
+                action,
+                fields,
+            } => {
+                if plugin_pages::press(&plugin, &action, fields) {
+                    // SAFETY: a click runs on the client's UI thread, outside a draw.
+                    unsafe { crate::hooks::modal::watch_page(0) };
+                }
+            }
             Effect::Quick(action) => {
                 if let Err(e) = phoecord_page::run(action, &self.paths, &Desktop) {
                     let tr = self.strings();
                     self.tell(true, vec![e.text(&|key| tr.t(key))]);
+                }
+            }
+            Effect::Link(url) => {
+                use crate::ui::system::System as _;
+                if let Err(e) = Desktop.open(std::ffi::OsStr::new(&url)) {
+                    let tr = self.strings();
+                    self.tell(true, vec![format!("{} ({e})", tr.t("phoenix-pc-err-open"))]);
                 }
             }
             Effect::Own(edit) => {
@@ -326,10 +447,41 @@ impl Host {
                 self.save(edit);
             }
             Effect::Install => self.background(|host| host.install()),
+            Effect::Favorite(id) => {
+                self.marks();
+                let path = plugin_marks::path(&self.paths.data);
+                let mut marks = lock(&self.marks);
+                let Some((marks, _)) = marks.as_mut() else {
+                    return;
+                };
+                marks.toggle(&id);
+                if let Err(e) = marks.save(&path) {
+                    (self.log)(&format!("settings page: favourite not kept ({e})"));
+                }
+            }
+            Effect::ShowButton { id, shown } => {
+                self.marks();
+                let path = plugin_marks::path(&self.paths.data);
+                let mut marks = lock(&self.marks);
+                let Some((marks, _)) = marks.as_mut() else {
+                    return;
+                };
+                if shown {
+                    marks.hidden_buttons.remove(&id);
+                } else {
+                    marks.hidden_buttons.insert(id);
+                }
+                chat_buttons::hide(marks.hidden_buttons.clone());
+                if let Err(e) = marks.save(&path) {
+                    (self.log)(&format!("settings page: hidden button not kept ({e})"));
+                }
+            }
             Effect::Remove { id, name } => self.background(move |host| host.remove(&id, &name)),
             Effect::SelectTheme(id) => {
-                if let Err(e) = themes::select(&self.themes_dir(), &id, &self.theme_file()) {
-                    self.tell(true, vec![e.to_string()]);
+                match themes::select(&self.themes_dir(), &id, &self.theme_file()) {
+                    // Before the frame this click draws, not at the watcher's next poll.
+                    Ok(()) => crate::theme::RELOAD.now(),
+                    Err(e) => self.tell(true, vec![e.to_string()]),
                 }
             }
             Effect::ThemeAction(action) => self.theme_action(action),
@@ -395,10 +547,12 @@ impl Host {
             return;
         }
         let host = self.clone();
+        self.working.fetch_add(1, Ordering::AcqRel);
         std::thread::spawn(move || {
             work(&host);
             host.busy.store(false, Ordering::Release);
             host.forget();
+            host.working.fetch_sub(1, Ordering::AcqRel);
         });
     }
 
@@ -530,6 +684,8 @@ impl Host {
         let tr = self.strings();
         match restored {
             Ok(()) => {
+                // A restored theme shows at once too; an unchanged file is left alone.
+                crate::theme::RELOAD.now();
                 let mut lines = vec![tr.t("phoenix-backup-restored")];
                 if plan.needs_restart {
                     lines.push(tr.t("phoenix-backup-needs-restart"));
@@ -562,8 +718,12 @@ impl Host {
         }
         if let Action::Theme { id } = &action {
             // Turning the active theme off leaves it active: the page is drawn again as it is.
-            if on && let Err(e) = themes::select(&self.themes_dir(), id, &self.theme_file()) {
-                self.report_theme_failure(&e);
+            if on {
+                match themes::select(&self.themes_dir(), id, &self.theme_file()) {
+                    // Before the frame this click draws, not at the watcher's next poll.
+                    Ok(()) => crate::theme::RELOAD.now(),
+                    Err(e) => self.report_theme_failure(&e),
+                }
             }
             lock(&self.cache).items = None;
             return;
@@ -646,9 +806,20 @@ impl crate::hooks::toolbox::ToolboxSource for Arc<Host> {
     fn toolbox_open(&self) -> bool {
         self.toolbox.load(Ordering::Acquire)
     }
+
+    fn set_toolbox_open(&self, open: bool) {
+        self.toolbox.store(open, Ordering::Release);
+    }
+}
+
+/// Linux's message boxes: the desktop's, through `zenity` or `kdialog` (3.4.4).
+#[cfg(not(windows))]
+mod dialogs {
+    pub use crate::ui::file_dialog::{ask, tell};
 }
 
 /// Windows' message boxes. `user32` comes from `System32` and is loaded at the first use.
+#[cfg(windows)]
 mod dialogs {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -709,4 +880,19 @@ mod dialogs {
     pub fn ask(title: &str, body: &str) -> bool {
         message_box(title, body, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
     }
+}
+
+/// The page `page` that shows its plugin's window.
+fn window_page(state: &State, page: PhoeCordPage, ui: crate::ui::packages::Ui<'_>) -> Vec<Node> {
+    let Some(plugin) = page.plugin() else {
+        return Vec::new();
+    };
+    section::plugin_window(
+        state,
+        plugin,
+        page.title_key(),
+        plugin_pages::window(plugin).as_ref(),
+        plugin_pages::gave_up(plugin),
+        ui,
+    )
 }

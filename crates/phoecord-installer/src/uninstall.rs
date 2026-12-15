@@ -84,6 +84,14 @@ fn undo(step: &Step, entries: &[Entry], sys: &dyn System) -> Result<Outcome> {
         Step::File { path } => remove_file(path),
         Step::CaTrusted { .. } => sys.untrust_ca().map(|()| Outcome::Removed),
         Step::RunKey { name, .. } => sys.run_key_delete(name).map(|()| Outcome::Removed),
+        Step::DiscordRunKey { name, .. } => sys.run_key_delete(name).map(|()| Outcome::Removed),
+        // Discord's own entries go back the way they were.
+        Step::DiscordRunKeyRemoved { name, value } => {
+            sys.run_key_set(name, value).map(|()| Outcome::Removed)
+        }
+        Step::DiscordOpenOnStartup { path } => {
+            crate::discord_autostart::restore_setting(path).map(|()| Outcome::Removed)
+        }
         Step::LaunchAgent { plist, .. } => {
             // Unloading a plist that is already gone fails; that is not worth failing the step.
             if plist.exists() {
@@ -129,6 +137,16 @@ pub fn uninstall_all(env: &Env, sys: &dyn System) -> Result<UninstallReport> {
         report.removed.push(Step::File {
             path: env.data_dir.join(crate::phoenix::CACHE_FILE),
         });
+    }
+    // The loader in early-access Phoenix: every `Discord\phoenix-*` folder, also those Discord
+    // made after the log's last copy (the logged ones are undone below as well).
+    if let Some(discord_dir) = crate::early_access::wanted(&entries) {
+        for path in crate::early_access::remove_all(&discord_dir, &entries) {
+            report.removed.push(Step::File { path });
+        }
+    }
+    for path in crate::early_access::remove_markers(&env.data_dir) {
+        report.removed.push(Step::File { path });
     }
     let had_log = log.path().exists();
     for (i, entry) in entries.iter().enumerate().rev() {
@@ -190,8 +208,8 @@ fn proxy_exes(env: &Env, entries: &[Entry]) -> Vec<PathBuf> {
     };
     for e in entries {
         match &e.step {
-            Step::RunKey { value, .. } => {
-                // `"<exe>" run`
+            Step::RunKey { value, .. } | Step::DiscordRunKey { value, .. } => {
+                // `"<exe>" run` or `"<exe>" launch ...`
                 add(value
                     .strip_prefix('"')
                     .and_then(|v| v.split_once('"'))
@@ -235,7 +253,12 @@ fn remove_own_ca_files(env: &Env, entries: &[Entry], report: &mut UninstallRepor
     // Made while PhoeCord runs, never logged, and PhoeCord's own: the dev console token, the launch
     // log, the window's onboarding marker (a reinstall shows the onboarding again) and the update
     // state with any downloaded installer. `plugins/` goes only when empty.
-    for name in ["dev-token", "launch.log", "onboarded"] {
+    for name in [
+        "dev-token",
+        "launch.log",
+        "onboarded",
+        crate::discord_autostart::OPT_OUT_FILE,
+    ] {
         let path = env.data_dir.join(name);
         if std::fs::remove_file(&path).is_ok() {
             report.removed.push(Step::File { path });

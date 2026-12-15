@@ -7,8 +7,9 @@
 //! vtable `(drop_in_place, size, align)`.
 //!
 //! `SemanticColors::get` and `SemanticColors::get_mut` are the two functions
-//! that load the exact token literals `"background-base-low"`,
-//! `"background-base-lower"`, and `"background-base-lowest"`; `get` loads a
+//! that load the exact token literals `"background-base-lowest"`,
+//! `"background-brand"` and `"text-default"` (or, where the match compares
+//! short names inline, three tokens of 33 bytes or more); `get` loads a
 //! 4-byte `u32` color in its epilogue while `get_mut` returns `&mut u32`
 //! directly.
 
@@ -76,14 +77,36 @@ pub struct ManaTheme {
 /// Locates `ManaTheme` global hooks, `SemanticColors::get_mut`, and the
 /// `ManaTheme` / `SemanticColors` layout.
 pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
-    let global = locate_global(ix)?;
+    let globals = locate_global(ix);
+    let starts = globals.iter().map(|func| func.start).collect::<Vec<_>>();
+    if let [global] = globals[..] {
+        return from_global(ix, global, &starts);
+    }
+    // Some builds also inline the panic into functions that read the global
+    // without going through `App::global`.
+    let found = globals
+        .iter()
+        .filter_map(|&global| from_global(ix, global, &starts).ok())
+        .collect::<Vec<_>>();
+    match <[ManaTheme; 1]>::try_from(found) {
+        Ok([theme]) => Ok(theme),
+        Err(found) => Err(format!(
+            "App::global::<ManaTheme> matched {} times, {} decode",
+            globals.len(),
+            found.len()
+        )),
+    }
+}
+
+/// `readers` are every function loading the type name, `global` among them.
+fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
     let type_ids = candidate_type_ids(ix, global);
     if type_ids.is_empty() {
         return Err(format!("ManaTheme TypeId not found in {global:?}"));
     }
     let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
     let sync_theme = locate_sync_theme(ix, set_global)?;
-    let sync_pool = locate_sync_pool(ix, set_global, sync_theme, global.start)?;
+    let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
     let get_mut = locate_get_mut(ix)?;
     let colors_size = decode_colors_size(ix, get_mut)?;
     let (theme_ref, colors_ref, pre_filter) = decode_drop_layout(ix, drop_in_place, size)?;
@@ -111,9 +134,9 @@ pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
     })
 }
 
-/// The unique function that loads the exact `"mana_gpui::theme::ManaTheme"`
-/// string address (used in `App::global`'s missing-global panic message).
-fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// The functions that load the exact `"mana_gpui::theme::ManaTheme"` string
+/// address (used in `App::global`'s missing-global panic message).
+fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
     const TYPE_NAME: &[u8] = b"mana_gpui::theme::ManaTheme";
 
     let mut candidates = Vec::new();
@@ -122,7 +145,7 @@ fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
     }
     candidates.sort_unstable_by_key(|func| func.start);
     candidates.dedup_by_key(|func| func.start);
-    one("App::global::<ManaTheme>", &candidates)
+    candidates
 }
 
 /// Where `App::global::<ManaTheme>` reads `TypeId::of::<ManaTheme>()` from.
@@ -340,21 +363,19 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
         b"background-brand",
         b"text-default",
     ];
+    // Second route: three tokens of 33 bytes or more. Since Canary 2.0.101441 the match first
+    // switches on the name's length and compares short names inline (SSE loads and immediates,
+    // no literal at all), so `TOKENS` have no loader; a name this long is still compared by a
+    // `bcmp` call against its own literal, on every build seen (Stable 2.0.101321 included).
+    const LONG_TOKENS: [&[u8]; 3] = [
+        b"activity-timebar-progress-background",
+        b"android-navigation-bar-background",
+        b"background-app-launcher-card-default",
+    ];
 
-    let exact_loaders = |needle: &[u8]| -> Vec<usize> {
-        let mut starts = Vec::new();
-        for hit in ix.text(needle) {
-            starts.extend(ix.loaders(hit..hit + 1).into_iter().map(|func| func.start));
-        }
-        starts.sort_unstable();
-        starts.dedup();
-        starts
-    };
-
-    let mut common = exact_loaders(TOKENS[0]);
-    for token in &TOKENS[1..] {
-        let next = exact_loaders(token);
-        common.retain(|start| next.binary_search(start).is_ok());
+    let mut common = common_loaders(ix, &TOKENS, false);
+    if common.is_empty() {
+        common = common_loaders(ix, &LONG_TOKENS, true);
     }
 
     // Count 4-byte `u32` loads across the full function (excluding string
@@ -377,7 +398,14 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
 
     match scored.as_slice() {
         [(0, start)] => Ok(*start),
-        [(lo, start), (hi, _)] if lo < hi => Ok(*start),
+        [(lo, start), (hi, _)] if lo < hi && !returns_some_u32(ix, *start) => Ok(*start),
+        // Second route: where the match compares short names inline (Canary 2.0.101441), those
+        // compares are 4-byte loads too and the count no longer separates the two; `get` still
+        // ends in `Some(color)`, a 4-byte load right before the tag `1` goes to the return
+        // register, which `get_mut`, returning the pointer itself, never does.
+        [(_, a), (_, b)] if returns_some_u32(ix, *a) != returns_some_u32(ix, *b) => {
+            Ok(if returns_some_u32(ix, *a) { *b } else { *a })
+        }
         _ => {
             let addrs: Vec<usize> = scored.into_iter().map(|(_, s)| s).collect();
             Err(format!(
@@ -385,6 +413,56 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
             ))
         }
     }
+}
+
+/// Whether `start` returns `Some(u32)` by a 4-byte load followed at once by the tag `1` into the
+/// return register: `SemanticColors::get`'s tail on every build seen (`mov edx, [ptr]; mov eax,
+/// 1`).
+fn returns_some_u32(ix: &Index<'_>, start: usize) -> bool {
+    let ret = ix.isa.ret();
+    ix.func(start).is_ok_and(|func| {
+        func.steps().windows(2).any(|pair| {
+            matches!(pair[0].op, Op::Load { size: 4, reg, .. } if reg != ret)
+                && matches!(pair[1].op, Op::Imm { reg, value: 1 } if reg == ret)
+        })
+    })
+}
+
+/// The functions that load every one of `tokens`, sorted. With `exact`, only a load of a
+/// token's own address counts.
+fn common_loaders(ix: &Index<'_>, tokens: &[&[u8]], exact: bool) -> Vec<usize> {
+    // Without `exact`, `ix.literal_bases`, not `ix.text` + an exact-range `ix.loaders`: the
+    // compiler can pack a token right after another literal's own start, so nothing loads the
+    // token's own address directly, only that earlier start's. In a dense pool that closest
+    // earlier load can be an unrelated function's, which the long-token route cannot afford:
+    // its literals sit among others of the same length, and the match loads each one exactly.
+    let exact_loaders = |needle: &[u8]| -> Vec<usize> {
+        let mut starts = Vec::new();
+        let bases = if exact {
+            ix.text(needle)
+        } else {
+            ix.literal_bases(needle)
+        };
+        for base in bases {
+            starts.extend(
+                ix.loaders(base..base + 1)
+                    .into_iter()
+                    .map(|func| func.start),
+            );
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        starts
+    };
+    let Some((first, rest)) = tokens.split_first() else {
+        return Vec::new();
+    };
+    let mut common = exact_loaders(first);
+    for token in rest {
+        let next = exact_loaders(token);
+        common.retain(|start| next.binary_search(start).is_ok());
+    }
+    common
 }
 
 /// Decodes `size_of::<SemanticColors>()` from the largest 4-byte-aligned field
@@ -398,8 +476,16 @@ fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
     // Flattened, since arm64 ELF builds move `self` aside in an outlined stub.
     let steps = func.flat_steps();
 
+    // The copies of `self` the prologue makes: up to the first call or branch, and never fewer
+    // than 20 steps, since a prologue saving xmm6-xmm15 first (Canary 2.0.101441) puts the copy
+    // past 20.
+    let prologue = steps
+        .iter()
+        .position(|step| matches!(step.op, Op::Call(_) | Op::Branch(_) | Op::Jump(_)))
+        .unwrap_or(steps.len())
+        .max(20);
     let mut self_regs = vec![arg0];
-    for step in steps.iter().take(20) {
+    for step in steps.iter().take(prologue) {
         if let Op::Move { dst, src } = step.op
             && src == arg0
             && !self_regs.contains(&dst)
@@ -583,7 +669,7 @@ fn locate_sync_pool(
     ix: &Index<'_>,
     set_global: usize,
     sync_theme: usize,
-    global: usize,
+    readers: &[usize],
 ) -> Found<usize> {
     let func = ix.func(set_global)?;
     let mut candidates = Vec::new();
@@ -592,8 +678,11 @@ fn locate_sync_pool(
         for (idx, pair) in calls.windows(2).enumerate() {
             if pair[0] == set_global && pair[1] == sync_theme {
                 for &callee in calls[idx + 2..].iter().take(3) {
-                    if let Ok(cf) = ix.func(callee)
-                        && cf.calls().contains(&global)
+                    // Later builds inline `App::global` into the pool sync.
+                    if readers.contains(&callee)
+                        || ix
+                            .func(callee)
+                            .is_ok_and(|cf| cf.calls().iter().any(|call| readers.contains(call)))
                     {
                         candidates.push(callee);
                     }

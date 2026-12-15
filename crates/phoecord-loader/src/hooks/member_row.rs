@@ -5,7 +5,7 @@
 //!
 //! The member's user id is read from the view at [`MEMBER_USER_ID`] (`MemberRowView::render` self
 //! +0x80, confirmed live on 0.1.0.2208 against the row's own avatar URL, private recon note
-//! `ken-static-2.4.9-frames-2026-12-02.md`). A value that is not a snowflake, or a member with no
+//! `ken-static-2.4.9-frames-2026-12-02.md`). A value that is not a user id, or a member with no
 //! presence, leaves the row untouched. Pinned top-right so it does not move the row's layout.
 //! The render leaves the row's element at [`MEMBER_ELEMENT`] in its output, not at its start.
 //!
@@ -17,17 +17,19 @@ use crate::hooks::abi::Memory;
 use crate::hooks::element::{Builders, Composed, Placement};
 use crate::hooks::kit_draw::KitDraw;
 use crate::hooks::view_wrap::{RenderCall, ViewHook, ViewHooks};
-use crate::ui::context_menu::plausible_snowflake;
+use crate::ui::context_menu::plausible_user_id;
 use crate::ui::kit::{Axis, Node, Size, Surface, Tone};
 use phoecord_plugins::platform_indicators::{Indicator, Platform, Status};
 
 /// Where `MemberRowView` (render's self, [`RenderCall::state`]) keeps the member's user id, a
 /// `u64`. Confirmed live on 0.1.0.2208 (the row's avatar URL carried the same id).
+/// 0.1.0.2208's; 0.1.0.2498 keeps it at `+0x88` (`view_layout`, read live 2026-12-07).
 pub const MEMBER_USER_ID: usize = 0x80;
 
 /// Where the element sits in what `MemberRowView`'s render leaves in `out`: not at `+0` (that is
 /// not an element) but at `+0x40` (Nanda's and jinjer's 2.3.13 names probe runs on 0.1.0.2208,
 /// private recon #9).
+/// 0.1.0.2208's; on 0.1.0.2498 the element is at the start of the output (`view_layout`).
 pub const MEMBER_ELEMENT: usize = 0x40;
 
 /// Pinned at the row's top-right, clear of the name and the member-list scrollbar.
@@ -38,10 +40,19 @@ const AT: Placement = Placement {
     from_left: false,
 };
 
-/// The member's user id at `view`; `None` when it is not a snowflake.
+/// The member's user id at `view`; `None` when it does not look like one.
 pub fn member_user(memory: &impl Memory, view: usize) -> Option<u64> {
-    let id = memory.word(view.checked_add(MEMBER_USER_ID)?)? as u64;
-    plausible_snowflake(id).then_some(id)
+    member_user_at(
+        memory,
+        view,
+        crate::hooks::view_layout::current().member_user,
+    )
+}
+
+/// [`member_user`] with the id's offset given (the build's own, `view_layout`).
+pub fn member_user_at(memory: &impl Memory, view: usize, at: usize) -> Option<u64> {
+    let id = memory.word(view.checked_add(at)?)? as u64;
+    plausible_user_id(id).then_some(id)
 }
 
 fn status_tone(status: Status) -> Tone {
@@ -50,6 +61,11 @@ fn status_tone(status: Status) -> Tone {
         Status::Idle => Tone::Warning,
         Status::DoNotDisturb => Tone::Danger,
     }
+}
+
+/// The glyph drawn for a platform (shared with `member_nodes` on 2.0.x).
+pub fn platform_glyph(platform: Platform) -> &'static str {
+    glyph(platform)
 }
 
 fn glyph(platform: Platform) -> &'static str {
@@ -134,7 +150,10 @@ where
             pinned: Some((&children, AT)),
             ..Composed::default()
         };
-        let Some(out) = call.out.checked_add(MEMBER_ELEMENT) else {
+        let Some(out) = call
+            .out
+            .checked_add(crate::hooks::view_layout::current().member_element)
+        else {
             return;
         };
         // SAFETY: as above. A refusal leaves the row as the client drew it.
@@ -264,10 +283,21 @@ mod tests {
         let mut words = Words::default();
         words.0.insert(STATE + MEMBER_USER_ID, ID);
         assert_eq!(member_user(&words, STATE), Some(ID));
+        // An account from 2016 (before 2.3.15 it was refused as "not a snowflake").
+        let mut old = Words::default();
+        old.0
+            .insert(STATE + MEMBER_USER_ID, 168_290_535_847_493_632);
+        assert_eq!(member_user(&old, STATE), Some(168_290_535_847_493_632));
         let mut small = Words::default();
         small.0.insert(STATE + MEMBER_USER_ID, 42);
         assert_eq!(member_user(&small, STATE), None);
         assert_eq!(member_user(&Words::default(), STATE), None);
+        // 0.1.0.2498 keeps the id 8 bytes further in; the 2208 offset reads another word there.
+        let layout = crate::hooks::view_layout::LAYOUT_2498;
+        let mut moved = Words::default();
+        moved.0.insert(STATE + layout.member_user, ID);
+        assert_eq!(member_user_at(&moved, STATE, layout.member_user), Some(ID));
+        assert_eq!(member_user_at(&moved, STATE, MEMBER_USER_ID), None);
     }
 
     #[test]

@@ -12,9 +12,14 @@
 //! left alone ([`Outcome::Foreign`]). `uninstall` removes every logged copy (old app folders
 //! included) that still holds our bytes, and nothing else.
 //!
+//! Desktop Phoenix is flat (no `app-x.y.z`) and gets the loader injected by `phoecord launch`
+//! (2.2.8), so nothing is copied or recorded for it: [`install_loader`] only checks that the DLL
+//! to inject is there.
+//!
 //! The user's choice itself is logged as [`Step::LoaderWanted`]; without it [`ensure_loader`] does
 //! nothing.
 
+use crate::Channel;
 use crate::discover::{Client, newest_app_dir};
 use crate::log::{Entry, InstallLog, Step};
 use crate::system::{Env, Os};
@@ -39,6 +44,10 @@ pub enum Outcome {
     SourceMissing { source: PathBuf },
     /// `client_dir` holds no `app-x.y.z` build to put the DLL in.
     NoBuild { client_dir: PathBuf },
+    /// Desktop Phoenix: nothing to copy, `phoecord launch` injects `source`.
+    InjectedAtLaunch { source: PathBuf },
+    /// Desktop Phoenix, and there is no DLL to inject at either place [`default_source`] looks.
+    NothingToInject { beside: PathBuf, installed: PathBuf },
     /// The copy failed (for example the folder is not writable, or Discord holds the old file open).
     Failed(String),
 }
@@ -56,13 +65,63 @@ pub struct Reconciled {
 /// to `phoecord.exe` would be loaded into PhoeCord's own programs by the DLL search order.
 pub const DLL_DIR: &str = "loader";
 
+/// The Linux loader, a shared object `phoecord launch` preloads into Phoenix (`LD_PRELOAD`).
+pub const SO_NAME: &str = "libphoecord_loader.so";
+
+/// The macOS loader (P.89), a dynamic library `phoecord launch` inserts into a re-signed copy of
+/// Phoenix (`DYLD_INSERT_LIBRARIES`).
+pub const DYLIB_NAME: &str = "libphoecord_loader.dylib";
+
+/// The places macOS looks for [`DYLIB_NAME`], first match wins: next to the running `phoecord`
+/// binary (a build from source, `target/<profile>`), in its `loader` folder, and in
+/// `PhoeCord.app/Contents/Frameworks` beside `Contents/MacOS/phoecord`.
+fn mac_sources(dir: &Path) -> [PathBuf; 3] {
+    [
+        dir.join(DYLIB_NAME),
+        dir.join(DLL_DIR).join(DYLIB_NAME),
+        dir.join("../Frameworks").join(DYLIB_NAME),
+    ]
+}
+
+/// Where the packages put [`SO_NAME`] relative to `/usr/bin` (the `.deb` and `.rpm`).
+pub const PACKAGED_SO_DIR: &str = "../lib/phoecord-installer";
+
+/// The places Linux looks for [`SO_NAME`], first match wins: next to the running `phoecord` binary
+/// (the release tarball, a build from source), in its `loader` folder, and where the `.deb` and
+/// `.rpm` install it, `<prefix>/lib/phoecord-installer/`.
+fn linux_sources(dir: &Path) -> [PathBuf; 3] {
+    [
+        dir.join(SO_NAME),
+        dir.join(DLL_DIR).join(SO_NAME),
+        dir.join(PACKAGED_SO_DIR).join(SO_NAME),
+    ]
+}
+
 /// Where the DLL to install is: `version.dll` next to the running `phoecord` binary (the release
 /// `.zip`, a build from source), else in its `loader` folder (the installed copy). When neither
-/// exists, the first, so the error names the place the archive uses.
+/// exists, the first, so the error names the place the archive uses. On Linux the shared object
+/// ([`SO_NAME`]), searched in [`linux_sources`]; on macOS the dynamic library ([`DYLIB_NAME`]) in
+/// [`mac_sources`].
 pub fn default_source(env: &Env) -> PathBuf {
     let Some(dir) = env.proxy_exe.parent() else {
-        return PathBuf::from(DLL_NAME);
+        return PathBuf::from(match env.os {
+            Os::Linux => SO_NAME,
+            Os::MacOs => DYLIB_NAME,
+            _ => DLL_NAME,
+        });
     };
+    if env.os == Os::Linux {
+        return linux_sources(dir)
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| dir.join(SO_NAME));
+    }
+    if env.os == Os::MacOs {
+        return mac_sources(dir)
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| dir.join(DYLIB_NAME));
+    }
     let beside = dir.join(DLL_NAME);
     let installed = dir.join(DLL_DIR).join(DLL_NAME);
     if !beside.is_file() && installed.is_file() {
@@ -110,8 +169,14 @@ pub fn install_loader(
     client: &Client,
     source: &Path,
 ) -> Result<Outcome> {
+    if env.os == Os::Linux && client.channel == Channel::Phoenix {
+        return Ok(injected_at_launch(env, source));
+    }
     if env.os != Os::Windows {
         return Ok(Outcome::Unsupported(env.os));
+    }
+    if client.channel == Channel::Phoenix {
+        return Ok(injected_at_launch(env, source));
     }
     let dir = client_dir(client);
     log.record(Step::LoaderWanted {
@@ -119,6 +184,24 @@ pub fn install_loader(
         client_dir: dir.clone(),
     })?;
     place(log, &dir, source)
+}
+
+/// What `setup --loader` says for Desktop Phoenix, with `source` from [`default_source`].
+fn injected_at_launch(env: &Env, source: &Path) -> Outcome {
+    if source.is_file() {
+        return Outcome::InjectedAtLaunch {
+            source: source.to_path_buf(),
+        };
+    }
+    let dir = env.proxy_exe.parent().unwrap_or(Path::new(""));
+    if env.os == Os::Linux {
+        let [beside, _, installed] = linux_sources(dir);
+        return Outcome::NothingToInject { beside, installed };
+    }
+    Outcome::NothingToInject {
+        beside: dir.join(DLL_NAME),
+        installed: dir.join(DLL_DIR).join(DLL_NAME),
+    }
 }
 
 /// Put the loader back where it is missing: for every client the user opted in for, copy `source`
@@ -143,6 +226,10 @@ pub fn ensure_loader(env: &Env, source: &Path) -> Vec<Reconciled> {
             channel,
             client_dir,
         } = &e.step
+            // An earlier version recorded Phoenix too, and 0.10.x the early-access Phoenix
+            // (`crate::early_access::CHANNEL`); there is nothing to copy there.
+            && channel != Channel::Phoenix.name()
+            && channel != crate::early_access::CHANNEL
             && !wanted.iter().any(|(_, d)| d == client_dir)
         {
             wanted.push((channel.clone(), client_dir.clone()));
@@ -559,5 +646,90 @@ mod tests {
         // Next to the binary wins (the archive, a build from source).
         std::fs::write(dir.join(DLL_NAME), b"beside").unwrap();
         assert_eq!(default_source(&env), dir.join(DLL_NAME));
+    }
+
+    #[test]
+    fn linux_finds_the_shared_object_where_the_packages_and_the_tarball_put_it() {
+        let t = tempfile::tempdir().unwrap();
+        let env = env(Os::Linux, t.path());
+        let dir = env.proxy_exe.parent().unwrap().to_path_buf();
+        // Nowhere yet: the tarball's place, so the message names it.
+        assert_eq!(default_source(&env), dir.join(SO_NAME));
+        let packaged = dir.join(PACKAGED_SO_DIR).join(SO_NAME);
+        std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        std::fs::write(&packaged, b"so").unwrap();
+        assert_eq!(default_source(&env), packaged);
+        std::fs::create_dir_all(dir.join(DLL_DIR)).unwrap();
+        std::fs::write(dir.join(DLL_DIR).join(SO_NAME), b"so").unwrap();
+        assert_eq!(default_source(&env), dir.join(DLL_DIR).join(SO_NAME));
+        std::fs::write(dir.join(SO_NAME), b"so").unwrap();
+        assert_eq!(default_source(&env), dir.join(SO_NAME));
+    }
+
+    #[test]
+    fn linux_phoenix_is_injected_at_launch_and_nothing_else_is_copied() {
+        let w = World::new(Os::Linux);
+        let mut phoenix = w.client();
+        phoenix.channel = Channel::Phoenix;
+        let log = InstallLog::in_dir(&w.env.data_dir);
+        let r = install_loader(&w.env, &log, &phoenix, &w.source).unwrap();
+        assert_eq!(
+            r,
+            Outcome::InjectedAtLaunch {
+                source: w.source.clone()
+            }
+        );
+        let gone = w.env.proxy_exe.parent().unwrap().join("nowhere.so");
+        assert!(matches!(
+            install_loader(&w.env, &log, &phoenix, &gone).unwrap(),
+            Outcome::NothingToInject { .. }
+        ));
+        // Electron on Linux is still not touched.
+        assert_eq!(
+            install_loader(&w.env, &log, &w.client(), &w.source).unwrap(),
+            Outcome::Unsupported(Os::Linux)
+        );
+    }
+
+    #[test]
+    fn phoenix_gets_no_copy_and_the_dll_to_inject_is_checked() {
+        let w = World::new(Os::Windows);
+        let log = InstallLog::in_dir(&w.env.data_dir);
+        let root = w._t.path().join("appdata/Local/DiscordPhoenix/app");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut phoenix = w.client();
+        phoenix.channel = Channel::Phoenix;
+        phoenix.root = root.clone();
+        let o = install_loader(&w.env, &log, &phoenix, &w.source).unwrap();
+        assert_eq!(
+            o,
+            Outcome::InjectedAtLaunch {
+                source: w.source.clone()
+            }
+        );
+        assert!(!root.join(DLL_NAME).exists(), "nothing copied");
+        assert!(
+            ensure_loader(&w.env, &w.source).is_empty(),
+            "nothing recorded"
+        );
+        std::fs::remove_file(&w.source).unwrap();
+        let o = install_loader(&w.env, &log, &phoenix, &w.source).unwrap();
+        let Outcome::NothingToInject { beside, installed } = o else {
+            panic!("{o:?}");
+        };
+        assert_eq!(beside, w.source);
+        assert!(installed.ends_with(Path::new(DLL_DIR).join(DLL_NAME)));
+    }
+
+    #[test]
+    fn a_phoenix_choice_recorded_earlier_is_passed_over() {
+        let w = World::new(Os::Windows);
+        InstallLog::in_dir(&w.env.data_dir)
+            .record(Step::LoaderWanted {
+                channel: Channel::Phoenix.name().to_string(),
+                client_dir: w._t.path().join("appdata/Local/DiscordPhoenix/app"),
+            })
+            .unwrap();
+        assert!(ensure_loader(&w.env, &w.source).is_empty());
     }
 }

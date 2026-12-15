@@ -119,27 +119,19 @@ fn detects_every_quest_type_like_the_script() {
             .0,
         Kind::Stream
     );
-    // Exact keys first: PLAY never steals PLAY_ACTIVITY.
+    // Not a game, stream or video quest: ignored.
+    assert_eq!(d(r#"{"PLAY_ACTIVITY":{"target":600}}"#, None), None);
     assert_eq!(
-        d(r#"{"PLAY_ACTIVITY":{"target":600}}"#, None).unwrap().0,
-        Kind::Activity
-    );
-    assert_eq!(
-        d(r#"{"ACHIEVEMENT_IN_ACTIVITY":{"target":1}}"#, None)
-            .unwrap()
-            .0,
-        Kind::Achievement
+        d(r#"{"ACHIEVEMENT_IN_ACTIVITY":{"target":1}}"#, Some("1")),
+        None
     );
     // Fuzzy pass on the long keys.
     assert_eq!(
         d(r#"{"PLAY_ON_DESKTOP_XL":{"target":5}}"#, None),
         Some((Kind::Game, "PLAY_ON_DESKTOP_XL".into(), 5.0))
     );
-    // Unknown key: GAME when the quest has an application, else nothing.
-    assert_eq!(
-        d(r#"{"SOMETHING":{"target":7}}"#, Some("1")),
-        Some((Kind::Game, "SOMETHING".into(), 7.0))
-    );
+    // Unknown key: ignored, even when the quest has an application.
+    assert_eq!(d(r#"{"SOMETHING":{"target":7}}"#, Some("1")), None);
     assert_eq!(d(r#"{"SOMETHING":{"target":7}}"#, None), None);
     assert_eq!(d(r#"[]"#, Some("1")), None);
 }
@@ -480,215 +472,6 @@ fn soft_heartbeat_rotates_the_key_on_404() {
 }
 
 #[test]
-fn activity_quest_heartbeats_on_the_latest_dm() {
-    let (p, st) = plugin();
-    let mut ready = j(r#"{"op":0,"t":"READY","d":{"private_channels":[
-        {"id":"10","type":1,"last_message_id":"100"},{"id":"11","type":1,"last_message_id":"900"}],
-        "guilds":[]}}"#);
-    let mut h = Rec::default().with("autoStart", Val::Bool(false));
-    p.on_event(
-        &mut h,
-        Event::Dispatch {
-            name: "READY",
-            payload: &mut ready,
-            extra: &mut Vec::new(),
-        },
-    );
-    let q = quest("6", r#"{"PLAY_ACTIVITY":{"target":30}}"#, true, "");
-    set_answer(&mut h, "GET", "/quests/@me", &quests_body(&[q]));
-    set_answer(&mut h, "POST", "/quests/6/heartbeat", "{}");
-    command(&p, &mut h, "start", None);
-    let beats = calls(&h, "POST /quests/6/heartbeat");
-    let key = beats[0]
-        .as_ref()
-        .unwrap()
-        .str_at(&["stream_key"])
-        .unwrap()
-        .to_string();
-    assert!(key.starts_with("call:11:"), "{key}");
-    let suffix: u64 = key.rsplit(':').next().unwrap().parse().unwrap();
-    assert!((1000..=9999).contains(&suffix));
-    // No progress in the answer: +20 s per beat.
-    assert_eq!(st.lock().cards["6"].cur, 20.0);
-    fire_last(&p, &mut h, "task");
-    fire_last(&p, &mut h, "traffic");
-    fire_last(&p, &mut h, "traffic");
-    let beats = calls(&h, "POST /quests/6/heartbeat");
-    assert_eq!(
-        beats.last().unwrap().as_ref().unwrap().get("terminal"),
-        Some(&Val::Bool(true))
-    );
-    assert_eq!(st.lock().cards["6"].status, Status::Completed);
-}
-
-#[test]
-fn achievement_with_a_non_numeric_app_fails_cannot_auto_complete() {
-    let (p, st) = plugin();
-    let q = quest("7", r#"{"ACHIEVEMENT_IN_ACTIVITY":{"target":1}}"#, true, "")
-        .replace(r#""id":"555""#, r#""id":"5x5""#);
-    let mut h = Rec::default().answer("GET", "/quests/@me", 200, &quests_body(&[q]));
-    command(&p, &mut h, "start", None);
-    assert!(calls(&h, "POST").is_empty());
-    assert!(calls(&h, "GET /oauth2").is_empty());
-    let s = st.lock();
-    assert_eq!(s.cards["7"].status, Status::Failed);
-    assert!(s.skipped.contains("7"));
-    assert!(
-        h.logs
-            .iter()
-            .any(|l| l.contains("non-numeric appId \"5x5\""))
-    );
-    assert!(h.logs.iter().any(|l| l.contains("Cannot auto-complete")));
-}
-
-#[test]
-fn achievement_bypass_runs_the_discord_says_flow_and_revokes_its_grant() {
-    let (p, st) = plugin();
-    let q = quest("7", r#"{"ACHIEVEMENT_IN_ACTIVITY":{"target":1}}"#, true, "");
-    let authorize = "/oauth2/authorize?response_type=code&client_id=555&scope=identify%20applications.commands%20applications.entitlements";
-    let mut h = Rec::default()
-        .answer("GET", "/quests/@me", 200, &quests_body(&[q]))
-        .answer(
-            "GET",
-            "/oauth2/tokens",
-            200,
-            r#"[{"id":"old","application":{"id":"555"}},{"id":"x","application":{"id":"9"}}]"#,
-        )
-        .answer(
-            "GET",
-            "/applications/public?application_ids=555",
-            200,
-            r#"[{"name":"Quest App"}]"#,
-        )
-        .answer(
-            "POST",
-            authorize,
-            200,
-            r#"{"location":"https://555.discordsays.com/cb?code=CODE1&state=s"}"#,
-        )
-        .answer(
-            "POST",
-            "/applications/555/proxy-tickets",
-            200,
-            r#"{"ticket":"t/1+"}"#,
-        )
-        .answer("DELETE", "/oauth2/tokens/new", 204, "{}")
-        .answer_fetch(
-            "POST",
-            "https://555.discordsays.com/.proxy/acf/authorize",
-            200,
-            r#"{"token":"TOK"}"#,
-        )
-        .answer_fetch(
-            "POST",
-            "https://555.discordsays.com/.proxy/acf/quest/progress",
-            200,
-            "{}",
-        );
-    command(&p, &mut h, "start", None);
-    // No channel: straight to the bypass, which waits 60 s for consent.
-    assert_eq!(calls(&h, "GET /oauth2/tokens").len(), 1);
-    assert!(
-        h.notes.iter().any(|(_, b)| b.contains("Quest App (555)")),
-        "{:?}",
-        h.notes
-    );
-    let wait = last_tag(&h, "task");
-    assert_eq!(
-        h.scheduled.iter().find(|(_, t)| *t == wait).unwrap().0,
-        60_000
-    );
-    assert!(calls(&h, "POST").is_empty());
-    // The grant list now also has the run's grant.
-    set_answer(
-        &mut h,
-        "GET",
-        "/oauth2/tokens",
-        r#"[{"id":"old","application":{"id":"555"}},{"id":"new","application":{"id":"555"}}]"#,
-    );
-    assert_eq!(
-        command(&p, &mut h, "consent", Some("1")),
-        h.t("quest_master-consent-other", &[("id", "555")])
-    );
-    command(&p, &mut h, "consent", Some("555"));
-    let auth = calls(&h, &format!("POST {authorize}"));
-    assert_eq!(
-        auth[0],
-        Some(j(
-            r#"{"permissions":"0","authorize":true,"integration_type":1,
-            "location_context":{"guild_id":"10000","channel_id":"10000","channel_type":10000}}"#
-        ))
-    );
-    assert_eq!(
-        calls(&h, "POST /applications/555/proxy-tickets")[0],
-        Some(j("{}"))
-    );
-    let referrer = "https://555.discordsays.com/?instance_id=example-cl-instance&platform=desktop&discord_proxy_ticket=t%2F1%2B";
-    let (url, headers, body) = &h.fetch_calls[0];
-    assert_eq!(url, "POST https://555.discordsays.com/.proxy/acf/authorize");
-    let hv = |hs: &Vec<(String, String)>, n: &str| {
-        hs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())
-    };
-    assert_eq!(
-        hv(headers, "Content-Type").as_deref(),
-        Some("application/json")
-    );
-    assert_eq!(hv(headers, "X-Auth-Token").as_deref(), Some(""));
-    assert_eq!(hv(headers, "X-Discord-Quest-ID").as_deref(), Some("7"));
-    assert_eq!(hv(headers, "Referer").as_deref(), Some(referrer));
-    assert_eq!(body, &Some(j(r#"{"code":"CODE1"}"#)));
-    let (url, headers, body) = &h.fetch_calls[1];
-    assert_eq!(
-        url,
-        "POST https://555.discordsays.com/.proxy/acf/quest/progress"
-    );
-    assert_eq!(hv(headers, "X-Auth-Token").as_deref(), Some("TOK"));
-    assert_eq!(body, &Some(j(r#"{"progress":1}"#)));
-    // finally: only the grant the run created is revoked.
-    assert_eq!(calls(&h, "DELETE /oauth2/tokens/").len(), 1);
-    assert_eq!(calls(&h, "DELETE /oauth2/tokens/new").len(), 1);
-    assert!(
-        h.logs
-            .iter()
-            .any(|l| l.contains("completed via Discord Says"))
-    );
-    assert_eq!(st.lock().cards["7"].status, Status::Completed);
-}
-
-#[test]
-fn achievement_consent_timeout_or_deny_still_cleans_up_and_fails() {
-    let (p, st) = plugin();
-    let qs = [
-        quest("7", r#"{"ACHIEVEMENT_IN_ACTIVITY":{"target":1}}"#, true, ""),
-        quest("8", r#"{"ACHIEVEMENT_IN_ACTIVITY":{"target":1}}"#, true, ""),
-    ];
-    let mut h = Rec::default()
-        .with("concurrentGames", Val::Int(1))
-        .answer("GET", "/quests/@me", 200, &quests_body(&qs))
-        .answer("GET", "/oauth2/tokens", 200, "[]");
-    command(&p, &mut h, "start", Some("7"));
-    // No answer in 60 s: declined, the grants are checked again, the quest fails.
-    fire_last(&p, &mut h, "task");
-    assert_eq!(calls(&h, "GET /oauth2/tokens").len(), 2);
-    assert!(h.logs.iter().any(|l| l.contains("Consent declined")));
-    assert!(calls(&h, "POST").is_empty());
-    assert_eq!(st.lock().cards["7"].status, Status::Failed);
-    assert_eq!(
-        command(&p, &mut h, "deny", None),
-        h.t("quest_master-consent-none", &[])
-    );
-    // `deny` answers a waiting prompt the same way.
-    command(&p, &mut h, "retry", None);
-    fire_last(&p, &mut h, "open");
-    command(&p, &mut h, "start", Some("8"));
-    assert!(st.lock().consent_wait.is_some());
-    command(&p, &mut h, "deny", None);
-    assert!(st.lock().consent_wait.is_none());
-    assert_eq!(st.lock().cards["8"].status, Status::Failed);
-    assert!(h.fetch_calls.is_empty());
-}
-
-#[test]
 fn a_429_is_retried_after_retry_after_and_the_local_limit_too() {
     let (p, st) = plugin();
     let q = quest("8", r#"{"WATCH_VIDEO":{"target":30}}"#, true, "");
@@ -1002,4 +785,793 @@ fn helpers_match_the_script() {
     }
     assert_eq!(n(900.0), "900");
     assert_eq!(n(1.5), "1.5");
+}
+
+/* ── the windows (ui.rs) ───────────────────────────────────────── */
+
+use phoecord_core::modal::{MAX_PARTS, MAX_ROWS};
+use phoecord_core::{CloseReason, Modal, ModalButton, ModalItem, UiEvent};
+
+fn ui(p: &QuestMaster, h: &mut Rec, event: UiEvent<'_>) {
+    assert_eq!(p.on_event(h, Event::Ui(event)), Verdict::Pass);
+}
+
+fn press(p: &QuestMaster, h: &mut Rec, action: &str) {
+    ui(
+        p,
+        h,
+        UiEvent::ModalAction {
+            modal: ui::WINDOW,
+            action,
+        },
+    );
+}
+
+fn last_window(h: &Rec) -> &Modal {
+    h.modals.iter().rev().find(|m| m.id == ui::WINDOW).unwrap()
+}
+
+/// The `(label, selected)` of a window's `Entry` lines in the body.
+fn entries(m: &Modal) -> Vec<(String, bool)> {
+    m.body
+        .iter()
+        .filter_map(|i| match i {
+            ModalItem::Entry {
+                label, selected, ..
+            } => Some((label.clone(), *selected)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn button_labels(m: &Modal) -> Vec<String> {
+    m.buttons.iter().map(|b| b.label.clone()).collect()
+}
+
+/// A host that draws windows, with a video and a game quest to pick.
+fn picker_host() -> Rec {
+    let qs = [
+        quest("1", r#"{"WATCH_VIDEO":{"target":900}}"#, true, ""),
+        quest("2", r#"{"PLAY_ON_DESKTOP":{"target":900}}"#, true, ""),
+    ];
+    let mut h = Rec::default().answer("GET", "/quests/@me", 200, &quests_body(&qs));
+    h.draws_modals = true;
+    h
+}
+
+fn card(name: &str, kind: Kind, cur: f64, max: f64, status: Status) -> Card {
+    Card {
+        name: name.into(),
+        kind,
+        cur,
+        max,
+        status,
+        claimable: false,
+        claim: ClaimState::None,
+        enroll_required: false,
+        order: 0,
+    }
+}
+
+#[test]
+fn the_window_has_a_title_bar_button_and_a_settings_page() {
+    let (p, _) = plugin();
+    let menu = &p.manifest().menu;
+    assert!(
+        menu.iter()
+            .any(|e| e.id == ui::TITLE_BUTTON && e.menu == MenuKind::TitleBar)
+    );
+    assert!(
+        menu.iter()
+            .any(|e| e.id == ui::PAGE && e.menu == MenuKind::SettingsPage)
+    );
+    for name in [
+        "title_bar_action",
+        "settings_page_action",
+        "modal_action",
+        "modal_closed",
+    ] {
+        assert!(p.wants(&EventKind::Ui { name }), "{name}");
+    }
+    assert!(!p.wants(&EventKind::Ui {
+        name: "modal_field"
+    }));
+}
+
+#[test]
+fn the_title_bar_button_opens_the_picker_with_every_quest_checked() {
+    let (p, st) = plugin();
+    let mut h = picker_host();
+    ui(
+        &p,
+        &mut h,
+        UiEvent::TitleBarAction {
+            entry: ui::TITLE_BUTTON,
+            channel_id: None,
+        },
+    );
+    assert_eq!(st.lock().phase, Phase::Picker);
+    // Each hop is said once for the live checks: the click came, the window left the plugin.
+    let said = |h: &Rec, key: &str| h.logs.iter().filter(|l| l.contains(key)).count();
+    assert_eq!(said(&h, "window was asked for (title_bar)"), 1);
+    assert_eq!(said(&h, "window went to the client"), 1);
+    // Loading first (before the quest list is asked for), then the picker, neither held back by
+    // the redraw throttle.
+    assert_eq!(h.modals.len(), 2, "{:?}", h.modals.len());
+    let m = last_window(&h);
+    assert_eq!(m.title, "QuestMaster v2.0.0");
+    assert_eq!(m.check(), Ok(()));
+    assert_eq!(
+        entries(m),
+        vec![
+            ("✓ Quest 1 · Video · 700 Orbs".to_string(), true),
+            ("✓ Quest 2 · Game · 700 Orbs".to_string(), true),
+        ]
+    );
+    assert_eq!(
+        button_labels(m),
+        ["START (2)", "Deselect all", "Close"].map(String::from)
+    );
+    // Two types: the filter is in the side pane, then the run's options from the settings.
+    let side: Vec<String> = m
+        .side
+        .iter()
+        .filter_map(|i| match i {
+            ModalItem::Entry { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        side,
+        [
+            "All (2)",
+            "Video (1)",
+            "Game (1)",
+            "✓ Enroll in new quests",
+            "Claim rewards",
+            "Random delays",
+            "Game quests at once: 1",
+            "Video quests at once: 3",
+            "Hide the faked game",
+        ]
+        .map(String::from)
+    );
+    // The settings page opens the same window, drawn again since it may have been closed.
+    let drawn = h.modals.len();
+    ui(&p, &mut h, UiEvent::SettingsPageAction { entry: ui::PAGE });
+    assert_eq!(h.modals.len(), drawn + 1, "reopened after a fresh open");
+    assert_eq!(calls(&h, "GET /quests/@me").len(), 1, "not loaded twice");
+}
+
+#[test]
+fn the_picker_toggles_filters_and_starts_only_the_checked_quests_it_shows() {
+    let (p, st) = plugin();
+    let mut h = picker_host();
+    ui(
+        &p,
+        &mut h,
+        UiEvent::TitleBarAction {
+            entry: ui::TITLE_BUTTON,
+            channel_id: None,
+        },
+    );
+    press(&p, &mut h, "pick:1");
+    let m = last_window(&h);
+    assert_eq!(
+        entries(m)[0],
+        ("Quest 1 · Video · 700 Orbs".to_string(), false)
+    );
+    assert_eq!(m.buttons[0].label, "START (1)");
+    assert_eq!(m.buttons[1].label, "Select all");
+    // A quest id the picker does not have is not added.
+    press(&p, &mut h, "pick:99");
+    assert!(!st.lock().ui.picks.contains("99"));
+    // The video filter shows only quest 1, unchecked: START (0) does nothing.
+    press(&p, &mut h, "filter:video");
+    let m = last_window(&h);
+    assert_eq!(entries(m).len(), 1);
+    assert!(m.body.iter().any(|i| matches!(i,
+        ModalItem::Muted(t) if t == "Select at least one quest to start.")));
+    press(&p, &mut h, "start");
+    assert_eq!(st.lock().phase, Phase::Picker);
+    // Select all checks what the filter shows; back to All; the game quest alone is started.
+    press(&p, &mut h, "all");
+    assert!(st.lock().ui.picks.contains("1"));
+    press(&p, &mut h, "pick:1");
+    press(&p, &mut h, "filter:all");
+    press(&p, &mut h, "opt:claim");
+    press(&p, &mut h, "opt:games");
+    press(&p, &mut h, "opt:videos");
+    press(&p, &mut h, "opt:hide");
+    assert!(entries_side(last_window(&h)).contains(&"Game quests at once: 2".to_string()));
+    press(&p, &mut h, "start");
+    let s = st.lock();
+    assert_eq!(
+        (s.games_at_once, s.videos_at_once, s.hide_activity),
+        (2, 4, true)
+    );
+    assert_eq!(s.phase, Phase::Running);
+    assert_eq!(s.selected, BTreeSet::from(["2".to_string()]));
+    assert!(s.auto_claim, "the picker's option applies to the run");
+    drop(s);
+    // The window is the dashboard now: one task line for the game.
+    let m = last_window(&h);
+    let flags: Vec<&ModalItem> = m.body.iter().filter(|i| i.is_row()).collect();
+    assert_eq!(flags.len(), 1);
+    assert!(matches!(flags[0], ModalItem::Flag { label, .. } if label.ends_with("· Quest 2")));
+    assert!(button_labels(m).contains(&"STOP".to_string()));
+}
+
+#[test]
+fn dashboard_lines_put_status_first_then_progress() {
+    let (_, st) = plugin();
+    let h = Rec::default();
+    let mut s = st.lock();
+    s.phase = Phase::Running;
+    s.loop_n = 3;
+    s.cards.insert(
+        "a".into(),
+        card("Vid", Kind::Video, 405.0, 900.0, Status::Running),
+    );
+    s.cards.insert(
+        "b".into(),
+        card("Act", Kind::Activity, 30.0, 60.0, Status::Running),
+    );
+    let mut claim = card("Done", Kind::Game, 900.0, 900.0, Status::Completed);
+    claim.claimable = true;
+    s.cards.insert("c".into(), claim);
+    let mut captcha = card("Cap", Kind::Stream, 900.0, 900.0, Status::Completed);
+    captcha.claimable = true;
+    captcha.claim = ClaimState::Failed;
+    s.cards.insert("d".into(), captcha);
+    let mut enroll = card("New", Kind::Video, 0.0, 900.0, Status::Pending);
+    enroll.enroll_required = true;
+    s.cards.insert("e".into(), enroll);
+    s.cards.insert(
+        "f".into(),
+        card("Ach", Kind::Achievement, 0.0, 1.0, Status::Queue),
+    );
+    let m = ui::window(&s, &h);
+    assert_eq!(m.check(), Ok(()));
+    assert_eq!(m.body[0], ModalItem::Muted("Running · loop #3".into()));
+    let lines: Vec<(String, Option<bool>, String)> = m
+        .body
+        .iter()
+        .filter_map(|i| match i {
+            ModalItem::Flag {
+                label, state, note, ..
+            } => Some((label.clone(), *state, note.clone().unwrap())),
+            _ => None,
+        })
+        .collect();
+    let line = |name: &str| lines.iter().find(|l| l.0.ends_with(name)).unwrap().clone();
+    assert_eq!(
+        line("Vid"),
+        (
+            "Running · Vid".into(),
+            None,
+            "Video · 45% · 6/15 min".into()
+        )
+    );
+    assert_eq!(line("Act").2, "Activity · 50% · 30/60 s");
+    assert_eq!(
+        line("Done"),
+        (
+            "Done, reward to claim · Done".into(),
+            Some(true),
+            "Game · 100% · 15/15 min".into()
+        )
+    );
+    assert_eq!(
+        line("Cap").2,
+        "Stream · 100% · 15/15 min · check Discord for a captcha"
+    );
+    assert_eq!(line("New").0, "Action required · New");
+    assert_eq!(line("Ach").2, "Achievement · 0% · 0/1");
+    // Running first by progress, done last.
+    assert!(lines[0].0.ends_with("Act") && lines[1].0.ends_with("Vid"));
+    // The claim line follows its task; the two "action required" kinds are alerts.
+    assert!(entries(&m).contains(&("Claim reward: Done".to_string(), false)));
+    let alerts: Vec<&ModalItem> = m
+        .body
+        .iter()
+        .filter(|i| matches!(i, ModalItem::Alert(_)))
+        .collect();
+    assert_eq!(alerts.len(), 2);
+    assert!(matches!(alerts[0], ModalItem::Alert(t) if t.ends_with("\"New\"")));
+    assert_eq!(m.buttons[0].label, "CLAIM ALL (1)");
+    assert_eq!(ui::claimable(&s), vec!["c".to_string()]);
+    // Nothing to claim: no CLAIM ALL.
+    s.cards.remove("c");
+    let m = ui::window(&s, &h);
+    assert!(!button_labels(&m).iter().any(|b| b.starts_with("CLAIM")));
+    assert_eq!(
+        button_labels(&m),
+        ["RETRY", "STOP", "Close"].map(String::from)
+    );
+}
+
+#[test]
+fn empty_states_say_why_and_offer_retry() {
+    let (_, st) = plugin();
+    let h = Rec::default();
+    let mut s = st.lock();
+    let body_text = |m: &Modal| {
+        m.body
+            .iter()
+            .find_map(|i| match i {
+                ModalItem::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let m = ui::window(&s, &h);
+    assert!(body_text(&m).starts_with("QuestMaster is not running"));
+    assert_eq!(button_labels(&m), ["RETRY", "Close"].map(String::from));
+    s.phase = Phase::Finished;
+    assert!(body_text(&ui::window(&s, &h)).starts_with("All available quests"));
+    s.selected.insert("1".into());
+    assert!(body_text(&ui::window(&s, &h)).starts_with("Cycle finished"));
+    s.skipped.insert("1".into());
+    let m = ui::window(&s, &h);
+    assert!(body_text(&m).starts_with("Quests failed"));
+    assert_eq!(
+        button_labels(&m),
+        ["RETRY", "STOP", "Close"].map(String::from)
+    );
+    // A reward still to claim keeps the task list.
+    let mut c = card("Done", Kind::Video, 30.0, 30.0, Status::Completed);
+    c.claimable = true;
+    s.cards.insert("1".into(), c);
+    let m = ui::window(&s, &h);
+    assert_eq!(
+        m.body[0],
+        ModalItem::Muted("Cycle finished · loop #0".into())
+    );
+    assert!(button_labels(&m).contains(&"CLAIM ALL (1)".to_string()));
+}
+
+#[test]
+fn a_huge_state_stays_inside_the_modal_limits() {
+    let (_, st) = plugin();
+    let h = Rec::default();
+    let mut s = st.lock();
+    s.phase = Phase::Running;
+    let long = "Quest with a very long name ".repeat(40);
+    for i in 0..400 {
+        let mut c = card(&long, Kind::Video, 10.0, 900.0, Status::Running);
+        c.claimable = i % 2 == 0;
+        c.enroll_required = i % 3 == 0;
+        c.claim = if i % 5 == 0 {
+            ClaimState::Failed
+        } else {
+            ClaimState::None
+        };
+        s.cards.insert(format!("{i:04}"), c);
+    }
+    for i in 0..500 {
+        s.ui.note(&format!("{i} {}", "x".repeat(2000)));
+    }
+    assert_eq!(s.ui.log.len(), ui::LOG_LINES);
+    let m = ui::window(&s, &h);
+    assert_eq!(m.check(), Ok(()));
+    let rows = m.body.iter().filter(|i| i.is_row()).count();
+    assert!(rows <= MAX_ROWS && m.body.len() - rows <= MAX_PARTS);
+    assert!(m.side.len() <= MAX_PARTS);
+    assert!(matches!(m.body.last(), Some(ModalItem::Muted(t)) if t.contains("more tasks")));
+    // The newest log line is first.
+    assert!(matches!(&m.side[0], ModalItem::Muted(t) if t.starts_with("499 ")));
+    // Names end in an ellipsis after a whole word.
+    let ModalItem::Flag { label, .. } = m.body.iter().find(|i| i.is_row()).unwrap() else {
+        panic!("no task line")
+    };
+    let shown = label
+        .split_once(" · ")
+        .and_then(|(_, name)| name.strip_suffix('…'))
+        .unwrap();
+    assert!(long.starts_with(&format!("{shown} ")), "{label}");
+}
+
+#[test]
+fn clip_keeps_one_line_and_cuts_at_a_word() {
+    assert_eq!(ui::clip("a\n b\t c", 20), "a b c");
+    assert_eq!(ui::clip("hello wonderful world", 18), "hello wonderful…");
+    // No space in the second half: cut mid-word rather than lose most of the text.
+    assert_eq!(ui::clip("hello wonderful world", 12), "hello wonde…");
+    assert_eq!(ui::clip("abcdefghij", 5), "abcd…");
+    assert_eq!(ui::clip("Привет мир", 10), "Привет мир");
+}
+
+#[test]
+fn redraws_are_throttled_and_a_timer_catches_the_last_change() {
+    use ui::{REFRESH_MS, Redraw, redraw};
+    assert_eq!(redraw(false, true, 0, None, false), Redraw::Skip);
+    assert_eq!(redraw(true, false, 5, None, false), Redraw::Now);
+    assert_eq!(
+        redraw(true, false, 1000, Some(500), false),
+        Redraw::Later(REFRESH_MS - 500)
+    );
+    assert_eq!(redraw(true, false, 1000, Some(500), true), Redraw::Skip);
+    assert_eq!(redraw(true, true, 1000, Some(999), true), Redraw::Now);
+    assert_eq!(
+        redraw(true, false, 500 + REFRESH_MS, Some(500), true),
+        Redraw::Now
+    );
+}
+
+#[test]
+fn the_open_window_follows_the_engine_and_stays_closed_once_closed() {
+    let (p, st) = plugin();
+    let q = quest("1", r#"{"WATCH_VIDEO":{"target":30}}"#, true, "");
+    let mut h = Rec::default()
+        .answer("GET", "/quests/@me", 200, &quests_body(&[q]))
+        .answer(
+            "POST",
+            "/quests/1/video-progress",
+            200,
+            r#"{"progress":{"WATCH_VIDEO":{"value":7}},"completed_at":null}"#,
+        );
+    h.draws_modals = true;
+    // `/phoecord quests open` opens it too.
+    assert_eq!(
+        command(&p, &mut h, "open", None),
+        h.t("quest_master-opening", &[])
+    );
+    assert_eq!(st.lock().phase, Phase::Picker);
+    press(&p, &mut h, "start");
+    let drawn = h.modals.len();
+    // A change within the throttle: a timer, no draw; a second change, no second timer.
+    st.lock().cards.get_mut("1").unwrap().cur = 14.0;
+    fire(&p, &mut h, "nothing");
+    assert_eq!(h.modals.len(), drawn);
+    let timers = |h: &Rec| {
+        h.scheduled
+            .iter()
+            .filter(|(_, t)| t == ui::TIMER_TAG)
+            .count()
+    };
+    assert_eq!(timers(&h), 1);
+    st.lock().cards.get_mut("1").unwrap().cur = 15.0;
+    fire(&p, &mut h, "nothing");
+    assert_eq!(timers(&h), 1);
+    // The timer, past the throttle: drawn with the latest progress.
+    st.lock().clock = Some(NOW + ui::REFRESH_MS);
+    fire(&p, &mut h, ui::TIMER_TAG);
+    assert_eq!(h.modals.len(), drawn + 1);
+    let flag = last_window(&h)
+        .body
+        .iter()
+        .find(|i| i.is_row())
+        .unwrap()
+        .clone();
+    assert!(matches!(flag, ModalItem::Flag { note: Some(n), .. } if n == "Video · 50% · 15/30 s"));
+    // Our own redraw replacing it is not a close.
+    ui(
+        &p,
+        &mut h,
+        UiEvent::ModalClosed {
+            modal: ui::WINDOW,
+            reason: CloseReason::Replaced,
+        },
+    );
+    assert!(st.lock().ui.open);
+    // The user closes it: no more draws, whatever changes.
+    ui(
+        &p,
+        &mut h,
+        UiEvent::ModalClosed {
+            modal: ui::WINDOW,
+            reason: CloseReason::Escape,
+        },
+    );
+    let drawn = h.modals.len();
+    st.lock().cards.get_mut("1").unwrap().cur = 20.0;
+    st.lock().clock = Some(NOW + 10 * ui::REFRESH_MS);
+    fire(&p, &mut h, "nothing");
+    assert_eq!(h.modals.len(), drawn);
+    // STOP from the window stops the engine and closes it.
+    ui(
+        &p,
+        &mut h,
+        UiEvent::TitleBarAction {
+            entry: ui::TITLE_BUTTON,
+            channel_id: None,
+        },
+    );
+    assert_eq!(h.modals.len(), drawn + 1);
+    press(&p, &mut h, "stop");
+    assert_eq!(st.lock().phase, Phase::Idle);
+    assert!(!st.lock().ui.open);
+}
+
+#[test]
+fn a_host_without_windows_keeps_the_commands_and_the_log() {
+    let (p, st) = plugin();
+    let q = quest("30", r#"{"WATCH_VIDEO":{"target":30}}"#, true, "");
+    let mut h = Rec::default().answer("GET", "/quests/@me", 200, &quests_body(&[q]));
+    ui(
+        &p,
+        &mut h,
+        UiEvent::TitleBarAction {
+            entry: ui::TITLE_BUTTON,
+            channel_id: None,
+        },
+    );
+    let s = st.lock();
+    assert_eq!(s.phase, Phase::Picker);
+    assert!(!s.ui.open);
+    assert!(h.modals.is_empty() && h.scheduled.is_empty());
+    assert!(h.logs.iter().any(|l| l.contains("quests ready")));
+}
+
+#[test]
+fn claim_lines_and_claim_all_take_the_claim_command_path() {
+    let (p, st) = plugin();
+    let mut h = Rec::default().answer("POST", "/quests/1/claim-reward", 200, "{}");
+    h.draws_modals = true;
+    {
+        let mut s = st.lock();
+        s.phase = Phase::Finished;
+        s.running = true;
+        for id in ["1", "2", "3"] {
+            let mut c = card(id, Kind::Video, 30.0, 30.0, Status::Completed);
+            c.claimable = true;
+            s.cards.insert(id.into(), c);
+        }
+        s.ui.open = true;
+    }
+    press(&p, &mut h, "claim:1");
+    assert_eq!(calls(&h, "POST /quests/1/claim-reward").len(), 1);
+    assert_eq!(st.lock().cards["1"].status, Status::Claimed);
+    // A second click on a claimed task does nothing.
+    press(&p, &mut h, "claim:1");
+    assert_eq!(calls(&h, "POST /quests/1/claim-reward").len(), 1);
+    // CLAIM ALL: the first now, the next 1.5 s later.
+    press(&p, &mut h, "claim_all");
+    assert_eq!(calls(&h, "POST /quests/2/claim-reward").len(), 1);
+    assert_eq!(st.lock().cards["3"].claim, ClaimState::Waiting);
+    let tag = last_tag(&h, "claim");
+    assert_eq!(h.scheduled.iter().find(|(_, t)| *t == tag).unwrap().0, 1500);
+    fire(&p, &mut h, &tag);
+    assert_eq!(calls(&h, "POST /quests/3/claim-reward").len(), 1);
+}
+
+#[test]
+fn consent_buttons_and_closing_map_to_yes_always_and_no() {
+    assert_eq!(ui::consent_choice("yes"), Some((true, false)));
+    assert_eq!(ui::consent_choice("always"), Some((true, true)));
+    assert_eq!(ui::consent_choice("no"), Some((false, false)));
+    assert_eq!(ui::consent_choice("close"), None);
+    assert_eq!(
+        ui::consent_closed(CloseReason::Escape),
+        Some((false, false))
+    );
+    assert_eq!(
+        ui::consent_closed(CloseReason::Outside),
+        Some((false, false))
+    );
+    assert_eq!(ui::consent_closed(CloseReason::Button), None);
+    assert_eq!(ui::consent_closed(CloseReason::Replaced), None);
+}
+
+#[test]
+fn autostart_opens_the_picker_window_where_the_host_draws_windows() {
+    let (p, st) = plugin();
+    let mut h = picker_host();
+    let mut ready = j(r#"{"op":0,"t":"READY","d":{}}"#);
+    p.on_event(
+        &mut h,
+        Event::Dispatch {
+            name: "READY",
+            payload: &mut ready,
+            extra: &mut Vec::new(),
+        },
+    );
+    assert_eq!(st.lock().phase, Phase::Picker);
+    assert_eq!(entries(last_window(&h)).len(), 2);
+    // autoStart off: nothing opens.
+    let (p, st) = plugin();
+    let mut h = picker_host().with("autoStart", Val::Bool(false));
+    p.on_event(
+        &mut h,
+        Event::Dispatch {
+            name: "READY",
+            payload: &mut ready,
+            extra: &mut Vec::new(),
+        },
+    );
+    assert_eq!(st.lock().phase, Phase::Idle);
+    assert!(h.modals.is_empty());
+}
+
+#[test]
+fn retry_shows_loading_until_the_picker_is_back() {
+    let (p, st) = plugin();
+    let mut h = picker_host();
+    ui(
+        &p,
+        &mut h,
+        UiEvent::TitleBarAction {
+            entry: ui::TITLE_BUTTON,
+            channel_id: None,
+        },
+    );
+    press(&p, &mut h, "retry");
+    assert_eq!(st.lock().phase, Phase::Idle);
+    assert_eq!(
+        last_window(&h).body[0],
+        ModalItem::Muted("Loading quests…".into())
+    );
+    st.lock().clock = Some(NOW + 2000);
+    fire_last(&p, &mut h, "open");
+    assert_eq!(st.lock().phase, Phase::Picker);
+    assert_eq!(entries(last_window(&h)).len(), 2);
+}
+
+#[test]
+fn a_window_larger_than_the_loader_pipe_is_cut_to_fit_keeping_title_and_buttons() {
+    let long = "x".repeat(3_900);
+    let mut m = Modal::new(ui::WINDOW, "QuestMaster").button(ModalButton::new("close", "Close"));
+    for i in 0..30 {
+        m = m.with_side(ModalItem::Muted(format!("{i} {long}")));
+    }
+    for i in 0..200 {
+        m = m.with(ModalItem::Entry {
+            action: format!("pick:{i}"),
+            label: long[..300].to_string(),
+            color: None,
+            icon: None,
+            selected: true,
+        });
+    }
+    assert!(ui::window_bytes(&m) > ui::WINDOW_BUDGET);
+    let fitted = ui::fit(m.clone());
+    assert!(ui::window_bytes(&fitted) <= ui::WINDOW_BUDGET);
+    assert_eq!(fitted.title, m.title);
+    assert_eq!(fitted.buttons, m.buttons);
+    // The oldest log lines (the last ones, drawn newest first) go before any body line.
+    assert!(fitted.side.len() < m.side.len());
+    assert!(
+        fitted
+            .side
+            .iter()
+            .all(|i| m.side[..fitted.side.len()].contains(i))
+    );
+    // A window that already fits is left as it is.
+    let small = Modal::new(ui::WINDOW, "QuestMaster").with(ModalItem::Text("hi".into()));
+    assert_eq!(ui::fit(small.clone()), small);
+}
+
+#[test]
+fn a_window_the_host_refuses_is_logged_and_notified_not_dropped_silently() {
+    let (p, _) = plugin();
+    // A host that draws no windows (`draws_modals` is off by default).
+    let mut h = Rec::default();
+    ui(
+        &p,
+        &mut h,
+        UiEvent::TitleBarAction {
+            entry: ui::TITLE_BUTTON,
+            channel_id: None,
+        },
+    );
+    assert!(h.modals.is_empty());
+    assert!(
+        h.logs.iter().any(|l| l.contains("no modals on this host")),
+        "{:?}",
+        h.logs
+    );
+    assert!(
+        h.notes
+            .iter()
+            .any(|(_, body)| body.contains("no modals on this host"))
+    );
+}
+
+#[test]
+fn lane_limits_are_cut_to_the_owners_caps() {
+    let limit = |key: &str, default: f64, v: Option<Val>, max: usize| {
+        let mut h = Rec::default();
+        if let Some(v) = v {
+            h = h.with(key, v);
+        }
+        lane_limit(&h, key, default, max)
+    };
+    assert_eq!(limit("concurrentGames", 1.0, None, MAX_GAMES), 1);
+    assert_eq!(limit("concurrentVideos", 3.0, None, MAX_VIDEOS), 3);
+    assert_eq!(
+        limit("concurrentGames", 1.0, Some(Val::Int(99)), MAX_GAMES),
+        4
+    );
+    assert_eq!(
+        limit("concurrentVideos", 3.0, Some(Val::Int(99)), MAX_VIDEOS),
+        8
+    );
+    assert_eq!(
+        limit("concurrentGames", 1.0, Some(Val::Int(-5)), MAX_GAMES),
+        1
+    );
+    assert_eq!(
+        limit("concurrentGames", 1.0, Some(Val::Int(3)), MAX_GAMES),
+        3
+    );
+    assert_eq!(
+        limit(
+            "concurrentVideos",
+            3.0,
+            Some(Val::Str("1e9".into())),
+            MAX_VIDEOS
+        ),
+        8
+    );
+}
+
+#[test]
+fn the_settings_declare_the_same_caps() {
+    let specs = crate::settings::specs("quest_master");
+    for (key, max) in [
+        ("concurrentGames", MAX_GAMES),
+        ("concurrentVideos", MAX_VIDEOS),
+    ] {
+        let s = specs.iter().find(|s| s.key == key).unwrap();
+        assert_eq!((s.min, s.max), (Some(1.0), Some(max as f64)), "{key}");
+        assert_eq!(s.clamped(&Val::Int(99)), Val::Int(max as i64));
+    }
+}
+
+/// An achievement ("Launch Quest") quest as Discord sends it: an application, a numeric target.
+fn achievement_quest(id: &str) -> String {
+    quest(
+        id,
+        r#"{"ACHIEVEMENT_IN_ACTIVITY":{"event_name":"ACHIEVEMENT_IN_ACTIVITY","target":1}}"#,
+        false,
+        "",
+    )
+}
+
+#[test]
+fn only_game_stream_and_video_quests_are_listed_counted_and_started() {
+    let (p, st) = plugin();
+    let body = quests_body(&[
+        achievement_quest("1"),
+        achievement_quest("2"),
+        quest("3", r#"{"WATCH_VIDEO_ON_MOBILE":{"target":60}}"#, true, ""),
+        quest("4", r#"{"PLAY_ON_DESKTOP":{"target":900}}"#, true, ""),
+        quest("5", r#"{"PLAY_ACTIVITY":{"target":600}}"#, true, ""),
+        quest("6", r#"{"SOMETHING_NEW":{"target":9}}"#, true, ""),
+    ]);
+    let mut h = Rec::default().answer("GET", "/quests/@me", 200, &body);
+    let list = command(&p, &mut h, "list", None);
+    let ids: Vec<String> = st
+        .lock()
+        .picker_items()
+        .iter()
+        .map(|i| i.0.clone())
+        .collect();
+    assert_eq!(ids, ["3", "4"], "{list}");
+    assert!(
+        !list.contains("Quest 1") && !list.contains("Quest 5"),
+        "{list}"
+    );
+}
+
+#[test]
+fn start_never_touches_an_achievement_quest() {
+    let (p, st) = plugin();
+    let body = quests_body(&[achievement_quest("1"), achievement_quest("2")]);
+    let mut h = Rec::default().answer("GET", "/quests/@me", 200, &body);
+    command(&p, &mut h, "start", None);
+    command(&p, &mut h, "start", Some("1"));
+    assert!(st.lock().cards.is_empty());
+    assert!(calls(&h, "POST /quests/").is_empty(), "{:?}", h.rest_calls);
+}
+
+fn entries_side(m: &Modal) -> Vec<String> {
+    m.side
+        .iter()
+        .filter_map(|i| match i {
+            ModalItem::Entry { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect()
 }

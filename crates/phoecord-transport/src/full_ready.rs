@@ -9,6 +9,38 @@
 
 use phoecord_core::Val;
 
+/// The ids of the servers `d.client_state.guild_versions` of an `IDENTIFY` (op 2) names: the
+/// servers the client holds in its cache, so the ones `READY` is expected to carry.
+pub fn cached_guilds(payload: &Val) -> Vec<u64> {
+    if payload.get("op").and_then(Val::as_i64) != Some(2) {
+        return Vec::new();
+    }
+    match payload.at(&["d", "client_state", "guild_versions"]) {
+        Some(Val::Map(m)) => m
+            .iter()
+            .filter_map(|(k, _)| match k {
+                Val::Str(s) | Val::Atom(s) => s.parse().ok(),
+                other => other.snowflake(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The ids of the servers a `READY` payload's `d` carries (`guilds`), and of the ones it names
+/// unavailable (`unavailable_guilds`).
+pub fn ready_guilds(d: &Val) -> (Vec<u64>, Vec<u64>) {
+    let ids = |key| -> Vec<u64> {
+        d.get(key)
+            .map(Val::as_list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|g| g.id_at(&["id"]).or_else(|| g.snowflake()))
+            .collect()
+    };
+    (ids("guilds"), ids("unavailable_guilds"))
+}
+
 /// Empties `d.client_state.guild_versions` of an `IDENTIFY` (op 2) so the gateway answers with a
 /// full `READY`. Returns how many cached guild versions were dropped, `None` when `payload` is not
 /// an `IDENTIFY` or names none (nothing changed then).
@@ -26,6 +58,33 @@ pub fn ask_full_ready(payload: &mut Val) -> Option<usize> {
     };
     *versions = Val::map();
     Some(n)
+}
+
+/// Sets `d.client_state.private_channels_version` of an `IDENTIFY` to "none cached" the same way,
+/// so `READY` carries every DM channel: PinDMs finds a user's DM among them, since the user menu
+/// of Phoenix 0.1.0.2498 gives no channel. Whether it changed.
+pub fn ask_private_channels(payload: &mut Val) -> bool {
+    if payload.get("op").and_then(Val::as_i64) != Some(2) {
+        return false;
+    }
+    let Some(version) = payload
+        .get_mut("d")
+        .and_then(|d| d.get_mut("client_state"))
+        .and_then(|s| s.get_mut("private_channels_version"))
+    else {
+        return false;
+    };
+    // The field keeps the type the client sent.
+    let none = match version.as_str() {
+        Some(_) => serde_json::json!("0"),
+        None => serde_json::json!(0),
+    };
+    let none = Val::from_json(none);
+    if *version == none {
+        return false;
+    }
+    *version = none;
+    true
 }
 
 /// For a `READY` payload's `d`: how many guilds arrived partial, out of how many.
@@ -46,6 +105,19 @@ mod tests {
 
     fn j(s: &str) -> Val {
         Val::from_json(serde_json::from_str(s).unwrap())
+    }
+
+    #[test]
+    fn an_identify_with_cached_dms_asks_for_them() {
+        let mut p = j(r#"{"op":2,"d":{"client_state":{"private_channels_version":"12"}}}"#);
+        assert!(ask_private_channels(&mut p));
+        assert_eq!(
+            p.str_at(&["d", "client_state", "private_channels_version"]),
+            Some("0")
+        );
+        assert!(!ask_private_channels(&mut p), "already none");
+        let mut n = j(r#"{"op":2,"d":{"client_state":{"private_channels_version":12}}}"#);
+        assert!(ask_private_channels(&mut n));
     }
 
     #[test]
@@ -81,6 +153,15 @@ mod tests {
             assert_eq!(ask_full_ready(&mut p), None, "{s}");
             assert_eq!(p, before, "{s}");
         }
+    }
+
+    #[test]
+    fn the_cached_and_the_delivered_servers_are_listed() {
+        let p = j(r#"{"op":2,"d":{"client_state":{"guild_versions":{"1":5,"2":9}}}}"#);
+        assert_eq!(cached_guilds(&p), vec![1, 2]);
+        assert!(cached_guilds(&j(r#"{"op":1,"d":null}"#)).is_empty());
+        let d = j(r#"{"guilds":[{"id":"1"},{"id":"3"}],"unavailable_guilds":["4"]}"#);
+        assert_eq!(ready_guilds(&d), (vec![1, 3], vec![4]));
     }
 
     #[test]

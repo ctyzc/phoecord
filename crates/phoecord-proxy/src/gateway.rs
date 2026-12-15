@@ -4,6 +4,7 @@
 use crate::Proxy;
 use crate::codec::{Codec, Compression, Deflater, Encoding, Inflater};
 use crate::rest::{Body, empty};
+use crate::timing;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
@@ -14,6 +15,7 @@ use phoecord_core::Val;
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -132,6 +134,14 @@ where
     Ok(())
 }
 
+/// Time since `at`, and move `at` to now.
+fn lap(at: &mut Instant) -> Duration {
+    let now = Instant::now();
+    let d = now - *at;
+    *at = now;
+    d
+}
+
 /// Turn a payload into a websocket message the way this connection expects it.
 fn frame(codec: Codec, deflater: Option<&mut Deflater>, plain: Vec<u8>) -> Result<Message> {
     if let (Some(d), true) = (deflater, codec.compression != Compression::None) {
@@ -173,6 +183,9 @@ where
     // The newest presence update the client sent, and which plugins were on when it went out:
     // when the set changes (config reload) it is replayed through the chain, so a switch applies at once.
     let mut last_presence: Option<Val> = None;
+    // The account of this connection (its IDENTIFY token, then its READY): the client may hold
+    // several accounts, each with its own connection through this proxy.
+    let mut session: Option<u64> = None;
     let mut active = app.chain.enabled_ids();
     // Payloads plugins queue outside a gateway frame (REST events, timers) arrive here while this
     // connection is the newest one; `_live` unregisters it when the bridge ends.
@@ -189,21 +202,37 @@ where
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
                 };
+                let mut t = timing::Dispatch::default();
+                let mut at = Instant::now();
                 let Some(plain) = inflater.push(&data)? else { continue };
+                t.inflate = lap(&mut at);
                 let mut sends = Vec::new();
+                let mut name = None;
+                let size = plain.len();
                 let out: Vec<Vec<u8>> = match codec.decode(&plain) {
                     Ok(v) => {
+                        t.decode = lap(&mut at);
+                        name = v.str_at(&["t"]).map(str::to_string);
                         app.stats.decoded.fetch_add(1, Ordering::Relaxed);
                         app.record(codec, &v);
-                        let d = app.on_dispatch(v);
+                        if name.as_deref() == Some("READY") {
+                            session = v.id_at(&["d", "user", "id"]).or(session);
+                        }
+                        let d = app.on_dispatch_as(session, v);
+                        if name.as_deref() == Some("READY") && !app.engine.missing_guilds().is_empty() {
+                            app.complete_missing_guilds();
+                        }
+                        t.chain = lap(&mut at);
                         sends = d.sends;
-                        if d.drop {
+                        let out = if d.drop {
                             Vec::new()
                         } else if !d.changed && d.extra.is_empty() && !app.force_decode {
                             vec![plain]
                         } else {
                             std::iter::once(d.payload).chain(d.extra).map(|p| codec.encode(&p)).collect()
-                        }
+                        };
+                        t.encode = lap(&mut at);
+                        out
                     }
                     Err(e) => {
                         app.stats.undecodable.fetch_add(1, Ordering::Relaxed);
@@ -212,7 +241,13 @@ where
                     }
                 };
                 for p in out {
-                    c_tx.send(frame(codec, Some(&mut deflater), p)?).await?;
+                    let f = frame(codec, Some(&mut deflater), p)?;
+                    t.encode += lap(&mut at);
+                    c_tx.send(f).await?;
+                    t.write += lap(&mut at);
+                }
+                if let Some(name) = name {
+                    timing::dispatch(&name, size, &t);
                 }
                 for v in app.chain_queued(sends) {
                     u_tx.send(frame(send_codec, None, send_codec.encode(&v))?).await?;
@@ -233,7 +268,8 @@ where
                         if v.get("op").and_then(Val::as_i64) == Some(3) {
                             last_presence = Some(v.clone());
                         }
-                        let r = app.on_send(&mut v);
+                        session = phoecord_transport::identify_account(&v).or(session);
+                        let r = app.on_send_as(session, &mut v);
                         sends = r.sends;
                         if r.drop {
                             None
@@ -268,7 +304,7 @@ where
                 if now != active {
                     active = now;
                     if let Some(mut p) = last_presence.clone() {
-                        let r = app.on_send(&mut p);
+                        let r = app.on_send_as(session, &mut p);
                         if !r.drop {
                             u_tx.send(frame(send_codec, None, send_codec.encode(&p))?).await?;
                             tracing::info!("status re-sent (plugins changed)");

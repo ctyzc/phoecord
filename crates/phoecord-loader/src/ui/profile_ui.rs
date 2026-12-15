@@ -4,9 +4,6 @@
 //!
 //! * PlatformIndicators: a pill per platform, its status as a coloured dot (online green, idle
 //!   yellow, do not disturb red), as Vencord's indicators;
-//! * PermissionsViewer: the owner badge and a chip per permission, Administrator in red; past
-//!   [`PERMISSIONS_SHOWN`] the rest behind "+N more"; then Vencord's roles button (2.4.16), which
-//!   opens the plugin's user window;
 //! * ViewIcons: a button per picture, which opens it at full size: in the plugin's image window
 //!   where plugins' menu entries run in the client (2.4.16), else in the browser;
 //! * every other section: its rows, the text and a muted detail.
@@ -14,27 +11,20 @@
 //! Each section fades in and slides into place a little after the one above it.
 
 use super::actions::Actions;
-use super::kit::{Node, Press, Size, Surface, Tone};
+use super::contrast::Palette;
+use super::kit::{Node, Press, Size, Surface};
 use super::motion::{ENTER, Entrance, Key, Motions};
-use super::profile::{Action, Facts, Kind, Platform, Section, Status};
-use phoecord_plugins::{permissions_viewer, show_connections, view_icons};
+use super::profile::{Action, Facts, Kind, Platform, Section};
+use phoecord_plugins::{show_connections, view_icons};
 use phoecord_transport::menu::MenuClick;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-/// How many permission chips show before "+N more".
-pub const PERMISSIONS_SHOWN: usize = 12;
 /// How much later each section starts entering than the one above it.
 const STAGGER: Duration = Duration::from_millis(45);
-/// `ADMINISTRATOR`.
-const ADMINISTRATOR: u8 = 3;
 
 /// The keys of these strings, so a test can check both languages have them.
-pub const KEYS: &[&str] = &[
-    "phoenix-profile-more",
-    "phoenix-profile-less",
-    "phoenix-profile-view-permissions",
-];
+pub const KEYS: &[&str] = &[];
 
 /// What a click on the profile does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -54,11 +44,6 @@ pub enum ProfileAction {
         kind: Kind,
         user: u64,
         guild: Option<u64>,
-    },
-    /// PermissionsViewer's roles button: its user menu entry, which opens the user window.
-    ViewPermissions {
-        user: u64,
-        guild: u64,
     },
 }
 
@@ -86,11 +71,6 @@ pub fn menu_of(action: &ProfileAction) -> Option<(&'static str, &'static str, Me
             guild,
             ..
         } => Some(("view_icons", picture_entry(kind)?, user(id, guild))),
-        ProfileAction::ViewPermissions { user: id, guild } => Some((
-            "permissions_viewer",
-            permissions_viewer::MENU_USER,
-            user(id, Some(guild)),
-        )),
         _ => None,
     }
 }
@@ -123,6 +103,12 @@ pub struct Ctx<'a> {
     pub clickable: bool,
     /// Plugins' menu entries can be run from a click (an in-process launch).
     pub menus: bool,
+    /// The client's image element can be built; without it connections are not drawn.
+    pub images: bool,
+    /// What the sections are drawn on: the profile's theme `[primary, accent]`, or `None` for
+    /// the client's own dark background (and for the opaque panel of a popout), where the kit's
+    /// tones are right.
+    pub theme: Option<[u32; 2]>,
 }
 
 impl Ctx<'_> {
@@ -147,14 +133,6 @@ impl Ctx<'_> {
     }
 }
 
-fn status_tone(status: Status) -> Tone {
-    match status {
-        Status::Online => Tone::Success,
-        Status::Idle => Tone::Warning,
-        Status::DoNotDisturb => Tone::Danger,
-    }
-}
-
 fn glyph(platform: Platform) -> &'static str {
     match platform {
         Platform::Desktop => "🖥",
@@ -170,43 +148,49 @@ pub fn nodes(
     user: u64,
     facts: &Facts,
     sections: &[Section],
-    state: &ProfileState,
+    _state: &ProfileState,
     ctx: &mut Ctx<'_>,
 ) -> Vec<Node> {
+    let palette = Palette::for_theme(ctx.theme);
     let mut out = Vec::with_capacity(sections.len());
     for (index, section) in sections.iter().enumerate() {
         let body = match section.plugin {
-            "platform_indicators" => platforms(facts, section, ctx),
-            "permissions_viewer" => permissions(user, facts, section, state, ctx),
-            "view_icons" => pictures(user, facts, section, ctx),
-            "show_connections" => connections(user, facts, section, ctx),
-            _ => rows(section),
+            "platform_indicators" => platforms(facts, section, &palette),
+            "view_icons" => pictures(user, facts, section, &palette, ctx),
+            "show_connections" => connections(user, facts, section, &palette, ctx),
+            "global_badges" => badges(user, section, &palette, ctx),
+            _ => rows(section, &palette),
         };
         if body.is_empty() {
             continue;
         }
-        let heading = Node::text(section.title.to_uppercase(), Tone::Muted, Size::Caption);
-        let block = Node::column(6.0, vec![heading, Node::row(6.0, body).wrap_children()]);
+        let mut parts = vec![Node::row(6.0, body).wrap_children()];
+        // Vencord's connections have no heading: the icons speak for themselves.
+        if section.plugin != "show_connections" {
+            let heading = Node::text(section.title.to_uppercase(), palette.muted, Size::Caption);
+            parts.insert(0, heading);
+        }
+        let block = Node::column(6.0, parts);
         let entrance = ctx.entrance(user, index);
         out.push(block.motion(entrance));
     }
     out
 }
 
-fn platforms(facts: &Facts, section: &Section, _ctx: &mut Ctx<'_>) -> Vec<Node> {
+fn platforms(facts: &Facts, section: &Section, palette: &Palette) -> Vec<Node> {
     facts
         .platforms
         .iter()
         .zip(&section.rows)
         .map(|(&(platform, status), row)| {
-            let tone = status_tone(status);
+            let tone = palette.status(status);
             Node::row(
                 6.0,
                 vec![
                     Node::dot(tone, 8.0),
                     Node::text(
                         format!("{} {}", glyph(platform), row.text),
-                        Tone::Text,
+                        palette.text,
                         Size::Small,
                     ),
                 ],
@@ -216,64 +200,13 @@ fn platforms(facts: &Facts, section: &Section, _ctx: &mut Ctx<'_>) -> Vec<Node> 
         .collect()
 }
 
-fn permissions(
+fn pictures(
     user: u64,
     facts: &Facts,
     section: &Section,
-    state: &ProfileState,
+    palette: &Palette,
     ctx: &mut Ctx<'_>,
 ) -> Vec<Node> {
-    let mut out = Vec::new();
-    let mut rows = section.rows.iter();
-    if facts.owner
-        && let Some(owner) = rows.next()
-    {
-        out.push(Node::pill(format!("👑 {}", owner.text), Tone::Warning));
-    }
-    let granted: Vec<_> = rows.zip(&facts.permissions).collect();
-    let expanded = state.is_expanded("permissions_viewer", user);
-    let shown = if expanded {
-        granted.len()
-    } else {
-        granted.len().min(PERMISSIONS_SHOWN)
-    };
-    for (row, permission) in &granted[..shown] {
-        let tone = if permission.bit == ADMINISTRATOR {
-            Tone::Danger
-        } else {
-            Tone::Muted
-        };
-        out.push(Node::pill(row.text.clone(), tone));
-    }
-    if granted.len() > PERMISSIONS_SHOWN && ctx.clickable {
-        let rest = (granted.len() - PERMISSIONS_SHOWN).to_string();
-        let label = if expanded {
-            (ctx.ui)("phoenix-profile-less", &[])
-        } else {
-            (ctx.ui)("phoenix-profile-more", &[("count", &rest)])
-        };
-        let press = ctx.press(
-            format!("pc-pf-perm-{user}"),
-            ProfileAction::Expand {
-                plugin: "permissions_viewer",
-                user,
-            },
-        );
-        out.push(Node::link(label, Tone::Accent, press));
-    }
-    // Vencord's shield button after the roles: the member's permissions window.
-    if let (true, true, Some(guild)) = (ctx.clickable, ctx.menus, facts.guild) {
-        let label = (ctx.ui)("phoenix-profile-view-permissions", &[]);
-        let press = ctx.press(
-            format!("pc-pf-perm-view-{user}"),
-            ProfileAction::ViewPermissions { user, guild },
-        );
-        out.push(Node::button(format!("🛡 {label}"), Tone::Accent, press));
-    }
-    out
-}
-
-fn pictures(user: u64, facts: &Facts, section: &Section, ctx: &mut Ctx<'_>) -> Vec<Node> {
     if !ctx.clickable {
         return Vec::new();
     }
@@ -297,7 +230,11 @@ fn pictures(user: u64, facts: &Facts, section: &Section, ctx: &mut Ctx<'_>) -> V
                     _ => ProfileAction::OpenUrl(url.clone()),
                 };
                 let press = ctx.press(format!("pc-pf-pic-{user}-{i}"), action);
-                Some(Node::button(format!("🖼 {}", row.text), Tone::Accent, press))
+                Some(Node::button(
+                    format!("🖼 {}", row.text),
+                    palette.accent,
+                    press,
+                ))
             }
             _ => None,
         })
@@ -306,29 +243,34 @@ fn pictures(user: u64, facts: &Facts, section: &Section, ctx: &mut Ctx<'_>) -> V
 
 /// ShowConnections: one icon per account, `iconSize` pixels with `iconSpacing` between them, as
 /// Vencord's row. A click opens the account's page, or copies its name where the service has
-/// none; a service without a mark gets a badge with its first letter. Vencord's tooltip (name,
-/// verified mark) has no counterpart in the kit.
-fn connections(user: u64, facts: &Facts, section: &Section, ctx: &mut Ctx<'_>) -> Vec<Node> {
+/// none. An account of a service without a mark is left out, and so is the whole row for a
+/// client with no image element: no placeholders. Vencord's tooltip (name, verified mark) has no
+/// counterpart in the kit.
+fn connections(
+    user: u64,
+    facts: &Facts,
+    section: &Section,
+    palette: &Palette,
+    ctx: &mut Ctx<'_>,
+) -> Vec<Node> {
     let options = facts.connection_options;
     let size = options.icon_size as f32;
+    let images = ctx.images;
     let icons: Vec<Node> = facts
         .connections
         .iter()
         .zip(&section.rows)
         .enumerate()
-        .map(|(i, (account, row))| {
-            let icon = match show_connections::icon_url(&account.kind) {
-                Some(url) => Node::image(url, size, size),
-                None => {
-                    let letter = show_connections::service(&account.kind)
-                        .map_or(account.kind.as_str(), |s| s.name)
-                        .chars()
-                        .next()
-                        .map_or_else(String::new, |c| c.to_uppercase().collect());
-                    Node::pill(letter, Tone::Muted)
-                }
+        .filter_map(|(i, (account, row))| {
+            let url = show_connections::icon_url(&account.kind).filter(|_| images)?;
+            Some((i, row, Node::image(url, size, size)))
+        })
+        .map(|(i, row, icon)| {
+            // The marks are white: on a light theme they sit on a dark backing.
+            let node = match palette.backing {
+                Some(tone) => Node::row(0.0, vec![icon]).surface(Surface::Backing(tone)),
+                None => Node::row(0.0, vec![icon]),
             };
-            let node = Node::row(0.0, vec![icon]);
             let action = match &row.action {
                 Some(Action::OpenUrl(url)) => Some(ProfileAction::OpenUrl(url.clone())),
                 Some(Action::CopyText(text)) => Some(ProfileAction::CopyText(text.clone())),
@@ -349,14 +291,34 @@ fn connections(user: u64, facts: &Facts, section: &Section, ctx: &mut Ctx<'_>) -
     vec![Node::row(options.spacing.px(), icons).wrap_children()]
 }
 
-fn rows(section: &Section) -> Vec<Node> {
+/// GlobalBadges: each badge's name; a click opens its picture.
+fn badges(user: u64, section: &Section, palette: &Palette, ctx: &mut Ctx<'_>) -> Vec<Node> {
+    let buttons: Vec<Node> = section
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| match &row.action {
+            Some(Action::OpenUrl(url)) if ctx.clickable => {
+                let press = ctx.press(
+                    format!("pc-pf-badge-{user}-{i}"),
+                    ProfileAction::OpenUrl(url.clone()),
+                );
+                Node::button(row.text.clone(), palette.accent, press)
+            }
+            _ => Node::pill(row.text.clone(), palette.muted),
+        })
+        .collect();
+    vec![Node::row(6.0, buttons).wrap_children()]
+}
+
+fn rows(section: &Section, palette: &Palette) -> Vec<Node> {
     let lines = section
         .rows
         .iter()
         .map(|row| {
-            let mut parts = vec![Node::text(row.text.clone(), Tone::Text, Size::Small)];
+            let mut parts = vec![Node::text(row.text.clone(), palette.text, Size::Small)];
             if let Some(detail) = &row.detail {
-                parts.push(Node::text(detail.clone(), Tone::Muted, Size::Caption));
+                parts.push(Node::text(detail.clone(), palette.muted, Size::Caption));
             }
             Node::row(6.0, parts)
         })
@@ -367,7 +329,8 @@ fn rows(section: &Section) -> Vec<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::profile::{Permission, Row, sections};
+    use crate::ui::kit::Tone;
+    use crate::ui::profile::{Row, Status, sections};
 
     struct Fixture {
         motions: Motions,
@@ -381,6 +344,16 @@ mod tests {
     }
 
     fn draw(f: &mut Fixture, facts: &Facts, state: &ProfileState, now: Instant) -> Vec<Node> {
+        draw_on(f, facts, state, now, None)
+    }
+
+    fn draw_on(
+        f: &mut Fixture,
+        facts: &Facts,
+        state: &ProfileState,
+        now: Instant,
+        theme: Option<[u32; 2]>,
+    ) -> Vec<Node> {
         let all = sections(facts, &keys, &|_| true);
         let mut ctx = Ctx {
             motions: &mut f.motions,
@@ -389,6 +362,8 @@ mod tests {
             ui: &keys,
             clickable: true,
             menus: f.menus,
+            images: true,
+            theme,
         };
         nodes(7, facts, &all, state, &mut ctx)
     }
@@ -412,7 +387,7 @@ mod tests {
 
     /// The icon row of a ShowConnections section.
     fn icon_row(out: &[Node]) -> &Vec<Node> {
-        &out[0].boxed().unwrap().children[1]
+        &out[0].boxed().unwrap().children[0]
             .boxed()
             .unwrap()
             .children[0]
@@ -434,9 +409,13 @@ mod tests {
         let mut f = fixture(false);
         let out = draw(&mut f, &facts, &ProfileState::default(), Instant::now());
         let icons = icon_row(&out);
-        assert_eq!(icons.len(), 3);
-        // Vencord's defaults: 32 px, Cozy (6 px apart).
-        let gap = out[0].boxed().unwrap().children[1]
+        // The Xbox account has no mark and is left out.
+        assert_eq!(icons.len(), 2);
+        // The defaults: 20 px, Cozy (6 px apart).
+        // No heading, no text: the icons and nothing else.
+        assert_eq!(out[0].boxed().unwrap().children.len(), 1);
+        assert!(out[0].texts().is_empty());
+        let gap = out[0].boxed().unwrap().children[0]
             .boxed()
             .unwrap()
             .children[0]
@@ -449,12 +428,18 @@ mod tests {
             image(&icons[0]),
             Node::image(
                 "https://discord.com/__phoecord/icons/github.png",
-                32.0,
-                32.0
+                20.0,
+                20.0
             )
         );
-        // No mark for a domain: a badge with its first letter instead.
-        assert_eq!(image(&icons[2]).texts(), ["D"]);
+        assert_eq!(
+            image(&icons[1]),
+            Node::image(
+                "https://discord.com/__phoecord/icons/domain.png",
+                20.0,
+                20.0
+            )
+        );
         let actions: Vec<_> = out[0]
             .presses()
             .iter()
@@ -464,7 +449,6 @@ mod tests {
             actions,
             [
                 Some(ProfileAction::OpenUrl("https://github.com/octocat".into())),
-                Some(ProfileAction::CopyText("gamer".into())),
                 Some(ProfileAction::OpenUrl("https://example.com".into())),
             ]
         );
@@ -486,7 +470,7 @@ mod tests {
             &ProfileState::default(),
             Instant::now(),
         );
-        let row = out[0].boxed().unwrap().children[1]
+        let row = out[0].boxed().unwrap().children[0]
             .boxed()
             .unwrap()
             .children[0]
@@ -518,6 +502,8 @@ mod tests {
             ui: &keys,
             clickable: false,
             menus: false,
+            images: true,
+            theme: None,
         };
         let out = nodes(7, &facts, &all, &ProfileState::default(), &mut ctx);
         assert_eq!(icon_row(&out).len(), 1);
@@ -558,48 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn many_permissions_fold_behind_more_and_administrator_is_red() {
-        let permissions = (0..20)
-            .map(|bit| Permission {
-                bit,
-                role: "Mods".into(),
-            })
-            .collect();
-        let facts = Facts {
-            owner: true,
-            permissions,
-            ..Facts::default()
-        };
-        let mut f = fixture(false);
-        let mut state = ProfileState::default();
-        let out = draw(&mut f, &facts, &state, Instant::now());
-        let texts = out[0].texts();
-        assert_eq!(texts[1], "👑 phoenix-profile-owner");
-        assert_eq!(texts.len(), 1 + 1 + PERMISSIONS_SHOWN + 1);
-        assert_eq!(texts.last().unwrap(), &"phoenix-profile-more count=8");
-        let body = &out[0].boxed().unwrap().children[1]
-            .boxed()
-            .unwrap()
-            .children;
-        assert_eq!(
-            body[1 + ADMINISTRATOR as usize].boxed().unwrap().surface,
-            Surface::Pill(Tone::Danger)
-        );
-        let key = out[0].presses()[0].key;
-        assert_eq!(
-            f.actions.get(key),
-            Some(&ProfileAction::Expand {
-                plugin: "permissions_viewer",
-                user: 7
-            })
-        );
-        state.toggle("permissions_viewer", 7);
-        let out = draw(&mut f, &facts, &state, Instant::now());
-        assert_eq!(out[0].texts().len(), 1 + 1 + 20 + 1);
-        assert_eq!(out[0].texts().last().unwrap(), &"phoenix-profile-less");
-    }
-
-    #[test]
     fn pictures_are_buttons_that_open_their_link() {
         let facts = Facts {
             pictures: vec![(
@@ -621,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn with_menus_a_picture_opens_the_plugins_window_and_the_roles_button_shows() {
+    fn with_menus_a_picture_opens_the_plugins_window_and_no_permissions_section_is_drawn() {
         let avatar = "https://cdn.discordapp.com/avatars/7/a.png?size=4096";
         let decoration = "https://cdn.discordapp.com/avatar-decoration-presets/d.png";
         let facts = Facts {
@@ -630,16 +574,11 @@ mod tests {
                 (Kind::Avatar, avatar.into()),
                 (Kind::Decoration, decoration.into()),
             ],
-            permissions: vec![crate::ui::profile::Permission {
-                bit: 10,
-                role: "Mods".into(),
-            }],
             ..Facts::default()
         };
         let mut f = fixture(false);
         f.menus = true;
         let out = draw(&mut f, &facts, &ProfileState::default(), Instant::now());
-        // Pictures, then permissions (last).
         let pictures = out[0].presses();
         let avatar_action = f.actions.get(pictures[0].key).cloned().unwrap();
         assert_eq!(
@@ -668,57 +607,7 @@ mod tests {
             f.actions.get(pictures[1].key),
             Some(&ProfileAction::OpenUrl(decoration.into()))
         );
-        let permissions = &out[1];
-        assert_eq!(
-            permissions.texts().last().unwrap(),
-            &"🛡 phoenix-profile-view-permissions"
-        );
-        let button = f
-            .actions
-            .get(permissions.presses().last().unwrap().key)
-            .cloned()
-            .unwrap();
-        assert_eq!(button, ProfileAction::ViewPermissions { user: 7, guild: 3 });
-        assert_eq!(
-            menu_of(&button),
-            Some((
-                "permissions_viewer",
-                "user_permissions",
-                MenuClick::User {
-                    user_id: 7,
-                    guild_id: Some(3),
-                    channel_id: None
-                }
-            ))
-        );
         assert_eq!(menu_of(&ProfileAction::OpenUrl(avatar.into())), None);
-    }
-
-    #[test]
-    fn without_menus_or_a_server_there_is_no_roles_button() {
-        let facts = Facts {
-            guild: Some(3),
-            permissions: vec![crate::ui::profile::Permission {
-                bit: 10,
-                role: "Mods".into(),
-            }],
-            ..Facts::default()
-        };
-        let out = draw(
-            &mut fixture(false),
-            &facts,
-            &ProfileState::default(),
-            Instant::now(),
-        );
-        assert!(out[0].presses().is_empty());
-        let mut f = fixture(false);
-        f.menus = true;
-        let no_server = Facts {
-            guild: None,
-            ..facts
-        };
-        let out = draw(&mut f, &no_server, &ProfileState::default(), Instant::now());
-        assert!(out.is_empty() || out[0].presses().is_empty());
     }
 
     #[test]
@@ -732,8 +621,103 @@ mod tests {
                 action: None,
             }],
         };
-        let out = rows(&section);
+        let out = rows(&section, &Palette::DEFAULT);
         assert_eq!(out[0].texts(), ["ken", "GitHub"]);
+    }
+
+    /// Every text colour in `node`, the unset ones (the client's own) as `None`.
+    fn text_tones(node: &Node, out: &mut Vec<Tone>) {
+        match node {
+            Node::Text { tone, .. } => out.push(*tone),
+            Node::Box(b) => b.children.iter().for_each(|c| text_tones(c, out)),
+            _ => {}
+        }
+    }
+
+    fn themed_facts() -> Facts {
+        Facts {
+            connections: vec![
+                account("steam", "1", "gabe"),
+                account("github", "2", "octo"),
+            ],
+            badges: vec![crate::ui::profile::Badge {
+                name: "Dev".into(),
+                link: String::new(),
+            }],
+            ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn on_a_light_theme_text_is_dark_and_the_white_icons_get_a_backing() {
+        use crate::ui::contrast::{TEXT_RATIO, ratio};
+        let pale = 0xFFF7B0;
+        let mut f = fixture(false);
+        let out = draw_on(
+            &mut f,
+            &themed_facts(),
+            &ProfileState::default(),
+            Instant::now(),
+            Some([pale, pale]),
+        );
+        let mut tones = Vec::new();
+        out.iter().for_each(|n| text_tones(n, &mut tones));
+        assert!(!tones.is_empty());
+        for tone in tones {
+            let rgb = tone.rgb().expect("a fixed colour on a theme");
+            assert!(ratio(rgb, pale) >= TEXT_RATIO, "{rgb:06x}");
+        }
+        // The connections' icons each sit on a backing.
+        let icons = icon_row(&out);
+        assert_eq!(icons.len(), 2);
+        assert!(
+            icons
+                .iter()
+                .all(|i| matches!(i.boxed().unwrap().surface, Surface::Backing(_)))
+        );
+    }
+
+    #[test]
+    fn on_a_dark_theme_or_none_the_icons_are_bare_and_none_keeps_the_kits_tones() {
+        let mut f = fixture(false);
+        let dark = draw_on(
+            &mut f,
+            &themed_facts(),
+            &ProfileState::default(),
+            Instant::now(),
+            Some([0x1E1F22, 0x2B2D31]),
+        );
+        assert!(
+            icon_row(&dark)
+                .iter()
+                .all(|i| i.boxed().unwrap().surface == Surface::Plain)
+        );
+        let none = draw(
+            &mut f,
+            &themed_facts(),
+            &ProfileState::default(),
+            Instant::now(),
+        );
+        let mut tones = Vec::new();
+        none.iter().for_each(|n| text_tones(n, &mut tones));
+        assert!(tones.iter().all(|t| matches!(t, Tone::Muted | Tone::Text)));
+    }
+
+    #[test]
+    fn the_theme_of_a_profile_answer_is_kept_and_a_members_own_wins() {
+        use phoecord_core::Val;
+        let body = |json: &str| Val::from_json(serde_json::from_str(json).unwrap());
+        let account_only = Facts::from_profile(&body(
+            r#"{"user_profile":{"theme_colors":[16775088,16775088]}}"#,
+        ));
+        assert_eq!(account_only.theme, Some([0xFFF7B0, 0xFFF7B0]));
+        let member = Facts::from_profile(&body(
+            r#"{"user_profile":{"theme_colors":[1,2]},
+            "guild_member_profile":{"theme_colors":[3,4]}}"#,
+        ));
+        assert_eq!(member.theme, Some([3, 4]));
+        let none = Facts::from_profile(&body(r#"{"user_profile":{"theme_colors":null}}"#));
+        assert_eq!(none.theme, None);
     }
 
     #[test]
@@ -767,5 +751,46 @@ mod tests {
                 assert!(tr.try_t(key).is_some(), "{lang}: {key}");
             }
         }
+    }
+
+    #[test]
+    fn without_the_image_element_connections_are_not_drawn_and_badges_are_named_buttons() {
+        let facts = Facts {
+            connections: vec![account("github", "1", "octocat")],
+            badges: vec![crate::ui::profile::Badge {
+                name: "Vencord Contributor".into(),
+                link: "https://badges.vencord.dev/a.png".into(),
+            }],
+            ..Facts::default()
+        };
+        let mut f = fixture(false);
+        let all = sections(&facts, &keys, &|_| true);
+        let mut ctx = Ctx {
+            motions: &mut f.motions,
+            actions: &mut f.actions,
+            now: Instant::now(),
+            ui: &keys,
+            clickable: true,
+            menus: false,
+            images: false,
+            theme: None,
+        };
+        let out = nodes(7, &facts, &all, &ProfileState::default(), &mut ctx);
+        // No letter placeholders and no account names in place of the icons.
+        let texts: Vec<_> = out.iter().flat_map(Node::texts).collect();
+        assert!(!texts.contains(&"G"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("octocat")), "{texts:?}");
+        assert!(texts.contains(&"Vencord Contributor"), "{texts:?}");
+        let actions: Vec<_> = out
+            .iter()
+            .flat_map(Node::presses)
+            .map(|p| f.actions.get(p.key).cloned())
+            .collect();
+        assert_eq!(
+            actions,
+            [Some(ProfileAction::OpenUrl(
+                "https://badges.vencord.dev/a.png".into()
+            ))]
+        );
     }
 }

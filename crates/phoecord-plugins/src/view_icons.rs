@@ -23,6 +23,7 @@
 //! through the opener a UI in the same process registers ([`set_opener`]: the browser, as the
 //! profile's buttons do); with none, or when the opener refuses, the link is shown as a
 //! notification. A picture nothing was heard about yet gives a notification saying so.
+//! On the proxy transport `phoecord launch` sets the openers (`phoecord-loader`, `shell`).
 //!
 //! Image window (task 2.4.10): where the host draws modals (an in-process launch on Phoenix) a
 //! menu entry opens the picture in one, with "Open in Browser" (the full-size link, through the
@@ -35,14 +36,19 @@
 //! The client's own avatar in a profile (task 2.4.16): the loader's `hooks::avatar` makes a
 //! profile-sized avatar clickable and a click runs the same menu entries.
 //!
-//! Not ported: a click on the profile's banner and on group DM icons (their elements are not
-//! located).
+//! Copy and save in the media viewer (P.1, from Sunbird's `view-icons`): an avatar opened in the
+//! client's media viewer has no copy and save, which an attachment has. While this plugin is on
+//! (read when the client starts) the loader's `hooks::avatar_viewer` turns them on, on the
+//! function that builds the viewer's start for an avatar.
+//!
+//! Not ported: a click on group DM icons (no hook is located for their element; Sunbird has
+//! none).
 
 use crate::state::{Bounded, Members, dispatch_data, is_one_of, patch_text};
 use phoecord_core::route::query_pairs;
 use phoecord_core::{
-    ButtonTone, Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Modal, ModalButton, Plugin,
-    UiEvent, Val, Verdict,
+    ButtonTone, Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Modal, ModalButton,
+    ModalItem, Plugin, UiEvent, Val, Verdict,
 };
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -575,6 +581,8 @@ fn window(host: &dyn Host, kind: Kind, picture: &Picture) -> Modal {
     };
     Modal::new(WINDOW, host.t(title, &[]))
         .image(picture.url.clone(), width, height)
+        // A client with no image element (Phoenix 0.1.0.2498) shows the link instead.
+        .with(ModalItem::Muted(picture.original.clone()))
         .button(
             ModalButton::new(WINDOW_OPEN, host.t("window-open-browser", &[]))
                 .tone(ButtonTone::Primary)
@@ -635,11 +643,21 @@ impl ViewIcons {
         m.authors = vec!["Cheterin Group".into()];
         m.vencord = Some("ViewIcons".into());
         m.menu = vec![
-            MenuEntry::new(MENU_AVATAR, "menu-view-avatar").in_menu(MenuKind::User),
-            MenuEntry::new(MENU_SERVER_AVATAR, "menu-view-server-avatar").in_menu(MenuKind::User),
-            MenuEntry::new(MENU_BANNER, "menu-view-banner").in_menu(MenuKind::User),
-            MenuEntry::new(MENU_ICON, "menu-view-icon").in_menu(MenuKind::Server),
-            MenuEntry::new(MENU_SERVER_BANNER, "menu-view-banner").in_menu(MenuKind::Server),
+            MenuEntry::new(MENU_AVATAR, "menu-view-avatar")
+                .with_icon("UserCircle")
+                .in_menu(MenuKind::User),
+            MenuEntry::new(MENU_SERVER_AVATAR, "menu-view-server-avatar")
+                .with_icon("UserSquare")
+                .in_menu(MenuKind::User),
+            MenuEntry::new(MENU_BANNER, "menu-view-banner")
+                .with_icon("Image")
+                .in_menu(MenuKind::User),
+            MenuEntry::new(MENU_ICON, "menu-view-icon")
+                .with_icon("Image")
+                .in_menu(MenuKind::Server),
+            MenuEntry::new(MENU_SERVER_BANNER, "menu-view-banner")
+                .with_icon("Image")
+                .in_menu(MenuKind::Server),
         ];
         ViewIcons {
             manifest: m,
@@ -694,6 +712,10 @@ impl Default for ViewIcons {
 impl Plugin for ViewIcons {
     fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    fn wants_gateway(&self) -> bool {
+        true
     }
 
     fn wants(&self, event: &EventKind) -> bool {
@@ -1246,6 +1268,9 @@ mod tests {
             "{url}"
         );
         assert_eq!((*width, *height), WINDOW_BANNER);
+        // The link is there as text, for a client that cannot draw the picture.
+        assert!(matches!(&modal.body[1], phoecord_core::ModalItem::Muted(t)
+            if t.starts_with(&format!("{CDN}/banners/11/ban.webp?size=4096"))));
         let ids: Vec<&str> = modal.buttons.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, [WINDOW_OPEN, WINDOW_CLOSE]);
         // "Open in Browser" opens the full-size link (counted by its own guild: tests run at once).

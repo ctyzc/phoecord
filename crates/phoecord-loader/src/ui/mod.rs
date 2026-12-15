@@ -34,14 +34,28 @@
 pub mod account;
 pub mod actions;
 #[cfg(feature = "dll")]
+pub mod avatar_zoom;
+#[cfg(feature = "dll")]
 pub mod backup;
 #[cfg(feature = "dll")]
 pub mod call_timer;
+/// The chat bar buttons plugins add, and which are switched off.
+pub mod chat_buttons;
 pub mod clipboard;
 pub mod clock;
 pub mod context_menu;
+#[cfg(feature = "dll")]
+pub mod contrast;
 #[cfg(all(feature = "dll", windows))]
 pub mod file_dialog;
+/// The settings section's dialogs on Linux (3.4.4): `zenity` or `kdialog`; on macOS (P.89) the
+/// same, until it has dialogs of its own.
+#[cfg(all(feature = "dll", any(target_os = "linux", target_os = "macos")))]
+#[path = "file_dialog_unix.rs"]
+pub mod file_dialog;
+/// ImageZoom in the client's media viewer (task 2.3.18): the zoom and lens decisions.
+#[cfg(feature = "dll")]
+pub mod image_zoom;
 pub mod kit;
 #[cfg(feature = "dll")]
 pub mod labels;
@@ -53,6 +67,8 @@ pub mod modal;
 pub mod motion;
 #[cfg(feature = "dll")]
 pub mod name;
+/// oneko's cat as plain data (P.79).
+pub mod oneko;
 #[cfg(feature = "dll")]
 pub mod overlay;
 #[cfg(feature = "dll")]
@@ -60,11 +76,17 @@ pub mod packages;
 #[cfg(feature = "dll")]
 pub mod phoecord_page;
 #[cfg(feature = "dll")]
+pub mod plugin_marks;
+#[cfg(feature = "dll")]
+pub mod plugin_pages;
+#[cfg(feature = "dll")]
 pub mod plugins_page;
 #[cfg(feature = "dll")]
 pub mod profile;
 #[cfg(feature = "dll")]
 pub mod profile_ui;
+#[cfg(feature = "dll")]
+pub mod restart;
 #[cfg(feature = "dll")]
 pub mod row_extras;
 #[cfg(feature = "dll")]
@@ -76,6 +98,8 @@ pub mod settings;
 #[cfg(feature = "dll")]
 pub mod settings_view;
 #[cfg(feature = "dll")]
+pub mod spotify_player;
+#[cfg(feature = "dll")]
 pub mod system;
 pub mod themes;
 #[cfg(feature = "dll")]
@@ -83,6 +107,11 @@ pub mod themes_page;
 #[cfg(feature = "dll")]
 pub mod toolbox;
 #[cfg(feature = "dll")]
+pub mod transitions;
+#[cfg(feature = "dll")]
 pub mod translation;
+/// PhoeCord's own updates as overlay toasts (2.4.5, 2026-12-11).
+#[cfg(feature = "dll")]
+pub mod update_notice;
 #[cfg(feature = "dll")]
 pub mod voice;

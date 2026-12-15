@@ -204,6 +204,44 @@ impl<'a> Pe<'a> {
         Ok(out)
     }
 
+    /// RVA of the code a named export points at: `Ok(None)` when there is no such export, or
+    /// when it is forwarded to another module (its RVA falls inside the export directory).
+    pub fn export_rva(&self, name: &str) -> Result<Option<u32>, PeError> {
+        let (rva, size) = self.export_dir;
+        if rva == 0 {
+            return Ok(None);
+        }
+        let e = self.rva_to_offset(rva).ok_or(PeError("bad export rva"))?;
+        let functions = u32_at(self.data, e + 20)?;
+        let count = u32_at(self.data, e + 24)? as usize;
+        let funcs = self
+            .rva_to_offset(u32_at(self.data, e + 28)?)
+            .ok_or(PeError("bad functions rva"))?;
+        let names = self
+            .rva_to_offset(u32_at(self.data, e + 32)?)
+            .ok_or(PeError("bad names rva"))?;
+        let ords = self
+            .rva_to_offset(u32_at(self.data, e + 36)?)
+            .ok_or(PeError("bad ordinals rva"))?;
+        for i in 0..count {
+            let n = self
+                .rva_to_offset(u32_at(self.data, names + i * 4)?)
+                .ok_or(PeError("bad name rva"))?;
+            let tail = self.data.get(n..).ok_or(PeError("truncated"))?;
+            if tail.get(..name.len()) != Some(name.as_bytes()) || tail.get(name.len()) != Some(&0) {
+                continue;
+            }
+            let ord = u16_at(self.data, ords + i * 2)?;
+            if u32::from(ord) >= functions {
+                return Err(PeError("bad export ordinal"));
+            }
+            let code = u32_at(self.data, funcs + usize::from(ord) * 4)?;
+            let forwarded = code >= rva && code - rva < size;
+            return Ok((!forwarded && code != 0).then_some(code));
+        }
+        Ok(None)
+    }
+
     /// File version `a.b.c.d` from the first `RT_VERSION` resource, if present.
     pub fn file_version(&self) -> Option<String> {
         let (rva, size) = self.resource_dir;
@@ -237,13 +275,69 @@ impl<'a> Pe<'a> {
         let at = blob.windows(4).position(|w| w == sig)?;
         let ms = u32_at(blob, at + 8).ok()?;
         let ls = u32_at(blob, at + 12).ok()?;
-        Some(format!(
-            "{}.{}.{}.{}",
-            ms >> 16,
-            ms & 0xffff,
-            ls >> 16,
-            ls & 0xffff
-        ))
+        let fixed = format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff);
+        Some(string_file_version(blob, &fixed).unwrap_or(fixed))
+    }
+}
+
+/// The `FileVersion` string of a version block, when it is dotted numbers with the fixed
+/// version's major and minor (2.4.30). Discord 2.0.x builds number past 65535
+/// (`2.0.101081`), which the fixed version's 16-bit parts cut (`2.0.35545.0`); the string keeps
+/// the real number. Builds whose string and fixed version agree read the same either way.
+#[must_use]
+pub fn string_file_version(blob: &[u8], fixed: &str) -> Option<String> {
+    let key: Vec<u8> = "FileVersion\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let at = blob.windows(key.len()).position(|w| w == key.as_slice())?;
+    // The value starts on the next 32-bit boundary of the block.
+    let start = (at + key.len()).next_multiple_of(4);
+    let units: Vec<u16> = blob
+        .get(start..)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .take(64)
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    let text = text.trim();
+    let parts: Option<Vec<u32>> = text.split('.').map(|p| p.parse().ok()).collect();
+    let parts = parts.filter(|p| p.len() >= 2)?;
+    let mut fixed = fixed.split('.').map(|p| p.parse::<u32>().ok());
+    (fixed.next()? == Some(parts[0]) && fixed.next()? == Some(parts[1])).then(|| text.to_string())
+}
+
+#[cfg(test)]
+mod string_version_tests {
+    use super::string_file_version;
+
+    fn block(value: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 6];
+        b.extend("FileVersion\0".encode_utf16().flat_map(u16::to_le_bytes));
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        b.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+        b.extend([0, 0]);
+        b
+    }
+
+    #[test]
+    fn the_string_wins_when_it_agrees_with_the_fixed_version() {
+        assert_eq!(
+            string_file_version(&block("2.0.101081"), "2.0.35545.0").as_deref(),
+            Some("2.0.101081")
+        );
+        assert_eq!(
+            string_file_version(&block("0.1.0.2498"), "0.1.0.2498").as_deref(),
+            Some("0.1.0.2498")
+        );
+        assert_eq!(string_file_version(&block("3.1"), "2.0.3.0"), None);
+        assert_eq!(string_file_version(&block("dev"), "2.0.3.0"), None);
+        assert_eq!(string_file_version(b"nothing", "2.0.3.0"), None);
     }
 }
 
@@ -284,6 +378,7 @@ pub(crate) mod testutil {
             let ords = names + 4 * n;
             let mut sp = ords + 2 * n;
             edata.resize(40 + 10 * n, 0);
+            put32(&mut edata, 20, n as u32);
             put32(&mut edata, 24, n as u32);
             put32(&mut edata, 28, funcs as u32);
             put32(&mut edata, 32, names as u32);
@@ -382,6 +477,11 @@ mod tests {
         let pe = Pe::parse(&bytes).unwrap();
         assert_eq!(pe.section_bytes(".text").unwrap(), &[1, 2, 3, 4]);
         assert_eq!(pe.export_names().unwrap(), ["Alpha", "Beta"]);
+        assert_eq!(pe.export_rva("Beta"), Ok(Some(0x200)));
+        assert_eq!(pe.export_rva("Bet"), Ok(None));
+        assert_eq!(pe.export_rva("Betas"), Ok(None));
+        let none = build_pe(&[1], &[], None);
+        assert_eq!(Pe::parse(&none).unwrap().export_rva("Beta"), Ok(None));
         assert_eq!(pe.file_version().as_deref(), Some("1.2.345.6"));
     }
 

@@ -18,7 +18,7 @@ use crate::{
     },
     layout,
     locate::{arg_offset, clears, copies, regs_of, seeded_steps},
-    one,
+    one, only,
 };
 
 /// `MenuItem::Submenu`, from the constructor Discord's own submenus ("Create
@@ -56,11 +56,11 @@ const HEAD: usize = 40;
 /// ```
 ///
 /// arm64 copies through an outlined stub that loads the length before its
-/// `b memcpy`. Every copy must agree.
+/// `b memcpy`. Every copy must agree, or [`pick`] settles it by "Add to Group".
 pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
     let sp = ix.isa.sp();
     let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
-    let mut found = ix
+    let found = ix
         .heads(HEAD, |head| shape(head, sp, |_| Some(0)).is_some())
         .iter()
         .filter_map(|func| {
@@ -73,16 +73,59 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
                         _ => None,
                     })
             })
+            .map(|layout| (func.start, layout))
         })
         .collect::<Vec<_>>();
-    found.sort_unstable();
-    found.dedup();
-    match found.as_slice() {
+    let anchored = || {
+        // The element id is packed after its i18n key ("DESKTOP_ADD_TO_FRIEND_GROUPadd-to-group").
+        let calls = ix
+            .literal(ANCHOR_ID)
+            .iter()
+            .flat_map(|func| func.calls())
+            .collect::<std::collections::HashSet<_>>();
+        found
+            .iter()
+            .filter(|(start, _)| calls.contains(start))
+            .map(|&(_, layout)| layout)
+            .collect()
+    };
+    pick(found.iter().map(|&(_, layout)| layout).collect(), anchored)
+}
+
+/// The element id of the item whose constructor stands for `MenuItem::Submenu`:
+/// "Add to Group" in a DM's menu, the one traced live on Stable 2.0.101321
+/// (0x142e70dfd, ledger 2026-12-11).
+const ANCHOR_ID: &[u8] = b"add-to-group";
+
+/// One layout out of every constructor's. When they disagree, the ones
+/// `anchored` returns (called next to [`ANCHOR_ID`]) decide.
+///
+/// Canary 2.0.101441 has two submenu variants of one payload: tag 1, the one
+/// "Add to Group" builds on Stable and Canary alike, and tag 0, which "Move to
+/// Category" and the composer's "Suggestions" build there (on Stable "Move to
+/// Category" is an Action, tag 2). Their constructors are the same code but for
+/// the tag, and both builders' call slots fill an out `Vec`.
+fn pick(
+    mut layouts: Vec<SubmenuLayout>,
+    anchored: impl FnOnce() -> Vec<SubmenuLayout>,
+) -> Found<SubmenuLayout> {
+    layouts.sort_unstable();
+    layouts.dedup();
+    match layouts.as_slice() {
         [layout] => Ok(*layout),
         [] => Err("no MenuItem::submenu constructor".to_owned()),
-        layouts => Err(format!(
-            "MenuItem::submenu constructors disagree: {layouts:x?}"
-        )),
+        all => {
+            let mut anchored = anchored();
+            anchored.sort_unstable();
+            anchored.dedup();
+            match anchored.as_slice() {
+                [layout] => Ok(*layout),
+                _ => Err(format!(
+                    "MenuItem::submenu constructors disagree: {all:x?}, and {} of them are called next to add-to-group",
+                    anchored.len()
+                )),
+            }
+        }
     }
 }
 
@@ -253,7 +296,10 @@ pub struct MessageMenu {
     pub message_id_offset: usize,
     pub channel_id_offset: usize,
     /// `Message::channel_id`, which the builder's permission check reads.
-    pub message_channel_offset: usize,
+    /// `None` on Canary 2.0.101441, which builds the clone on the stack,
+    /// copies it into an allocation and reads the id by value; nothing reads
+    /// this field past the locator.
+    pub message_channel_offset: Option<usize>,
     /// `props_new(out, &SharedString, ..)`.
     pub props_new: usize,
     /// `with_id(out, item, ptr, len)`.
@@ -470,26 +516,14 @@ fn separator_tag(ix: &Index<'_>, vec_push: &Func<'_>, layout: &MenuLayout) -> Op
 /// - The builder clones the message out of its input (`&input.message` into the
 ///   first argument, then a call), and reads the input's channel and message
 ///   ids as adjacent words.
-/// - Soon after the name, a permission check reads `&message.channel_id` into
-///   its second argument.
+/// - A permission check the clone is passed to looks the channel up by
+///   `&message.channel_id` in its second argument (100825 moved it a call
+///   deeper and well past the name).
 /// - Its items are built `label -> MenuItem::new::<F> -> with_id(ptr, len) ->
 ///   [with_icon(icon)] -> [with_color(2)] -> push`, and each
 ///   `MenuItem::new::<F>` reaches an `Action` core a few small calls down.
 #[cfg(desktop_locators)]
-#[expect(clippy::too_many_lines, reason = "one pass per located part")]
 pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
-    const HEAD: usize = 64;
-    const ANCHOR: usize = 40;
-    const CHECK: usize = 32;
-    const SMALL: usize = 0x400;
-    const DEPTH: usize = 3;
-    let input = ix.isa.slot_arg(0).ok_or("ISA has no input register")?;
-    let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-        return Err("ISA has no argument registers".to_owned());
-    };
-    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
-        return Err("ISA has no setter argument registers".to_owned());
-    };
     let sites = ix
         .text(b"MessageContextMenu")
         .into_iter()
@@ -503,11 +537,47 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
         .collect::<Vec<_>>();
     builders.sort_unstable();
     builders.dedup();
-    let build = ix.func(one("MessageContextMenu builder", &builders)?)?;
+    // 2.0.3 also loads the name from enum name tables, whose functions decode
+    // no menu, so the builder is the one candidate that decodes.
+    let menus = builders
+        .iter()
+        .filter_map(|&build| menu_from(ix, ix.func(build).ok()?).ok())
+        .collect::<Vec<_>>();
+    match <[MessageMenu; 1]>::try_from(menus) {
+        Ok([menu]) => Ok(menu),
+        Err(menus) if menus.is_empty() => {
+            // The builder is the biggest loader, so its error is the one to tell.
+            let biggest = builders
+                .iter()
+                .filter_map(|&build| ix.func(build).ok())
+                .max_by_key(Func::size)
+                .ok_or("MessageContextMenu builder not found")?;
+            menu_from(ix, biggest)
+        }
+        Err(menus) => Err(format!(
+            "{} MessageContextMenu builders decode",
+            menus.len()
+        )),
+    }
+}
+
+#[cfg(desktop_locators)]
+#[expect(clippy::too_many_lines, reason = "one pass per located part")]
+fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
+    const HEAD: usize = 64;
+    const SMALL: usize = 0x400;
+    const DEPTH: usize = 3;
+    let input = ix.isa.slot_arg(0).ok_or("ISA has no input register")?;
+    let first = ix.isa.arg(0).ok_or("ISA has no argument registers")?;
+    let second = ix.isa.arg(1).ok_or("ISA has no second argument register")?;
+    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
+        return Err("ISA has no setter argument registers".to_owned());
+    };
     let steps = build.flat_steps();
 
     let head = &steps[..steps.len().min(HEAD)];
     let mut message = None;
+    let mut cloned = None;
     let mut loaded = Vec::new();
     let mut index = 0;
     flow::follow(ix.isa, head, input, |step, holds| {
@@ -518,8 +588,35 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
             Op::Offset { reg, base, offset }
                 if reg == first && holds(base) && fields.contains(&offset) && message.is_none() =>
             {
-                let clones = head[at + 1..].iter().take(3).any(flow::calls);
-                message = clones.then_some(offset);
+                cloned = head[at + 1..]
+                    .iter()
+                    .take(3)
+                    .position(flow::calls)
+                    .map(|call| at + 1 + call);
+                message = cloned.map(|_| offset);
+            }
+            // Canary 2.0.101441 loads `input.message` and passes it to the
+            // clone as the second argument, the first being its output.
+            Op::Load {
+                reg,
+                base,
+                offset,
+                size: 8,
+            } if reg == second
+                && holds(base)
+                && fields.contains(&offset)
+                && message.is_none()
+                && head[at + 1..]
+                    .iter()
+                    .take(3)
+                    .any(|step| matches!(step.op, Op::Offset { reg, .. } if reg == first)) =>
+            {
+                cloned = head[at + 1..]
+                    .iter()
+                    .take(3)
+                    .position(flow::calls)
+                    .map(|call| at + 1 + call);
+                message = cloned.map(|_| offset);
             }
             Op::Load {
                 base,
@@ -547,51 +644,22 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
         })
         .ok_or("MessageContextMenu id loads not found")?;
 
-    let anchor = steps
-        .iter()
-        .position(|step| sites.contains(&step.at))
-        .ok_or("MessageContextMenu name load not decoded")?;
-    let message_channel_offset = steps[anchor..steps.len().min(anchor + ANCHOR)]
-        .iter()
-        .filter_map(|step| match step.op {
-            Op::Call(callee) => ix.func(callee).ok(),
-            _ => None,
-        })
-        .find_map(|check| {
-            let mut head = check.flat_steps();
-            head.truncate(CHECK);
-            head.iter().find_map(|step| match step.op {
-                Op::Offset { reg, base, offset }
-                    if reg == second
-                        && base != ix.isa.sp()
-                        && (0x100..=0x300).contains(&offset) =>
-                {
-                    Some(offset)
-                }
-                _ => None,
-            })
-        })
-        .ok_or("MessageContextMenu channel_id offset not found")?;
+    let cloned = cloned.ok_or("MessageContextMenu message clone not found")?;
+    let message_channel_offset = message_channel_offset(ix, &steps[cloned + 1..]);
 
     let regs = regs_of(ix, &steps);
-    let calls = steps
-        .iter()
-        .enumerate()
-        .filter_map(|(at, step)| match step.op {
-            Op::Call(callee) => Some((at, callee)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let calls = call_steps(&steps);
     let id_calls = calls.iter().filter_map(|&(at, callee)| {
         let named = matches!(regs[at][usize::from(value)], Val::Addr(_))
             && matches!(regs[at][usize::from(len)], Val::Imm(1..64));
         named.then_some(callee)
     });
     let with_id = most_common(id_calls, 3).ok_or("MenuItem::with_id not found")?;
-    // `with_icon` keeps the icon as a `u16` first thing.
+    // `with_icon` keeps the icon as a `u16` first thing; Canary 2.0.101441
+    // picks the slot by the item's tag first, 12 steps in.
     let stores_icon = |callee: usize| {
         ix.func(callee).is_ok_and(|func| {
-            func.flat_steps().iter().take(8).any(|step| {
+            func.flat_steps().iter().take(16).any(|step| {
                 matches!(step.op, Op::Store {
                value: Value::Reg(stored),
                size: 2,
@@ -610,6 +678,12 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
         .windows(2)
         .filter_map(|pair| (pair[0].1 == with_icon).then_some(pair[1].1));
     let vec_push = most_common(after_icon, 3).ok_or("Vec<MenuItem>::push not found")?;
+    if let Some(size) = inlined_push(ix, &steps, vec_push) {
+        return Err(format!(
+            "Vec<MenuItem>::push is inlined into the builder ({vec_push:#x} only grows the \
+             Vec, then the builder copies {size:#x} bytes): no append helper for the menu hook"
+        ));
+    }
     let push = ix.func(vec_push)?;
     let push_steps = push.flat_steps();
     let size = copies(ix, &push_steps, &regs_of(ix, &push_steps))
@@ -617,26 +691,14 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
         .map(|copy| copy.len)
         .ok_or("Vec<MenuItem>::push copy not found")?;
 
-    // `with_color` sits between `with_icon` and `push`, called with 2.
-    let mut setters = HashMap::<usize, bool>::new();
-    for window in calls.windows(3) {
-        let [(_, icon), (at, setter), (_, pushed)] = *window else {
-            continue;
-        };
-        if icon != with_icon || pushed != vec_push || setter == with_icon {
-            continue;
-        }
-        let danger = regs[at][usize::from(value)] == Val::Imm(2);
-        *setters.entry(setter).or_insert(true) &= danger;
-    }
-    let with_color = match setters
-        .into_iter()
-        .filter_map(|(setter, danger)| danger.then_some(setter))
-        .collect::<Vec<_>>()[..]
-    {
-        [only] => Some(only),
-        _ => None,
-    };
+    let with_color = with_color(
+        ix,
+        &build,
+        &calls,
+        &regs,
+        [with_icon, with_id, vec_push],
+        value,
+    );
 
     let mut decoded = Vec::new();
     let mut seen = HashSet::new();
@@ -700,8 +762,8 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
         message: usize::try_from(message).map_err(|err| err.to_string())?,
         message_id_offset: usize::try_from(channel_id_offset + 8).map_err(|err| err.to_string())?,
         channel_id_offset: usize::try_from(channel_id_offset).map_err(|err| err.to_string())?,
-        message_channel_offset: usize::try_from(message_channel_offset)
-            .map_err(|err| err.to_string())?,
+        message_channel_offset: message_channel_offset
+            .and_then(|offset| usize::try_from(offset).ok()),
         props_new,
         with_id,
         with_icon,
@@ -710,6 +772,451 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
         separator_tag: separator_tag(ix, &push, &layout),
         layout,
     })
+}
+
+/// The item size the builder copies right after calling `grow`, where it
+/// inlines `Vec<MenuItem>::push` (Canary 2.0.101441): the call after
+/// `with_icon` is then the `RawVec::grow_one` it makes when the `Vec` is
+/// full, and there is no append helper for the menu hook to detour.
+#[cfg(desktop_locators)]
+fn inlined_push(ix: &Index<'_>, steps: &[Step], grow: usize) -> Option<u64> {
+    const REACH: usize = 8;
+    const ITEM: std::ops::Range<u64> = 0x40..0x1000;
+    let len = ix.isa.arg(2)?;
+    let sizes = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.op == Op::Call(grow))
+        .filter_map(|(at, _)| {
+            let after = &steps[at + 1..];
+            let copy = after
+                .iter()
+                .take(REACH)
+                .position(|next| matches!(next.op, Op::Call(callee) if ix.is_block_copy(callee)))?;
+            after[..copy].iter().rev().find_map(|next| match next.op {
+                Op::Imm { reg, value } if reg == len && ITEM.contains(&value) => Some(value),
+                _ => None,
+            })
+        })
+        .collect::<Vec<_>>();
+    // Every push site must agree, and there must be a few.
+    let (&first, rest) = sizes.split_first()?;
+    (sizes.len() >= 3 && rest.iter().all(|&size| size == first)).then_some(first)
+}
+
+/// `MenuItem::with_color`, the small setter called with 2 (danger) within
+/// two calls after `with_icon`, and with nothing else. Up to 2.0.2 the builder
+/// calls it right before the push; 2.0.100825 builds the message's own
+/// actions (Delete Message among them) in a helper the builder calls, and
+/// runs another setter between the two there.
+#[cfg(desktop_locators)]
+fn with_color(
+    ix: &Index<'_>,
+    build: &Func<'_>,
+    calls: &[(usize, usize)],
+    regs: &[Regs],
+    [with_icon, with_id, vec_push]: [usize; 3],
+    value: Reg,
+) -> Option<usize> {
+    // The 2.0.2 setter is 33 bytes, a wrapper around the store.
+    const SETTER: usize = 0x80;
+    const AFTER: usize = 2;
+    let mut setters = HashMap::<usize, bool>::new();
+    let mut scan = |calls: &[(usize, usize)], regs: &[Regs]| {
+        for (index, &(_, callee)) in calls.iter().enumerate() {
+            if callee != with_icon {
+                continue;
+            }
+            for &(at, setter) in calls.iter().skip(index + 1).take(AFTER) {
+                if [with_icon, with_id, vec_push].contains(&setter) {
+                    break;
+                }
+                if !ix.func(setter).is_ok_and(|func| func.size() <= SETTER) {
+                    continue;
+                }
+                let danger = regs[at][usize::from(value)] == Val::Imm(2);
+                *setters.entry(setter).or_insert(true) &= danger;
+            }
+        }
+    };
+    scan(calls, regs);
+    let mut helpers = calls
+        .iter()
+        .map(|&(_, callee)| callee)
+        .filter(|&callee| callee != build.start)
+        .collect::<Vec<_>>();
+    helpers.sort_unstable();
+    helpers.dedup();
+    for helper in helpers {
+        let Ok(func) = ix.func(helper) else {
+            continue;
+        };
+        if !func.calls().contains(&with_icon) {
+            continue;
+        }
+        let steps = func.flat_steps();
+        let regs = regs_of(ix, &steps);
+        scan(&call_steps(&steps), &regs);
+    }
+    match setters
+        .into_iter()
+        .filter_map(|(setter, danger)| danger.then_some(setter))
+        .collect::<Vec<_>>()[..]
+    {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// Each call in `steps` with its step index.
+#[cfg(desktop_locators)]
+fn call_steps(steps: &[Step]) -> Vec<(usize, usize)> {
+    steps
+        .iter()
+        .enumerate()
+        .filter_map(|(at, step)| match step.op {
+            Op::Call(callee) => Some((at, callee)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `&message.channel_id`'s offset in the message the builder cloned, which
+/// `after` starts out holding in the return register: from the first call
+/// passed the clone that, within a call or two, takes the field's address
+/// into its second argument right at its head and calls with it, as the
+/// permission check's channel lookup does.
+#[cfg(desktop_locators)]
+fn message_channel_offset(ix: &Index<'_>, after: &[Step]) -> Option<isize> {
+    let mut passed = Vec::new();
+    flow::follow(ix.isa, after, ix.isa.ret(), |step, holds| {
+        if let Op::Call(callee) = step.op {
+            passed.extend(holding_args(ix, holds).into_iter().map(|arg| (callee, arg)));
+        }
+    });
+    passed
+        .into_iter()
+        .find_map(|(callee, arg)| channel_lookup(ix, callee, arg, 2))
+}
+
+/// The argument registers `holds` says carry the value.
+#[cfg(desktop_locators)]
+fn holding_args(ix: &Index<'_>, holds: &dyn Fn(Reg) -> bool) -> Vec<Reg> {
+    (0..4)
+        .filter_map(|index| ix.isa.arg(index))
+        .filter(|&arg| holds(arg))
+        .collect()
+}
+
+/// The field offset `func`'s head takes from the message in `entry` into its
+/// second argument, looking `depth - 1` calls deeper through the calls it
+/// passes the message on to.
+#[cfg(desktop_locators)]
+fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Option<isize> {
+    const CHECK: usize = 32;
+    let second = ix.isa.arg(1)?;
+    let mut head = ix.func(func).ok()?.flat_steps();
+    head.truncate(CHECK);
+    // The address goes straight into the lookup, not into a compare.
+    let passed_on = |at: usize| {
+        head[at + 1..]
+            .iter()
+            .take(3)
+            .take_while(|step| step.writes & 1 << second == 0 || flow::calls(step))
+            .any(flow::calls)
+    };
+    let mut found = None;
+    let mut deeper = Vec::new();
+    let mut index = 0;
+    flow::follow(ix.isa, &head, entry, |step, holds| {
+        let at = index;
+        index += 1;
+        match step.op {
+            Op::Offset { reg, base, offset }
+                if found.is_none()
+                    && reg == second
+                    && base != ix.isa.sp()
+                    && holds(base)
+                    && (0x100..=0x300).contains(&offset)
+                    && passed_on(at) =>
+            {
+                found = Some(offset);
+            }
+            Op::Call(callee) => {
+                deeper.extend(holding_args(ix, holds).into_iter().map(|arg| (callee, arg)));
+            }
+            _ => {}
+        }
+    });
+    found.or_else(|| {
+        (depth > 1)
+            .then(|| {
+                deeper
+                    .into_iter()
+                    .find_map(|(callee, arg)| channel_lookup(ix, callee, arg, depth - 1))
+            })
+            .flatten()
+    })
+}
+
+/// The menus Discord builds for one thing, a person or a channel, and the
+/// step that turns a builder's items into the menu it draws.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct TargetMenus {
+    /// Takes the person's id in the first argument after the return slot, by
+    /// value.
+    pub user: usize,
+    /// The same, with a channel's id.
+    pub channel: usize,
+    /// The same, with a server's id.
+    pub guild: usize,
+    /// `fn(out, &Vec<MenuItem>)` for the user, channel and server menu in that
+    /// order. Unlike the message menu, which hands its `Vec<MenuItem>` back to
+    /// its caller, these convert it themselves, so a row has to be in the vec
+    /// before the step runs. Windows compiles one step for all three and Linux
+    /// one per menu, so the addresses repeat with the build.
+    pub rows: [usize; 3],
+}
+
+/// The one builder that loads every one of `ids`, the ids Discord gives its
+/// own rows through `with_id`. Those are the client's own analytics names, so
+/// they outlive a menu being renamed.
+#[cfg(desktop_locators)]
+fn builder_of(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
+    let loaders = |needle: &[u8]| {
+        let mut found = ix
+            .text(needle)
+            .into_iter()
+            .flat_map(|hit| ix.loads_of(hit..hit + 1))
+            .filter_map(|(site, _)| ix.function(site))
+            .map(|func| func.start)
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    let (first, rest) = ids.split_first().ok_or("no ids to look for")?;
+    let mut found = loaders(first);
+    for needle in rest {
+        let also = loaders(needle);
+        found.retain(|start| also.contains(start));
+    }
+    if found.is_empty() {
+        found = builder_through_helpers(ix, &ids.iter().map(|id| loaders(id)).collect::<Vec<_>>());
+    }
+    one(&format!("the {what} menu builder"), &found)
+}
+
+/// 100825 builds part of the channel menu's rows in a helper the builder
+/// calls, so the builder is a function that loads each id itself or through
+/// one of its direct callees. `loaders` holds each id's loaders.
+#[cfg(desktop_locators)]
+fn builder_through_helpers(ix: &Index<'_>, loaders: &[Vec<usize>]) -> Vec<usize> {
+    let mut candidates = loaders
+        .iter()
+        .flatten()
+        .filter_map(|&start| ix.func(start).ok())
+        .flat_map(|func| {
+            let callers = func
+                .callers()
+                .iter()
+                .map(|caller| caller.start)
+                .collect::<Vec<_>>();
+            std::iter::once(func.start).chain(callers)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.retain(|&start| {
+        let Ok(func) = ix.func(start) else {
+            return false;
+        };
+        let mut reach = func.calls();
+        reach.push(start);
+        loaders
+            .iter()
+            .all(|id| id.iter().any(|loader| reach.contains(loader)))
+    });
+    // The favorites menu embeds the channel menu, so it reaches every id too:
+    // the builder is the candidate no other candidate is built around.
+    let outer = candidates
+        .iter()
+        .copied()
+        .filter(|&start| {
+            ix.func(start).is_ok_and(|func| {
+                func.calls()
+                    .iter()
+                    .any(|callee| *callee != start && candidates.contains(callee))
+            })
+        })
+        .collect::<Vec<_>>();
+    candidates.retain(|start| !outer.contains(start));
+    candidates
+}
+
+/// Steps looked at before a builder starts on its items.
+#[cfg(desktop_locators)]
+const MENU_HEAD: usize = 64;
+
+/// A menu built for one id, which comes in by value: nothing loads from that
+/// argument, which is what tells a snowflake from a pointer.
+#[cfg(desktop_locators)]
+fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
+    let id = ix
+        .isa
+        .slot_arg(0)
+        .ok_or("ISA has no first argument register")?;
+    let build = builder_of(ix, what, ids)?;
+    crate::locate::hookable(ix, build)?;
+    let func = ix.func(build)?;
+    if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+        return Err(format!("the {what} menu takes more than eight arguments"));
+    }
+    let steps = func.flat_steps();
+    let head = &steps[..steps.len().min(MENU_HEAD)];
+    let mut by_value = true;
+    flow::follow(ix.isa, head, id, |step, holds| match step.op {
+        Op::Load { base, .. } | Op::LoadPair { base, .. } if holds(base) => by_value = false,
+        _ => {}
+    });
+    if by_value {
+        Ok(build)
+    } else {
+        Err(format!("the {what} menu takes a pointer, not an id"))
+    }
+}
+
+/// The step `build` ends on, reading the `Vec<MenuItem>` it filled: its
+/// length at `+0x10`, over the pointer and capacity, and walking items
+/// `item_size` apart.
+///
+/// Windows compiles one step for all three menus. Linux compiles one per menu
+/// and reaches two of them through a thunk, so a builder calling no step
+/// itself is looked one call deeper, and no deeper than that, where a step
+/// stops belonging to this menu alone.
+#[cfg(desktop_locators)]
+fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
+    let vec = ix
+        .isa
+        .slot_arg(0)
+        .ok_or("ISA has no first argument register")?;
+    let walks = |callee: usize| {
+        crate::locate::hookable(ix, callee).is_ok()
+            && ix.func(callee).is_ok_and(|func| {
+                if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+                    return false;
+                }
+                let head = func.head(MENU_HEAD);
+                let reads_len = head.iter().any(|step| {
+                    matches!(
+                       step.op,
+                       Op::Load {
+                          base,
+                          offset: 0x10,
+                          size: 8,
+                          ..
+                       } if base == vec
+                    )
+                });
+                // The stride reaches the decoder as the `lea` onto the next item, or
+                // as the size an allocation is asked for, never as the `imul`.
+                let strides = head.iter().any(|step| match step.op {
+                    Op::Offset { offset, .. } => {
+                        usize::try_from(offset).is_ok_and(|at| at == item_size)
+                    }
+                    Op::Imm { value, .. } => {
+                        usize::try_from(value).is_ok_and(|size| size == item_size)
+                    }
+                    _ => false,
+                });
+                reads_len && strides
+            })
+    };
+    let mut calls = ix.func(build)?.calls();
+    calls.sort_unstable();
+    calls.dedup();
+    let direct = calls
+        .iter()
+        .copied()
+        .filter(|&callee| walks(callee))
+        .collect::<Vec<usize>>();
+    if !direct.is_empty() {
+        return only(direct, "the menu rows step");
+    }
+    let mut behind = Vec::new();
+    for callee in calls {
+        let Ok(func) = ix.func(callee) else {
+            continue;
+        };
+        behind.extend(func.calls().into_iter().filter(|&step| walks(step)));
+    }
+    only(behind, "the menu rows step")
+}
+
+/// The menus on a person, a channel and a server.
+///
+/// One builder covers every place a person is right clicked (the member list,
+/// a message's author, a voice channel, a DM) and names itself per place, so
+/// the row ids are what it is found by. The server's rows are all shared with
+/// a second menu drawing the same set elsewhere, which `MOVE_TO_MENU` is what
+/// tells apart. `item_size` is the `MenuItem` stride from the message menu's
+/// layout, which tells each menu's rows step from the other slice walks its
+/// builder calls.
+#[cfg(desktop_locators)]
+/// The menu builder for a person: it takes the person's id by value in its first argument after
+/// the return slot (`rdx` on x86-64 Windows). One builder covers every place a person is right
+/// clicked (the member list, a message's author, a voice channel, a DM) and names itself per
+/// place, so those row ids are what it is found by.
+#[cfg(desktop_locators)]
+pub fn user_menu_builder(ix: &Index<'_>) -> Found<usize> {
+    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+        return Err("target context menus are x86-64 only".to_owned());
+    }
+    target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])
+}
+
+#[cfg(desktop_locators)]
+pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+    let [user, channel, guild] = menu_builders(ix)?;
+    Ok(TargetMenus {
+        user,
+        channel,
+        guild,
+        rows: [
+            menu_rows(ix, user, item_size)?,
+            menu_rows(ix, channel, item_size)?,
+            menu_rows(ix, guild, item_size)?,
+        ],
+    })
+}
+
+/// The user, channel and server menu builders, without [`TargetMenus::rows`].
+#[cfg(desktop_locators)]
+pub fn menu_builders(ix: &Index<'_>) -> Found<[usize; 3]> {
+    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+        return Err("target context menus are x86-64 only".to_owned());
+    }
+    let user = target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])?;
+    let channel = target_menu(
+        ix,
+        "channel",
+        &[
+            b"COLLAPSE_ALL_CATEGORIES",
+            b"EDIT_CHANNEL",
+            b"COPY_ID_CHANNEL",
+        ],
+    )?;
+    let guild = target_menu(
+        ix,
+        "server",
+        &[
+            b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
+            b"MOVE_TO_MENU",
+            b"REPORT_SERVER_NO_NAME",
+        ],
+    )?;
+    Ok([user, channel, guild])
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its
@@ -745,4 +1252,248 @@ pub fn icon_names(image: &Image<'_>) -> Found<Vec<String>> {
         return Err(format!("icon table holds {} names", names.len()));
     }
     Ok(names)
+}
+
+/// Where a `MenuItem::Action` record keeps its icon, and the icon names its
+/// ids index ([`icon_names`]): what the loader writes into its menu entries so
+/// each shows its own icon instead of the one of the native entry it copies.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MenuIcon {
+    /// The icon's `u16` in a record ([`MenuLayout::props`] plus its offset in
+    /// the props).
+    pub field: usize,
+    /// What `props_new` puts there: no icon.
+    pub none: u16,
+    /// Mana's icon names in id order ([`icon_names`]).
+    pub names: Vec<String>,
+}
+
+impl MenuIcon {
+    /// The id of the icon `name` (`Copy` for `icons/Copy.svg`), `None` for a name the client has
+    /// no icon of.
+    #[must_use]
+    pub fn id(&self, name: &str) -> Option<u16> {
+        let at = self
+            .names
+            .binary_search_by(|probe| probe.as_str().cmp(name))
+            .ok()?;
+        u16::try_from(at).ok().filter(|&id| id != self.none)
+    }
+}
+
+/// Message menu entries (by element id) and their icons on 2.0.101321, which
+/// tell whether the ids are the sorted names.
+#[cfg(desktop_locators)]
+const KNOWN_ICONS: &[(&str, &str)] = &[
+    ("copy", "Copy"),
+    ("copy-native-link", "Link"),
+    ("search-google", "MagnifyingGlass"),
+    ("save-voice-message-audio", "Download"),
+    ("message-details", "CircleInformation"),
+];
+
+/// [`MenuIcon`] from the message menu's `with_icon` (x86-64):
+///
+/// - `with_icon(out, item, icon)` keeps the icon in a stack slot and hands
+///   its address to a core that takes the item's props (null for another
+///   variant) and stores the `u16` into them:
+///   `movzx ecx, word ptr [rdi]; mov word ptr [rax + field], cx`. Exactly one
+///   such store into a field of the props, in `with_icon` or a function it
+///   calls (2.0.101321: `+0x1c8` of the props, `+0x1e8` of the record);
+/// - `props_new` fills that field with ones (`or word ptr [rax + field], -1`):
+///   the no-icon value;
+/// - the ids are the sorted names of the icon table ([`check_icon_ids`]).
+#[cfg(desktop_locators)]
+pub fn menu_icon(ix: &Index<'_>, menu: &MessageMenu) -> Found<MenuIcon> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+        return Err("menu icons are x86-64 only".to_owned());
+    }
+    let decode = |start: usize| -> Found<Vec<iced_x86::Instruction>> {
+        let func = ix.func(start)?;
+        let code = ix
+            .image
+            .read(func.start, func.size())
+            .ok_or_else(|| format!("{start:#x} is not readable"))?;
+        let mut decoder = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE);
+        let mut out = Vec::new();
+        while decoder.can_decode() {
+            out.push(decoder.decode());
+        }
+        Ok(out)
+    };
+    let props_size = menu.layout.props_size as u64;
+    let in_props = |insn: &iced_x86::Instruction| {
+        insn.op0_kind() == OpKind::Memory
+            && insn.memory_size().size() == 2
+            && insn.memory_index() == Register::None
+            && !matches!(insn.memory_base(), Register::RSP | Register::RBP)
+            && (8..props_size).contains(&insn.memory_displacement64())
+    };
+    let mut candidates = vec![menu.with_icon];
+    candidates.extend(ix.func(menu.with_icon)?.calls());
+    let mut fields = Vec::new();
+    for start in candidates {
+        for insn in decode(start)? {
+            if insn.mnemonic() == Mnemonic::Mov
+                && in_props(&insn)
+                && insn.op1_kind() == OpKind::Register
+            {
+                fields.push(insn.memory_displacement64());
+            }
+        }
+    }
+    fields.sort_unstable();
+    fields.dedup();
+    let [offset] = fields[..] else {
+        return Err(format!(
+            "MenuItem::with_icon stores {fields:x?} into the props"
+        ));
+    };
+    let fills = decode(menu.props_new)?.into_iter().any(|insn| {
+        in_props(&insn)
+            && insn.memory_displacement64() == offset
+            && insn.op1_kind() != OpKind::Register
+            && matches!(insn.mnemonic(), Mnemonic::Or | Mnemonic::Mov)
+            && insn.immediate(1) as u16 == u16::MAX
+    });
+    if !fills {
+        return Err(format!(
+            "MenuItemProps::new does not fill the icon at {offset:#x} with ones"
+        ));
+    }
+    let icon = MenuIcon {
+        field: menu.layout.props + usize::try_from(offset).map_err(|err| err.to_string())?,
+        none: u16::MAX,
+        names: icon_names(ix.image)?,
+    };
+    if icon.field + 2 > menu.layout.size {
+        return Err(format!("the icon at {:#x} is past the record", icon.field));
+    }
+    check_icon_ids(ix, menu, &icon)?;
+    Ok(icon)
+}
+
+/// Every constant the message menu's builder hands `with_icon` names an icon,
+/// and its entries of [`KNOWN_ICONS`] (by element id) get theirs: at least
+/// one of them is there, and none has another icon.
+#[cfg(desktop_locators)]
+fn check_icon_ids(ix: &Index<'_>, menu: &MessageMenu, icon: &MenuIcon) -> Found<()> {
+    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
+        return Err("ISA has no setter argument registers".to_owned());
+    };
+    let steps = ix.func(menu.build_fn)?.flat_steps();
+    let regs = regs_of(ix, &steps);
+    let calls = call_steps(&steps);
+    let constant = |at: usize| match regs[at][usize::from(value)] {
+        Val::Imm(id) => usize::try_from(id).ok(),
+        _ => None,
+    };
+    let ids = calls
+        .iter()
+        .filter(|&&(_, callee)| callee == menu.with_icon)
+        .filter_map(|&(at, _)| constant(at))
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Err("the message menu's builder hands with_icon no constant".to_owned());
+    }
+    if let Some(bad) = ids.iter().find(|&&id| id >= icon.names.len()) {
+        return Err(format!(
+            "with_icon is handed {bad:#x}, past the {} icon names",
+            icon.names.len()
+        ));
+    }
+    let mut agreed = 0;
+    for (index, &(at, callee)) in calls.iter().enumerate() {
+        let (Val::Addr(text), Val::Imm(length)) =
+            (regs[at][usize::from(value)], regs[at][usize::from(len)])
+        else {
+            continue;
+        };
+        let Some(&(_, expected)) = (callee == menu.with_id)
+            .then(|| usize::try_from(length).ok())
+            .flatten()
+            .and_then(|length| ix.image.read(text, length))
+            .and_then(|id| KNOWN_ICONS.iter().find(|(known, _)| known.as_bytes() == id))
+        else {
+            continue;
+        };
+        let Some(id) = calls[index + 1..]
+            .iter()
+            .take(2)
+            .find(|&&(_, next)| next == menu.with_icon)
+            .and_then(|&(at, _)| constant(at))
+        else {
+            continue;
+        };
+        let name = icon.names.get(id).map(String::as_str);
+        if name != Some(expected) {
+            return Err(format!(
+                "the message menu's icon {id:#x} is {name:?}, not {expected}"
+            ));
+        }
+        agreed += 1;
+    }
+    if agreed == 0 {
+        return Err("no message menu entry with a known icon to check the ids by".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::MenuIcon;
+
+    #[test]
+    fn an_icon_id_is_its_names_index_and_unknown_names_have_none() {
+        let icon = MenuIcon {
+            field: 0x1e8,
+            none: u16::MAX,
+            names: ["Copy", "Download", "Link", "Trash"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        assert_eq!(icon.id("Copy"), Some(0));
+        assert_eq!(icon.id("Trash"), Some(3));
+        assert_eq!(icon.id("trash"), None, "names are matched as they are");
+        assert_eq!(icon.id("Speaker"), None);
+        assert_eq!(icon.id(""), None);
+    }
+}
+
+#[cfg(test)]
+mod submenu_tests {
+    use super::{SubmenuLayout, pick};
+
+    const fn layout(tag: u64) -> SubmenuLayout {
+        SubmenuLayout {
+            tag,
+            builder: 8,
+            kind: 0x18,
+            kind_value: 2,
+            props: 0x30,
+            props_size: 0x1e8,
+        }
+    }
+
+    #[test]
+    fn constructors_that_agree_give_their_layout_without_the_anchor() {
+        let found = pick(vec![layout(1), layout(1)], || unreachable!());
+        assert_eq!(found, Ok(layout(1)));
+    }
+
+    #[test]
+    fn add_to_group_settles_two_variants_of_one_payload() {
+        // Canary 2.0.101441: tag 0 ("Move to Category") and tag 1 ("Add to Group").
+        let found = pick(vec![layout(0), layout(1), layout(0)], || vec![layout(1)]);
+        assert_eq!(found, Ok(layout(1)));
+    }
+
+    #[test]
+    fn no_constructor_or_no_single_anchor_is_a_miss() {
+        assert!(pick(Vec::new(), Vec::new).is_err_and(|e| e.contains("no MenuItem::submenu")));
+        let both = || vec![layout(0), layout(1)];
+        assert!(pick(vec![layout(0), layout(1)], both).is_err_and(|e| e.contains("disagree")));
+        assert!(pick(vec![layout(0), layout(1)], Vec::new).is_err_and(|e| e.contains("0 of them")));
+    }
 }

@@ -47,7 +47,8 @@
 use crate::commands::{APP_ID, Args, FnCmd, Subcommand};
 use crate::state::Shared;
 use phoecord_core::{
-    Event, EventKind, Host, Manifest, MenuEntry, Plugin, TIMER_EVENT, UiEvent, Val, Verdict,
+    Event, EventKind, Host, Manifest, MenuEntry, MenuWhen, Plugin, TIMER_EVENT, UiEvent, Val,
+    Verdict,
 };
 
 /// Message context menu entries (Phoenix, task 2.4.2 d): the script's "Silent Delete" and
@@ -652,8 +653,9 @@ impl SilentDelete {
                 m.authors = vec!["Cheterin Group".into()];
                 m.vencord = Some("SilentDelete".into());
                 m.menu = vec![
-                    MenuEntry::new(MENU_DELETE, "menu-silent-delete"),
-                    MenuEntry::new(MENU_HISTORY, "menu-silent-delete-history"),
+                    MenuEntry::new(MENU_DELETE, "menu-silent-delete")
+                        .with_icon("Trash")
+                        .when(MenuWhen::OwnMessage),
                 ];
                 m
             },
@@ -1108,7 +1110,7 @@ mod tests {
     fn menu_entries_start_a_silent_delete() {
         let p = SilentDelete::new();
         let ids: Vec<&str> = p.manifest().menu.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, [MENU_DELETE, MENU_HISTORY]);
+        assert_eq!(ids, [MENU_DELETE], "no Silent Delete History entry");
         let mut h = Rec::default();
         click_menu(&p, &mut h, MENU_DELETE);
         assert_eq!(h.scheduled.len(), 1, "{:?}", h.scheduled);
@@ -1122,7 +1124,5 @@ mod tests {
             .next()
             .map(|j| j.delete_setting);
         assert!(job.is_some());
-        click_menu(&p, &mut h, MENU_HISTORY);
-        assert_eq!(h.scheduled.len(), 2);
     }
 }

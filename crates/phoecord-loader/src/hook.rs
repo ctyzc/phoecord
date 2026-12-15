@@ -1,18 +1,30 @@
 //! Inline detours (`retour`), installed and removed with every other thread of the process
 //! suspended.
 //!
+//! The same engine on Windows and on Linux (task 3.4.3). Under it, the detour that relocates the
+//! target's first instructions into a trampoline within ±2 GB of it is `retour::RawDetour` on
+//! Windows and [`crate::linux::detour::RawDetour`] on Linux (`retour` does not build for x86-64
+//! Linux); holding the other threads still is `SuspendThread` and `GetThreadContext` here, a
+//! signal handler that parks each thread on Linux ([`crate::linux::suspend`]).
+//!
 //! Creating a detour (trampoline allocation, instruction decoding) happens first, with the
 //! process running. Only the final patch (`enable` / `disable`) runs inside the suspended window,
 //! and nothing in that window allocates or logs: a suspended thread may hold the heap lock.
 //! If a suspended thread's instruction pointer sits inside a function about to be patched, the
 //! threads are resumed and the attempt is retried a few times instead of patching under it.
 
+#[cfg(target_os = "linux")]
+use crate::linux::detour::RawDetour;
+#[cfg(target_os = "macos")]
+use crate::macos::detour::RawDetour;
+#[cfg(windows)]
 use retour::RawDetour;
 use std::{
     fmt,
     mem::ManuallyDrop,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     System::{
@@ -20,8 +32,8 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
         Threading::{
-            GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, Sleep,
-            SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+            GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+            THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
         },
     },
 };
@@ -29,24 +41,54 @@ use windows_sys::Win32::{
 #[derive(Debug)]
 pub enum HookError {
     Detour(String),
+    /// A patch that failed while the other threads were held: a fixed text, since nothing in
+    /// that window may allocate (Linux).
+    Patch(&'static str),
     /// Another thread kept executing inside a patch site; nothing was patched.
     Busy,
     /// A thread of the process could not be suspended.
     Suspend,
+    /// Linux: a thread did not stop, and which (made once the others run again).
+    Stuck(String),
 }
 
 impl fmt::Display for HookError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HookError::Detour(e) => write!(f, "detour error: {e}"),
+            HookError::Patch(e) => write!(f, "patch error: {e}"),
             HookError::Busy => f.write_str("a thread was executing inside the patch site"),
             HookError::Suspend => f.write_str("could not suspend all threads"),
+            HookError::Stuck(why) => write!(f, "could not suspend all threads: {why}"),
         }
     }
 }
 
 impl std::error::Error for HookError {}
 
+#[cfg(target_os = "linux")]
+impl From<crate::linux::detour::DetourError> for HookError {
+    fn from(e: crate::linux::detour::DetourError) -> Self {
+        use crate::linux::detour::DetourError;
+        match e {
+            DetourError::Setup(s) => HookError::Detour(s),
+            DetourError::Patch(s) => HookError::Patch(s),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<crate::macos::detour::DetourError> for HookError {
+    fn from(e: crate::macos::detour::DetourError) -> Self {
+        use crate::macos::detour::DetourError;
+        match e {
+            DetourError::Setup(s) => HookError::Detour(s),
+            DetourError::Patch(s) => HookError::Patch(s),
+        }
+    }
+}
+
+#[cfg(windows)]
 impl From<retour::Error> for HookError {
     fn from(e: retour::Error) -> Self {
         HookError::Detour(e.to_string())
@@ -61,7 +103,7 @@ const PATCH_SPAN: usize = 16;
 /// of its own both to create and to patch a detour, so a thread suspended while creating or
 /// dropping one would block the patching thread for ever; and two threads suspending "all other
 /// threads" at once would suspend each other.
-fn serial() -> MutexGuard<'static, ()> {
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     // The lock guards no data, so a panic while it was held leaves nothing broken.
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
@@ -107,10 +149,12 @@ impl Hook {
 }
 
 /// All suspended threads of this process except the caller, resumed on drop.
+#[cfg(windows)]
 struct Suspended {
     handles: Vec<HANDLE>,
 }
 
+#[cfg(windows)]
 impl Suspended {
     fn thread_ids() -> Option<Vec<u32>> {
         // SAFETY: plain Win32 calls; the snapshot handle is closed below and `entry.dwSize` is set
@@ -193,6 +237,7 @@ impl Suspended {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Suspended {
     fn drop(&mut self) {
         for &h in &self.handles {
@@ -212,12 +257,23 @@ pub(crate) fn while_suspended<R>(
 ) -> Result<R, HookError> {
     // Taken before the first thread is suspended, released after the last one is resumed.
     let _serial = serial();
+    // Linux: a round a thread did not answer is tried again after a growing pause (a thread in an
+    // uninterruptible wait answers once it is out).
+    let mut stuck = 0u32;
     for _ in 0..20 {
-        let guard = Suspended::all_other_threads()?;
+        let guard = match Suspended::all_other_threads() {
+            Ok(g) => g,
+            Err(HookError::Stuck(_)) if stuck < 6 => {
+                stuck += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20u64 << stuck));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if guard.any_inside(sites) {
             drop(guard);
-            // SAFETY: plain Win32 call; gives the busy thread time to leave.
-            unsafe { Sleep(1) };
+            // Gives the busy thread time to leave.
+            std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
         }
         let r = patch();
@@ -225,6 +281,40 @@ pub(crate) fn while_suspended<R>(
         return Ok(r);
     }
     Err(HookError::Busy)
+}
+
+/// Linux: the other threads parked in a signal handler ([`crate::linux::suspend`]), released on
+/// drop.
+#[cfg(target_os = "linux")]
+struct Suspended(crate::linux::suspend::Suspended);
+
+#[cfg(target_os = "linux")]
+impl Suspended {
+    fn all_other_threads() -> Result<Suspended, HookError> {
+        crate::linux::suspend::Suspended::all_other_threads().map(Suspended)
+    }
+
+    fn any_inside(&self, sites: &[usize]) -> bool {
+        self.0.any_inside(sites, PATCH_SPAN)
+    }
+}
+
+/// macOS: the other threads held by Mach's `thread_suspend` ([`crate::macos::suspend`]), resumed
+/// on drop.
+#[cfg(target_os = "macos")]
+struct Suspended(crate::macos::suspend::Suspended);
+
+#[cfg(target_os = "macos")]
+impl Suspended {
+    fn all_other_threads() -> Result<Suspended, HookError> {
+        crate::macos::suspend::Suspended::all_other_threads()
+            .map(Suspended)
+            .ok_or(HookError::Suspend)
+    }
+
+    fn any_inside(&self, sites: &[usize]) -> bool {
+        self.0.any_inside(sites, PATCH_SPAN)
+    }
 }
 
 /// A set of detours installed and removed together.
@@ -300,6 +390,33 @@ impl HookSet {
     pub fn uninstall_all(&self) -> Result<(), HookError> {
         self.set_all(false)
     }
+
+    /// Takes out the hooks added after the set held `len`, so a caller whose install failed half
+    /// way leaves the set as it found it: the ones already enabled are disabled first, then all
+    /// of them are dropped. On an error they stay in the set (a detour that may still be
+    /// active is never dropped).
+    pub fn roll_back(&mut self, len: usize) -> Result<(), HookError> {
+        if len >= self.hooks.len() {
+            return Ok(());
+        }
+        let added = &self.hooks[len..];
+        let sites: Vec<usize> = added
+            .iter()
+            .filter(|h| h.is_enabled())
+            .map(|h| h.target)
+            .collect();
+        if !sites.is_empty() {
+            while_suspended(&sites, || {
+                for h in added.iter().filter(|h| h.is_enabled()) {
+                    // SAFETY: other threads are suspended and none is inside a patch site.
+                    unsafe { h.set_enabled(false)? };
+                }
+                Ok::<(), HookError>(())
+            })??;
+        }
+        self.hooks.truncate(len);
+        Ok(())
+    }
 }
 
 /// The hooks of this process, so that unloading the DLL can remove them.
@@ -341,6 +458,92 @@ mod tests {
             assert_eq!(orig(3), 7);
             set.uninstall_all().unwrap();
             assert_eq!(target(3), 7); // restored
+        }
+    }
+
+    #[inline(never)]
+    extern "C" fn kept(x: i32) -> i32 {
+        std::hint::black_box(x) + 10
+    }
+
+    #[inline(never)]
+    extern "C" fn rolled(x: i32) -> i32 {
+        std::hint::black_box(x) + 20
+    }
+
+    extern "C" fn plus_1000(x: i32) -> i32 {
+        std::hint::black_box(x) + 1000
+    }
+
+    /// A failed install takes out only what it added, enabled or not; the rest stays as it was.
+    #[test]
+    fn roll_back_takes_out_only_the_hooks_added_after() {
+        let f = |f: extern "C" fn(i32) -> i32| f as *const ();
+        let mut set = HookSet::new();
+        // SAFETY: all three functions share the signature `extern "C" fn(i32) -> i32`.
+        unsafe { set.add(f(kept), f(plus_1000)) }.unwrap();
+        set.install_all().unwrap();
+        let before = set.len();
+        // SAFETY: as above.
+        unsafe { set.add(f(rolled), f(plus_1000)) }.unwrap();
+        set.install_all().unwrap();
+        assert_eq!(rolled(1), 1001);
+        set.roll_back(before).unwrap();
+        assert_eq!(set.len(), before);
+        assert_eq!(rolled(1), 21, "the rolled back detour is gone");
+        assert_eq!(kept(1), 1001, "the earlier one stays installed");
+        // Added and never installed: taken out the same way.
+        // SAFETY: as above.
+        unsafe { set.add(f(rolled), f(plus_1000)) }.unwrap();
+        set.roll_back(before).unwrap();
+        assert_eq!(set.len(), before);
+        set.roll_back(before + 5).unwrap();
+        set.uninstall_all().unwrap();
+        assert_eq!(kept(1), 11);
+    }
+
+    #[inline(never)]
+    extern "C" fn busy(x: i32) -> i32 {
+        std::hint::black_box(x).wrapping_mul(3)
+    }
+
+    extern "C" fn busy_detour(x: i32) -> i32 {
+        std::hint::black_box(x).wrapping_mul(3).wrapping_add(1)
+    }
+
+    /// Threads keep calling the target while it is hooked and unhooked: each call sees the whole
+    /// original or the whole detour, never a half-written jump.
+    #[test]
+    fn hooking_under_busy_threads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let f = |f: extern "C" fn(i32) -> i32| f as *const ();
+        let stop = Arc::new(AtomicBool::new(false));
+        let callers: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut calls = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let r = busy(7);
+                        assert!(r == 21 || r == 22, "a call returned {r}");
+                        calls += 1;
+                    }
+                    calls
+                })
+            })
+            .collect();
+        let mut set = HookSet::new();
+        // SAFETY: both functions share the signature `extern "C" fn(i32) -> i32`.
+        unsafe { set.add(f(busy), f(busy_detour)) }.unwrap();
+        for _ in 0..50 {
+            set.install_all().unwrap();
+            assert_eq!(busy(7), 22);
+            set.uninstall_all().unwrap();
+            assert_eq!(busy(7), 21);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for c in callers {
+            assert!(c.join().unwrap() > 0);
         }
     }
 

@@ -10,34 +10,44 @@
 //! Most of that data already reaches the client; the client just hides it. This port collects it
 //! from the gateway and shows it with a command, without changing any traffic:
 //! - `communication_disabled_until` of members (timeouts) from `GUILD_MEMBER_ADD/UPDATE`,
-//!   `GUILD_MEMBERS_CHUNK`, `GUILD_CREATE.members` and your own entry of `READY.merged_members`;
+//!   `GUILD_MEMBERS_CHUNK`, `GUILD_MEMBER_LIST_UPDATE` (the member list on screen), `GUILD_CREATE.members` and your own entry of `READY.merged_members`;
 //! - per server: paused invites and DMs (`incidents_data.invites_disabled_until`,
 //!   `dms_disabled_until`, the `INVITES_DISABLED` feature) and community/discovery features.
 //!
-//! `/phoecord hiddenthings [timeouts|servers]` prints what was seen; expired timeouts and
-//! incidents are left out. It keeps ids, names and timestamps only, bounded ([`MAX_TIMEOUTS`]
+//! `/phoecord hiddenthings [timeouts|servers]` prints what was seen (no context menu entry:
+//! Vencord's plugin has none). Expired
+//! timeouts and incidents are left out. It keeps ids, names and timestamps only, bounded ([`MAX_TIMEOUTS`]
 //! members).
 //!
 //! Switching it on: `[plugins.show_hidden_things] enabled = true` (off by default). It never
-//! rewrites a payload, so there is no extra switch and no added ban risk. The settings of
-//! Vencord (`showTimeouts`, `showInvitesPaused`, `showModView`, `disableDiscoveryFilters`,
-//! `disableDisallowedDiscoveryFilters`) are accepted by `import-vencord` but only mean something
-//! once the on-screen part exists.
+//! rewrites a payload, so there is no extra switch and no added ban risk. Of Vencord's settings,
+//! `showTimeouts` and `showModView` switch the parts on screen (below); `showInvitesPaused`,
+//! `disableDiscoveryFilters` and `disableDisallowedDiscoveryFilters` are accepted by
+//! `import-vencord` and do nothing yet.
 //!
-//! Not ported (Phase 2, needs UI hooks): the timeout icon next to a member, the "invites paused"
-//! banner in the invite dialog, the mod view side panel (it also needs the member's moderation
-//! data, which Discord only sends to people with the permission), and the discovery filter
-//! changes (they are client-side checks on the search request, not data).
+//! On screen (P.3): the loader reads [`shared_hidden`], the model this plugin fills. With
+//! `showTimeouts` a timed-out member gets a timeout mark after their name in the member list
+//! ([`Hidden::timed_out`]); with `showModView` the profile opened in a server gets a "Moderator
+//! view" section ([`Hidden::mod_view`]): the timeout's end, when the member joined, their member
+//! flags and unusual DM activity, the fields Discord's mod view shows that reach every member.
+//!
+//! Not ported: the timeout icon in the chat's message header, the "invites paused" banner in the
+//! invite dialog (not located), Discord's own mod view panel and its context menu entry (the
+//! section stands in for it), and the discovery filter changes (client-side checks on the search
+//! request, not data).
 
 use crate::commands::{FnCmd, Subcommand};
-use crate::state::{Shared, Users, is_one_of};
+use crate::state::{Users, is_one_of};
 use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Val, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLUGIN_ID: &str = "show_hidden_things";
 /// Most timed-out members kept.
 pub const MAX_TIMEOUTS: usize = 2000;
+/// Most members whose moderator view is kept.
+pub const MAX_MEMBERS: usize = 10_000;
 const LIST_LIMIT: usize = 40;
 /// Guild features worth showing.
 const FEATURES: &[&str] = &[
@@ -57,6 +67,7 @@ const EVENTS: &[&str] = &[
     "GUILD_MEMBER_UPDATE",
     "GUILD_MEMBER_REMOVE",
     "GUILD_MEMBERS_CHUNK",
+    "GUILD_MEMBER_LIST_UPDATE",
 ];
 
 #[derive(Default)]
@@ -68,11 +79,88 @@ struct GuildInfo {
     dms_until: Option<String>,
 }
 
+/// A member flag the moderator view shows (Discord's `GuildMemberFlags`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberFlag {
+    /// Left and joined the server again.
+    DidRejoin,
+    CompletedOnboarding,
+    /// Let in without the server's verification.
+    BypassesVerification,
+    /// Held by AutoMod for their username or display name.
+    QuarantinedName,
+}
+
+impl MemberFlag {
+    const ALL: [(MemberFlag, i64); 4] = [
+        (MemberFlag::DidRejoin, 1 << 0),
+        (MemberFlag::CompletedOnboarding, 1 << 1),
+        (MemberFlag::BypassesVerification, 1 << 2),
+        (MemberFlag::QuarantinedName, 1 << 7),
+    ];
+
+    fn of(bits: i64) -> Vec<MemberFlag> {
+        MemberFlag::ALL
+            .iter()
+            .filter(|(_, bit)| bits & bit != 0)
+            .map(|(flag, _)| *flag)
+            .collect()
+    }
+}
+
+/// What a member object tells beyond the timeout.
+#[derive(Clone, Default)]
+struct MemberInfo {
+    joined_at: Option<String>,
+    flags: i64,
+    unusual_dm_until: Option<String>,
+}
+
+/// One member's moderator view, as a UI shows it. Times are ISO 8601 UTC, as Discord sends them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModView {
+    /// The end of a timeout still running.
+    pub timeout_until: Option<String>,
+    pub joined_at: Option<String>,
+    pub flags: Vec<MemberFlag>,
+    /// The end of an unusual DM activity flag still running.
+    pub unusual_dm_until: Option<String>,
+}
+
+/// Vencord's switches for the parts on screen; both on by default, as in Vencord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Options {
+    show_timeouts: bool,
+    show_mod_view: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            show_timeouts: true,
+            show_mod_view: true,
+        }
+    }
+}
+
+impl Options {
+    fn read(host: &dyn Host) -> Options {
+        let on = |key: &str| host.setting(key).and_then(|v| v.as_bool()).unwrap_or(true);
+        Options {
+            show_timeouts: on("showTimeouts"),
+            show_mod_view: on("showModView"),
+        }
+    }
+}
+
 struct State {
     guilds: HashMap<u64, GuildInfo>,
     /// (guild, user) -> ISO time the timeout ends.
     timeouts: BTreeMap<(u64, u64), String>,
+    /// (guild, user) -> what the moderator view shows.
+    members: HashMap<(u64, u64), MemberInfo>,
     users: Users,
+    options: Options,
 }
 
 impl Default for State {
@@ -80,7 +168,9 @@ impl Default for State {
         State {
             guilds: HashMap::new(),
             timeouts: BTreeMap::new(),
+            members: HashMap::new(),
             users: Users::with_capacity(2000),
+            options: Options::default(),
         }
     }
 }
@@ -162,6 +252,23 @@ impl State {
         let Some(user) = m.id_at(&["user", "id"]).or_else(|| m.id_at(&["user_id"])) else {
             return;
         };
+        if let Some(u) = m.get("user") {
+            self.users.learn(u);
+        }
+        let known = self.members.contains_key(&(guild, user));
+        if known || self.members.len() < MAX_MEMBERS {
+            let info = self.members.entry((guild, user)).or_default();
+            // An update may leave a field out: keep what it does not mention.
+            if let Some(v) = m.get("joined_at") {
+                info.joined_at = v.as_str().map(str::to_string);
+            }
+            if let Some(v) = m.get("flags").and_then(Val::as_i64) {
+                info.flags = v;
+            }
+            if let Some(v) = m.get("unusual_dm_activity_until") {
+                info.unusual_dm_until = v.as_str().map(str::to_string);
+            }
+        }
         if let Some(v) = m.get("communication_disabled_until") {
             match v.as_str() {
                 Some(until) => {
@@ -205,6 +312,7 @@ impl State {
                 {
                     self.guilds.remove(&id);
                     self.timeouts.retain(|(g, _), _| *g != id);
+                    self.members.retain(|(g, _), _| *g != id);
                 }
             }
             "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
@@ -215,6 +323,19 @@ impl State {
             "GUILD_MEMBER_REMOVE" => {
                 if let (Some(gid), Some(u)) = (d.id_at(&["guild_id"]), d.id_at(&["user", "id"])) {
                     self.timeouts.remove(&(gid, u));
+                    self.members.remove(&(gid, u));
+                }
+            }
+            "GUILD_MEMBER_LIST_UPDATE" => {
+                if let Some(gid) = d.id_at(&["guild_id"]) {
+                    for op in d.get("ops").map(Val::as_list).unwrap_or(&[]) {
+                        let items = op.get("items").map(Val::as_list).unwrap_or(&[]);
+                        for item in items.iter().chain(op.get("item")) {
+                            if let Some(m) = item.get("member") {
+                                self.member(gid, m);
+                            }
+                        }
+                    }
                 }
             }
             "GUILD_MEMBERS_CHUNK" => {
@@ -236,11 +357,15 @@ impl State {
             .unwrap_or_else(|| format!("server {id}"))
     }
 
-    fn render(&self, what: &str, now: i64) -> String {
+    /// What was seen, of every server or only of `only`.
+    fn render(&self, what: &str, only: Option<u64>, now: i64) -> String {
         let mut sections = Vec::new();
         if what != "timeouts" {
             let mut lines = Vec::new();
             for (id, g) in &self.guilds {
+                if only.is_some_and(|o| o != *id) {
+                    continue;
+                }
                 let mut tags = Vec::new();
                 if g.invites_until.as_deref().is_some_and(|u| active(u, now))
                     || g.features.contains("INVITES_DISABLED")
@@ -266,7 +391,7 @@ impl State {
             let live: Vec<_> = self
                 .timeouts
                 .iter()
-                .filter(|(_, u)| active(u, now))
+                .filter(|((g, _), u)| only.is_none_or(|o| o == *g) && active(u, now))
                 .collect();
             if !live.is_empty() {
                 let mut text = format!("Timed-out members ({}):", live.len());
@@ -292,13 +417,70 @@ impl State {
     }
 }
 
+/// What the plugin saw: the model a UI reads.
+#[derive(Default)]
+pub struct Hidden(Mutex<State>);
+
+impl Hidden {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `user` is timed out in `guild` now, with `showTimeouts` on.
+    pub fn timed_out(&self, guild: u64, user: u64) -> bool {
+        self.timed_out_at(guild, user, now_secs())
+    }
+
+    fn timed_out_at(&self, guild: u64, user: u64, now: i64) -> bool {
+        let st = self.lock();
+        st.options.show_timeouts
+            && st
+                .timeouts
+                .get(&(guild, user))
+                .is_some_and(|u| active(u, now))
+    }
+
+    /// `user`'s moderator view in `guild`, with `showModView` on; `None` for a member never seen
+    /// or one with nothing to show.
+    pub fn mod_view(&self, guild: u64, user: u64) -> Option<ModView> {
+        self.mod_view_at(guild, user, now_secs())
+    }
+
+    fn mod_view_at(&self, guild: u64, user: u64, now: i64) -> Option<ModView> {
+        let st = self.lock();
+        if !st.options.show_mod_view {
+            return None;
+        }
+        let live = |u: &Option<String>| u.clone().filter(|u| active(u, now));
+        let info = st.members.get(&(guild, user)).cloned().unwrap_or_default();
+        let view = ModView {
+            timeout_until: live(&st.timeouts.get(&(guild, user)).cloned()),
+            joined_at: info.joined_at,
+            flags: MemberFlag::of(info.flags),
+            unusual_dm_until: live(&info.unusual_dm_until),
+        };
+        (view != ModView::default()).then_some(view)
+    }
+}
+
+/// The model the built-in plugin fills, which a UI hook in the same process reads.
+pub fn shared_hidden() -> Arc<Hidden> {
+    static SHARED: OnceLock<Arc<Hidden>> = OnceLock::new();
+    SHARED.get_or_init(Arc::default).clone()
+}
+
 pub struct ShowHiddenThings {
     manifest: Manifest,
-    state: Shared<State>,
+    state: Arc<Hidden>,
 }
 
 impl ShowHiddenThings {
     pub fn new() -> ShowHiddenThings {
+        ShowHiddenThings::with_model(Arc::default())
+    }
+
+    /// The plugin, keeping what it learns in `model`.
+    pub fn with_model(model: Arc<Hidden>) -> ShowHiddenThings {
         ShowHiddenThings {
             manifest: {
                 let mut m = Manifest::new(
@@ -311,7 +493,7 @@ impl ShowHiddenThings {
                 m.vencord = Some("ShowHiddenThings".into());
                 m
             },
-            state: Shared::default(),
+            state: model,
         }
     }
 
@@ -325,7 +507,7 @@ impl ShowHiddenThings {
             move |_, args| {
                 let what = args.get("what").map(|s| s.trim().to_lowercase());
                 st.lock()
-                    .render(what.as_deref().unwrap_or("all"), now_secs())
+                    .render(what.as_deref().unwrap_or("all"), None, now_secs())
             },
         )
         .option("what", "timeouts or servers; empty for both", false)
@@ -345,19 +527,26 @@ impl Plugin for ShowHiddenThings {
     }
 
     fn wants(&self, event: &EventKind) -> bool {
-        matches!(event, EventKind::Dispatch { name } if is_one_of(name, EVENTS))
+        match event {
+            EventKind::Dispatch { name } => is_one_of(name, EVENTS),
+            _ => false,
+        }
     }
 
     fn wants_gateway(&self) -> bool {
         true
     }
 
-    fn on_event(&self, _host: &mut dyn Host, event: Event<'_>) -> Verdict {
+    fn on_event(&self, host: &mut dyn Host, event: Event<'_>) -> Verdict {
         if let Event::Dispatch { name, payload, .. } = event
             && is_one_of(name, EVENTS)
             && let Some(d) = payload.get("d")
         {
-            self.state.lock().observe(name, d);
+            let options = Options::read(host);
+            let mut st = self.state.lock();
+            // The settings can change at any time; reading them on each event is cheap.
+            st.options = options;
+            st.observe(name, d);
         }
         Verdict::Pass
     }
@@ -418,7 +607,7 @@ mod tests {
         );
         let st = probe.state.lock();
         let now = t("2026-11-25T00:00:00");
-        let all = st.render("all", now);
+        let all = st.render("all", None, now);
         assert!(
             all.contains("Alpha: invites paused, DMs paused, discoverable"),
             "{all}"
@@ -426,9 +615,102 @@ mod tests {
         assert!(all.contains("Timed-out members (2)"), "{all}");
         assert!(all.contains("bob in Alpha until 2999-03-03T00:00:00"));
         assert!(!all.contains("old"));
-        assert!(!st.render("timeouts", now).contains("Servers:"));
-        assert!(!st.render("servers", now).contains("Timed-out"));
+        assert!(!st.render("timeouts", None, now).contains("Servers:"));
+        assert!(!st.render("servers", None, now).contains("Timed-out"));
         assert_eq!(st.guilds[&1].features.len(), 2);
+    }
+
+    #[test]
+    fn the_servers_part_and_the_member_list_are_read() {
+        let (chain, probe) = pair();
+        feed(
+            &chain,
+            "GUILD_MEMBER_LIST_UPDATE",
+            r#"{"d":{"guild_id":"1","ops":[{"op":"SYNC","items":[{"group":{}},{"member":{"user":{"id":"6","username":"bob"},"communication_disabled_until":"2999-01-01T00:00:00+00:00"}}]},
+              {"op":"UPDATE","item":{"member":{"user":{"id":"7","username":"eve"},"communication_disabled_until":"2999-01-01T00:00:00+00:00"}}}]}}"#,
+        );
+        feed(
+            &chain,
+            "GUILD_MEMBER_UPDATE",
+            r#"{"d":{"guild_id":"2","user":{"id":"8","username":"other"},"communication_disabled_until":"2999-01-01T00:00:00+00:00"}}"#,
+        );
+        let text = probe.state.lock().render("all", Some(1), now_secs());
+        assert!(text.contains("bob") && text.contains("eve"), "{text}");
+        assert!(!text.contains("other"), "{text}");
+    }
+
+    #[test]
+    fn the_shared_model_gives_the_timeout_mark_and_the_mod_view() {
+        let model = Arc::new(Hidden::default());
+        let p = ShowHiddenThings::with_model(model.clone());
+        let mut host = Rec::default();
+        let send = |host: &mut Rec, name: &str, json: &str| {
+            let mut payload = j(json);
+            p.on_event(
+                host,
+                Event::Dispatch {
+                    name,
+                    payload: &mut payload,
+                    extra: &mut Vec::new(),
+                },
+            );
+        };
+        send(
+            &mut host,
+            "GUILD_CREATE",
+            r#"{"d":{"id":"1","name":"Alpha","members":[
+                {"user":{"id":"5","username":"ann"},"joined_at":"2024-05-06T07:08:09.000000+00:00",
+                 "flags":133,"communication_disabled_until":"2999-02-02T10:00:00+00:00",
+                 "unusual_dm_activity_until":"2001-01-01T00:00:00+00:00"},
+                {"user":{"id":"6","username":"bob"},"joined_at":"2025-01-01T00:00:00+00:00","flags":0}]}}"#,
+        );
+        let now = iso_secs("2026-11-25T00:00:00").unwrap();
+        assert!(model.timed_out_at(1, 5, now));
+        assert!(!model.timed_out_at(1, 6, now));
+        assert!(!model.timed_out_at(2, 5, now), "another server");
+        assert_eq!(
+            model.mod_view_at(1, 5, now),
+            Some(ModView {
+                timeout_until: Some("2999-02-02T10:00:00+00:00".into()),
+                joined_at: Some("2024-05-06T07:08:09.000000+00:00".into()),
+                flags: vec![
+                    MemberFlag::DidRejoin,
+                    MemberFlag::BypassesVerification,
+                    MemberFlag::QuarantinedName,
+                ],
+                // Over: left out.
+                unusual_dm_until: None,
+            })
+        );
+        // An update without `joined_at` keeps it.
+        send(
+            &mut host,
+            "GUILD_MEMBER_UPDATE",
+            r#"{"d":{"guild_id":"1","user":{"id":"6"},"flags":2,"communication_disabled_until":null}}"#,
+        );
+        let bob = model.mod_view_at(1, 6, now).unwrap();
+        assert_eq!(bob.joined_at.as_deref(), Some("2025-01-01T00:00:00+00:00"));
+        assert_eq!(bob.flags, [MemberFlag::CompletedOnboarding]);
+        assert_eq!(model.mod_view_at(1, 9, now), None, "never seen");
+
+        // Vencord's switches turn each part off.
+        host.settings
+            .insert("showTimeouts".into(), Val::Bool(false));
+        host.settings.insert("showModView".into(), Val::Bool(false));
+        send(
+            &mut host,
+            "GUILD_UPDATE",
+            r#"{"d":{"id":"1","name":"Alpha"}}"#,
+        );
+        assert!(!model.timed_out_at(1, 5, now));
+        assert_eq!(model.mod_view_at(1, 5, now), None);
+
+        send(
+            &mut host,
+            "GUILD_MEMBER_REMOVE",
+            r#"{"d":{"guild_id":"1","user":{"id":"6"}}}"#,
+        );
+        assert!(!model.lock().members.contains_key(&(1, 6)));
     }
 
     #[test]

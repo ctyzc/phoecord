@@ -9,7 +9,7 @@
 
 use crate::host::ProxyHost;
 use crate::{Effects, Engine};
-use phoecord_core::{MenuKind, UiEvent};
+use phoecord_core::{MenuKind, MenuWhen, UiEvent};
 use serde::{Deserialize, Serialize};
 
 /// One entry a running plugin adds to a context menu, its label already in the user's language.
@@ -24,6 +24,12 @@ pub struct MenuItem {
     pub label: String,
     /// The menu it goes in ([`MenuKind::name`]).
     pub menu: String,
+    /// The client icon it shows ([`MenuEntry::icon`](phoecord_core::MenuEntry)), by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The condition the entry is drawn under ([`MenuWhen::name`]); `None`: always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
 }
 
 /// What a click on a menu entry is about: the ids of the menu it was in.
@@ -45,6 +51,20 @@ pub enum MenuClick {
     Server {
         guild_id: u64,
     },
+    /// A button over the chat input (2.3.15).
+    ChatBar,
+    /// A key a plugin answers in the chat (2.3.15), in the channel shown when known.
+    Shortcut {
+        channel_id: Option<u64>,
+    },
+    /// A button under Home in the server list (2.4.24).
+    ServerList,
+    /// A plugin's page opened in the settings sidebar.
+    SettingsPage,
+    /// A button in the title bar (#541), with the channel shown when known.
+    TitleBar {
+        channel_id: Option<u64>,
+    },
 }
 
 impl MenuClick {
@@ -54,6 +74,11 @@ impl MenuClick {
             MenuClick::User { .. } => MenuKind::User,
             MenuClick::Channel { .. } => MenuKind::Channel,
             MenuClick::Server { .. } => MenuKind::Server,
+            MenuClick::ChatBar => MenuKind::ChatBar,
+            MenuClick::Shortcut { .. } => MenuKind::Shortcut,
+            MenuClick::ServerList => MenuKind::ServerList,
+            MenuClick::SettingsPage => MenuKind::SettingsPage,
+            MenuClick::TitleBar { .. } => MenuKind::TitleBar,
         }
     }
 
@@ -87,6 +112,11 @@ impl MenuClick {
                 guild_id,
             },
             MenuClick::Server { guild_id } => UiEvent::ServerMenuAction { entry, guild_id },
+            MenuClick::ChatBar => UiEvent::ChatBarAction { entry },
+            MenuClick::Shortcut { channel_id } => UiEvent::ShortcutAction { entry, channel_id },
+            MenuClick::ServerList => UiEvent::ServerListAction { entry },
+            MenuClick::SettingsPage => UiEvent::SettingsPageAction { entry },
+            MenuClick::TitleBar { channel_id } => UiEvent::TitleBarAction { entry, channel_id },
         }
     }
 }
@@ -113,10 +143,16 @@ impl Engine {
                 m.menu
                     .into_iter()
                     .map(|e| MenuItem {
-                        label: self.shared.strings.t(&plugin, &lang, &e.label, &[]),
+                        label: {
+                            let now = self.chain.menu_label(&plugin, &e.id);
+                            let key = now.unwrap_or(&e.label);
+                            self.shared.strings.t(&plugin, &lang, key, &[])
+                        },
                         plugin: plugin.clone(),
                         entry: e.id,
                         menu: e.menu.name().to_string(),
+                        icon: e.icon,
+                        when: (e.when != MenuWhen::Always).then(|| e.when.name().to_string()),
                     })
                     .collect::<Vec<_>>()
             })
@@ -254,6 +290,30 @@ mod tests {
 
         e.chain.set_enabled(["b".to_string()]);
         assert!(e.menu_items().iter().all(|i| i.plugin == "b"));
+    }
+
+    #[test]
+    fn an_entry_lists_the_condition_it_declares() {
+        let dir =
+            std::env::temp_dir().join(format!("phoecord-test-menu-when-{}", std::process::id()));
+        let mut m = Manifest::new("w", "w", "0", "");
+        m.menu = vec![
+            MenuEntry::new("always", "a"),
+            MenuEntry::new("own", "b").when(MenuWhen::OwnMessage),
+        ];
+        let e = Engine::new(
+            Chain::new(vec![Box::new(Clicks(m, Arc::default()))]),
+            Shared::new(dir),
+            Config::default(),
+        );
+        e.chain.set_enabled(["w".to_string()]);
+        let when: Vec<Option<String>> = e.menu_items().into_iter().map(|i| i.when).collect();
+        assert_eq!(when, [None, Some("own_message".to_string())]);
+        // An older proxy's line has no `when`: it reads back as always.
+        let old: MenuItem =
+            serde_json::from_str(r#"{"plugin":"p","entry":"e","label":"l","menu":"message"}"#)
+                .unwrap();
+        assert_eq!(old.when, None);
     }
 
     #[test]

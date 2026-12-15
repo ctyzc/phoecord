@@ -18,6 +18,7 @@ mod motion;
 mod onboarding;
 mod packages;
 mod pds;
+mod portable_ui;
 mod sound;
 mod splash;
 mod tabs;
@@ -25,11 +26,16 @@ mod terms;
 mod text;
 mod theme;
 mod update;
+mod update_splash;
 mod widgets;
 mod window;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // `phoecord launch` shows this while the setup of an update runs; nothing else is done.
+    if let Some(r) = update_splash::maybe_run(&args) {
+        return r;
+    }
     let mode = backend::Mode::from_args(&args);
     // A downloaded PhoeCord update is installed before the window opens (exits when it takes over).
     let notes = update::at_start(&mode);
@@ -47,6 +53,12 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([480.0, 520.0])
             .with_icon(theme::icon_data()),
         persist_window: fixed.is_none(),
+        // Portable mode keeps the window's own state in its data folder, not in `%APPDATA%`.
+        persistence_path: portable_ui::storage_path(if mode.portable() {
+            phoecord_core::portable::current()
+        } else {
+            None
+        }),
         ..Default::default()
     };
     eframe::run_native(

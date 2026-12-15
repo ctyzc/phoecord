@@ -13,12 +13,16 @@ pub mod gateway;
 pub mod hostnet;
 pub mod ipc;
 pub mod live;
+pub mod modal_relay;
 pub mod multipart;
+pub mod pool;
 pub mod process;
+pub mod profile_cache;
 pub mod record;
 pub mod rest;
 pub mod server;
 pub mod timers;
+pub mod timing;
 pub mod trust;
 
 pub use phoecord_transport::{DispatchResult, Effects, Engine, RequestOutcome, SendResult};
@@ -62,6 +66,9 @@ pub struct Proxy {
     pub ca: Arc<Authority>,
     pub server_tls: Arc<rustls::ServerConfig>,
     pub upstream_tls: Arc<rustls::ClientConfig>,
+    /// Kept-alive connections to Discord's API hosts, shared by every
+    /// client connection.
+    pub pool: pool::Pool,
     /// Bumped on every config reload.
     pub reloads: watch::Sender<u64>,
     /// Server → client payloads made locally (`Host::emit_dispatch` from a REST event); every
@@ -80,6 +87,9 @@ pub struct Proxy {
     pub force_decode: bool,
     /// Set by `phoecord dev record-fixtures` only (see [`Proxy::record_into`]).
     recorder: std::sync::OnceLock<record::Recorder>,
+    /// Servers the gateway never carried that were fetched over REST ([`Proxy::complete_guild`]):
+    /// each is asked once, and the answer (`None` when it failed) is kept.
+    completed: std::sync::Mutex<std::collections::HashMap<u64, Option<Val>>>,
     pub stats: Stats,
     /// The dev console's token for this start (also in `dev-token` in the data folder).
     pub dev_token: String,
@@ -100,13 +110,11 @@ pub fn upstream_tls(
     if let Some(r) = extra_root {
         let _ = roots.add(r);
     }
-    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(ca::crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(c)
 }
@@ -118,6 +126,7 @@ impl Proxy {
         let net = Arc::new(Net::new());
         let mut shared = Shared::with_network(paths.data.join("plugins"), net.clone());
         shared.config_path = paths.config.clone();
+        shared.modals = modal_relay::shared();
         let dev_token = dev::new_token()?;
         Ok(Arc::new(Proxy {
             paths,
@@ -126,6 +135,7 @@ impl Proxy {
             ca,
             server_tls,
             upstream_tls: upstream_tls(None),
+            pool: pool::Pool::default(),
             reloads: watch::channel(0).0,
             locals: broadcast::channel(64).0,
             live: LiveGateways::default(),
@@ -134,6 +144,7 @@ impl Proxy {
             package_watcher: std::sync::Mutex::new(None),
             force_decode,
             recorder: std::sync::OnceLock::new(),
+            completed: std::sync::Mutex::new(std::collections::HashMap::new()),
             stats: Stats::default(),
             dev_token,
         }))
@@ -153,6 +164,13 @@ impl Proxy {
             .filter(|s| !s.trim().is_empty())
             .map(egress::Upstream::parse)
             .transpose()
+    }
+
+    /// The connection pool of `host` through the configured `upstream` route.
+    pub fn host_pool(&self, host: &str) -> anyhow::Result<Arc<pool::HostPool>> {
+        Ok(self
+            .pool
+            .host(host, &self.upstream_tls, self.upstream_route()?))
     }
 
     /// Follow `data/plugins/` with `packages`: load what is new now and on every later
@@ -319,9 +337,21 @@ impl Proxy {
         query: Option<&str>,
         body: &mut Option<Val>,
     ) -> RequestOutcome {
+        self.on_request_as(None, method, route, query, body)
+    }
+
+    /// [`Proxy::on_request_with_query`] for the request of one account (its token's owner).
+    pub fn on_request_as(
+        &self,
+        session: Option<u64>,
+        method: &str,
+        route: &str,
+        query: Option<&str>,
+        body: &mut Option<Val>,
+    ) -> RequestOutcome {
         let (outcome, effects) = self
             .engine
-            .on_request_with_query(method, route, query, body);
+            .on_request_as(session, method, route, query, body);
         self.deliver(effects);
         outcome
     }
@@ -340,9 +370,22 @@ impl Proxy {
         status: u16,
         body: &mut Val,
     ) -> bool {
+        self.on_response_as(None, method, route, query, status, body)
+    }
+
+    /// [`Proxy::on_response_with_query`] for the answer to one account's request.
+    pub fn on_response_as(
+        &self,
+        session: Option<u64>,
+        method: &str,
+        route: &str,
+        query: Option<&str>,
+        status: u16,
+        body: &mut Val,
+    ) -> bool {
         let (changed, effects) = self
             .engine
-            .on_response_with_query(method, route, query, status, body);
+            .on_response_as(session, method, route, query, status, body);
         self.deliver(effects);
         changed
     }
@@ -359,24 +402,165 @@ impl Proxy {
         self.engine.on_dispatch(payload)
     }
 
+    /// [`Proxy::on_dispatch`] for the gateway connection of one account.
+    pub fn on_dispatch_as(&self, session: Option<u64>, payload: Val) -> DispatchResult {
+        self.engine.on_dispatch_as(session, payload)
+    }
+
     /// A client → server payload.
     pub fn on_send(&self, payload: &mut Val) -> SendResult {
-        let mut result = self.engine.on_send(payload);
+        self.on_send_as(None, payload)
+    }
+
+    /// [`Proxy::on_send`] for the gateway connection of one account.
+    pub fn on_send_as(&self, session: Option<u64>, payload: &mut Val) -> SendResult {
+        let mut result = self.engine.on_send_as(session, payload);
         self.publish(std::mem::take(&mut result.locals));
         result
     }
 }
 
+/// Asks Discord for `route` as the client's own session; the JSON body of a 2xx answer.
+fn rest_body(net: &Net, guild: u64, route: &str) -> Option<Val> {
+    match net.rest("GET", route, None, None) {
+        Ok(answer) if (200..300).contains(&answer.status) => answer.body,
+        Ok(answer) => {
+            tracing::info!(
+                "server {guild}: GET {route} answered {} (nothing learnt from it)",
+                answer.status
+            );
+            None
+        }
+        Err(e) => {
+            tracing::info!("server {guild}: GET {route} failed: {e}");
+            None
+        }
+    }
+}
+
+impl Proxy {
+    /// A server the gateway never carried (the client holds it in its cache, but `READY` left it
+    /// out and no `GUILD_CREATE` came): fetches it over REST (`/guilds/{id}`, `/guilds/{id}/channels`,
+    /// and the account's own member) and lets the plugins learn it as a `GUILD_CREATE`, so
+    /// PermissionsViewer, the menu gate (channel types) and the names model know it like any other.
+    /// Asked once per server; the answer is what the loader's names model needs (`id`,
+    /// `owner_id`, `roles`), `None` when Discord did not give the server.
+    pub fn complete_guild(&self, guild: u64) -> Option<Val> {
+        if let Some(done) = self.completed.lock().ok()?.get(&guild) {
+            return done.clone();
+        }
+        let done = self.fetch_guild(guild);
+        if let Ok(mut all) = self.completed.lock() {
+            all.insert(guild, done.clone());
+        }
+        done
+    }
+
+    fn fetch_guild(&self, guild: u64) -> Option<Val> {
+        let mut d = rest_body(&self.net, guild, &format!("/guilds/{guild}"))?;
+        d.get("id")?;
+        let channels = rest_body(&self.net, guild, &format!("/guilds/{guild}/channels"));
+        let me = rest_body(
+            &self.net,
+            guild,
+            &format!("/users/@me/guilds/{guild}/member"),
+        );
+        let channel_count = channels.as_ref().map_or(0, |c| c.as_list().len());
+        if let Some(channels) = channels {
+            d.set("channels", channels);
+        }
+        d.set("members", Val::List(me.clone().into_iter().collect()));
+        let (owner, roles) = (
+            d.id_at(&["owner_id"]),
+            d.get("roles").map(|r| r.as_list().len()),
+        );
+        let mut short = Val::map();
+        short.set("id", Val::Str(guild.to_string()));
+        if let Some(owner) = owner {
+            short.set("owner_id", Val::Str(owner.to_string()));
+        }
+        if let Some(roles) = d.get("roles") {
+            short.set("roles", roles.clone());
+        }
+        self.engine.learn("GUILD_CREATE", d);
+        tracing::info!(
+            "server {guild}: not in the gateway, fetched over REST: owner {}, {} role(s), \
+             {channel_count} channel(s), own member {}; the plugins learnt it",
+            if owner.is_some() { "yes" } else { "NO" },
+            roles.unwrap_or(0),
+            if me.is_some() { "yes" } else { "NO" },
+        );
+        Some(short)
+    }
+
+    /// After a `READY`: the servers the client's cache held that neither it nor a `GUILD_CREATE`
+    /// within a few seconds carried are fetched ([`Proxy::complete_guild`]).
+    pub fn complete_missing_guilds(self: &Arc<Proxy>) {
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            // A `GUILD_CREATE` after `READY` is the gateway's own answer: asked again here.
+            for guild in proxy.engine.missing_guilds() {
+                // A new `READY` reset the plugins' models: learn the server again.
+                if let Ok(mut done) = proxy.completed.lock() {
+                    done.remove(&guild);
+                }
+                let p = proxy.clone();
+                let _ = tokio::task::spawn_blocking(move || p.complete_guild(guild)).await;
+            }
+        });
+    }
+}
+
+/// Whether a chat bar switch is on: its plugin runs here, so the loader can only be told.
+fn switch_state(plugin: &str, entry: &str) -> Option<bool> {
+    use phoecord_plugins::{
+        fake_deafen as deafen, silent_message_toggle as silent, spoiler_mode as spoiler,
+    };
+    let armed = match (plugin, entry) {
+        ("silent_message_toggle", silent::BUTTON) => silent::shared_armed(),
+        ("spoiler_mode", spoiler::BUTTON) => spoiler::shared_armed(),
+        ("fake_deafen", deafen::BUTTON) => deafen::shared_on(),
+        _ => return None,
+    };
+    Some(armed.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl ipc::UiHost for Proxy {
+    fn account_id(&self) -> Option<u64> {
+        self.engine.shared.account.lock().ok()?.user_id
+    }
+
+    fn guild_owner(&self, guild: u64) -> Option<u64> {
+        let names = phoecord_plugins::names::shared_names();
+        if let Some(owner) = names.owner(guild) {
+            return Some(owner);
+        }
+        // The gateway never told: fetch the whole server as the client's own session.
+        let short = self.complete_guild(guild)?;
+        let owner = short.id_at(&["owner_id"]);
+        if owner.is_some() {
+            names.set_owner(guild, owner?);
+        }
+        owner
+    }
+
+    fn guild_data(&self, guild: u64) -> Option<Val> {
+        self.complete_guild(guild)
+    }
+
     fn menu_items(&self) -> Vec<phoecord_loader::ipc::MenuItem> {
         self.engine
             .menu_items()
             .into_iter()
             .map(|m| phoecord_loader::ipc::MenuItem {
+                on: switch_state(&m.plugin, &m.entry),
                 plugin: m.plugin,
                 entry: m.entry,
                 label: m.label,
                 menu: m.menu,
+                icon: m.icon,
+                when: m.when,
             })
             .collect()
     }
@@ -388,6 +572,16 @@ impl ipc::UiHost for Proxy {
         click: &phoecord_loader::ipc::Click,
     ) -> std::result::Result<(), String> {
         Proxy::menu_action(self, plugin, entry, menu_click(click)?)
+    }
+
+    fn modal_event(
+        &self,
+        plugin: &str,
+        event: phoecord_core::UiEvent<'_>,
+    ) -> std::result::Result<(), String> {
+        let effects = self.engine.modal_event(plugin, event)?;
+        self.deliver(effects);
+        Ok(())
     }
 
     fn plugins(&self) -> Vec<phoecord_loader::ipc::PluginInfo> {
@@ -414,6 +608,20 @@ impl ipc::UiHost for Proxy {
                             default: s.default.to_json(),
                             options: s.options.iter().map(|o| o.to_json()).collect(),
                             label: self.engine.plugin_text(&m.id, &s.label),
+                            min: s.min,
+                            max: s.max,
+                            option_labels: s
+                                .options
+                                .iter()
+                                .map(|o| {
+                                    let t = |key: &str| self.engine.plugin_text(&m.id, key);
+                                    let value = match o {
+                                        phoecord_core::Val::Str(v) => v.clone(),
+                                        other => other.to_json().to_string(),
+                                    };
+                                    phoecord_loader::ipc::option_text(&t, &s.label, &value)
+                                })
+                                .collect(),
                         })
                         .collect(),
                     package,
@@ -462,6 +670,15 @@ pub fn menu_click(
         },
         "server" => MenuClick::Server {
             guild_id: need(c.guild_id, "guild_id")?,
+        },
+        "chat_bar" => MenuClick::ChatBar,
+        "server_list" => MenuClick::ServerList,
+        "settings_page" => MenuClick::SettingsPage,
+        "title_bar" => MenuClick::TitleBar {
+            channel_id: c.channel_id,
+        },
+        "shortcut" => MenuClick::Shortcut {
+            channel_id: c.channel_id,
         },
         other => return Err(format!("unknown menu {other:?}")),
     })

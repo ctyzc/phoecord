@@ -5,11 +5,24 @@
 //! run it over a fake directory tree on any OS. [`discover`] fills `Roots` from the real machine.
 //! Nothing here writes anything.
 //!
-//! Phoenix is the native client: `%LOCALAPPDATA%\DiscordPhoenix\app\Discord.exe`. Unlike Electron
-//! Discord it has no `app-x.y.z` folders and no `Update.exe`, so its version comes from the
-//! executable's own version resource ([`crate::pe_version`]). Where Phoenix lives on Linux and
-//! macOS is not known yet (nothing in `docs/research/phoenix-recon.md` was observed there), so
-//! nothing is looked for.
+//! Phoenix is the native client. The default one is what ordinary Stable Discord installs when
+//! the user turns on early access (User Settings → Phoenix → Switch to Phoenix, 2026-12-11):
+//! `%LOCALAPPDATA%\Discord\phoenix-<version>\Discord.exe` next to the Electron `app-<version>`
+//! folders, with its data in `%LOCALAPPDATA%\Discord\phoenix`. The newest such folder with a client
+//! in it is the one found ([`early_access_in`]). Every other Phoenix, PhoeCord's own install in
+//! `%LOCALAPPDATA%\DiscordPhoenix\app` included, is "installed somewhere else": the user's
+//! `clients` in `config.toml` ([`discover_with`], [`clients_at`]); `crate::early_access`
+//! moves an existing PhoeCord install there once. A Phoenix version comes from the executable's
+//! own version resource ([`crate::pe_version`]).
+//!
+//! On Linux Discord's early-access Phoenix lives in the config folders:
+//! `~/.config/discord/phoenix-<version>/` (also `discordptb`, `discordcanary`, `discorddevelopment`,
+//! and under Flatpak `~/.var/app/com.discordapp.Discord/config/discord`), with a `Discord` shell
+//! script and `bin/discord-phoenix`, the ELF the loader is preloaded into: that is the client's
+//! `exe`. PhoeCord's own install ([`linux_phoenix_app_dir`]) is a listed `clients` folder, as on
+//! Windows. On macOS it is `~/Library/Application Support/discord/phoenix-<version>/Discord.app`
+//! (P.89): the client's `root` is the `phoenix-<version>` folder, its `exe` the bundle's
+//! executable.
 
 use crate::{Channel, pe_version};
 use std::path::{Path, PathBuf};
@@ -58,6 +71,14 @@ pub struct Roots {
     pub flatpak_roots: Vec<PathBuf>,
     /// Linux: Snap mount roots (`/snap`).
     pub snap_roots: Vec<PathBuf>,
+    /// Linux: config folders holding `discord`, `discordptb`, `discordcanary` and
+    /// `discorddevelopment` with Discord's `phoenix-<version>` builds (`~/.config`).
+    pub config_dirs: Vec<PathBuf>,
+    /// Linux: the same for Flatpak (`~/.var/app/com.discordapp.Discord/config`).
+    pub flatpak_config_dirs: Vec<PathBuf>,
+    /// macOS: folders holding Discord's channel folders (`discord`, …) with its
+    /// `phoenix-<version>/Discord.app` builds (`~/Library/Application Support`, P.89).
+    pub mac_support_dirs: Vec<PathBuf>,
 }
 
 impl Roots {
@@ -71,13 +92,32 @@ impl Roots {
             flatpak_roots.insert(0, h.join(".local/share/flatpak"));
         }
         Roots {
-            local_app_data: dirs::data_local_dir(),
+            // Portable mode looks for Phoenix in `<root>\phoenix` only, never in the PC's folders.
+            local_app_data: match phoecord_core::portable::current() {
+                Some(p) => Some(p.phoenix_local()),
+                None => dirs::data_local_dir(),
+            },
             applications,
             path_dirs: std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default(),
             flatpak_roots,
             snap_roots: vec![PathBuf::from("/snap")],
+            config_dirs: if cfg!(target_os = "linux") {
+                dirs::config_dir().into_iter().collect()
+            } else {
+                Vec::new()
+            },
+            flatpak_config_dirs: match &home {
+                Some(h) if cfg!(target_os = "linux") => vec![h.join(FLATPAK_CONFIG)],
+                _ => Vec::new(),
+            },
+            mac_support_dirs: match &home {
+                Some(h) if cfg!(target_os = "macos") => {
+                    vec![h.join("Library/Application Support")]
+                }
+                _ => Vec::new(),
+            },
         }
     }
 }
@@ -92,13 +132,38 @@ pub fn discover_in(roots: &Roots) -> Vec<Client> {
     let mut found = Vec::new();
     windows(roots, &mut found);
     phoenix(roots, &mut found);
+    linux_phoenix(roots, &mut found);
+    macos_phoenix(roots, &mut found);
     macos(roots, &mut found);
     linux_path(roots, &mut found);
     flatpak(roots, &mut found);
     snap(roots, &mut found);
-    found.sort_by_key(|c| (c.channel.name(), c.source.rank(), c.root.clone()));
+    found.sort_by_key(order);
     found.dedup_by(|a, b| a.channel == b.channel && a.root == b.root);
     found
+}
+
+/// The order clients are listed in: by channel, then native before Flatpak and Snap, then the
+/// early-access Phoenix before any other Phoenix (it is the default one, the first of its channel
+/// that `launch --channel phoenix` picks), then by folder.
+fn order(c: &Client) -> (&'static str, u8, bool, PathBuf) {
+    (
+        c.channel.name(),
+        c.source.rank(),
+        !is_early_access(c),
+        c.root.clone(),
+    )
+}
+
+/// Whether `client` is the Phoenix ordinary Stable Discord installs with early access
+/// (`…\Discord\phoenix-<version>`).
+#[must_use]
+pub fn is_early_access(client: &Client) -> bool {
+    client.channel == Channel::Phoenix
+        && client
+            .root
+            .file_name()
+            .is_some_and(|n| phoecord_loader::version::is_early_access_dir(&n.to_string_lossy()))
 }
 
 /// Every installed client: the default folders plus `extra`, folders the user picked for a client
@@ -110,7 +175,7 @@ pub fn discover_with(extra: &[PathBuf]) -> Vec<Client> {
 /// `found` plus the clients in `extra`, one per real folder: a junction or symlink to a folder
 /// that is already listed (say `%LOCALAPPDATA%\DiscordCanary` pointing at another drive, which is
 /// also in `clients`) does not add a second tile.
-fn merge(found: Vec<Client>, extra: &[PathBuf]) -> Vec<Client> {
+pub(crate) fn merge(found: Vec<Client>, extra: &[PathBuf]) -> Vec<Client> {
     let mut out: Vec<Client> = Vec::new();
     let picked = extra.iter().flat_map(|dir| clients_at(dir));
     for c in found.into_iter().chain(picked) {
@@ -118,7 +183,7 @@ fn merge(found: Vec<Client>, extra: &[PathBuf]) -> Vec<Client> {
             out.push(c);
         }
     }
-    out.sort_by_key(|c| (c.channel.name(), c.source.rank(), c.root.clone()));
+    out.sort_by_key(order);
     out
 }
 
@@ -148,9 +213,35 @@ pub fn clients_at(dir: &Path) -> Vec<Client> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Phoenix's one folder: `DiscordPhoenix/app`.
-    if name == PHOENIX_APP && dir.parent().and_then(Path::file_name) == Some(PHOENIX_DIR.as_ref()) {
+    // PhoeCord's Phoenix folder: `DiscordPhoenix/app`, or `DiscordPhoenix` itself.
+    let parent_name = dir.parent().and_then(Path::file_name);
+    if name == PHOENIX_APP
+        && (parent_name == Some(PHOENIX_DIR.as_ref())
+            || parent_name == Some(LINUX_PHOENIX_DIR.as_ref()))
+    {
         return phoenix_at(dir).into_iter().collect();
+    }
+    if name == PHOENIX_DIR || name == LINUX_PHOENIX_DIR {
+        return phoenix_at(&dir.join(PHOENIX_APP)).into_iter().collect();
+    }
+    // One early-access build: `Discord/phoenix-x.y.z`.
+    if phoecord_loader::version::is_early_access_dir(&name) {
+        return phoenix_at(dir).into_iter().collect();
+    }
+    // macOS Phoenix kept outside Discord's own folders (P.89): a folder that directly holds a
+    // Phoenix `Discord.app` (a copy the user keeps, e.g. to get past the TCC block on
+    // `~/Library/Application Support/discord`), or that `.app` bundle itself. `mac_bundle_client`
+    // takes only a Phoenix bundle (its id, and no Electron framework or updater), so this never
+    // mistakes Electron Discord for Phoenix.
+    if let Some(exe) = crate::discord_build::mac_bundle_client(dir) {
+        return vec![mac_copy_client(dir, exe)];
+    }
+    if dir.extension().is_some_and(|x| x == "app")
+        && let Some(parent) = dir.parent()
+        && let Some(exe) = crate::discord_build::mac_bundle_client(parent)
+        && exe.starts_with(dir)
+    {
+        return vec![mac_copy_client(dir, exe)];
     }
     // One exact Windows build: `<channel folder>/app-x.y.z`.
     if let Some(version) = name.strip_prefix("app-") {
@@ -170,13 +261,27 @@ pub fn clients_at(dir: &Path) -> Vec<Client> {
             version: Some(version.to_string()),
         }];
     }
-    // The folder holds the channel folders, the `.app` bundles or the Linux executable.
+    // The folder holds the channel folders, the `.app` bundles or the Linux executable, or
+    // PhoeCord's `DiscordPhoenix` (a whole `%LOCALAPPDATA%` picked, or a copy of it).
     let mut found = discover_in(&Roots {
         local_app_data: Some(dir.to_path_buf()),
         applications: vec![dir.to_path_buf()],
         path_dirs: vec![dir.to_path_buf()],
+        config_dirs: vec![dir.to_path_buf()],
         ..Roots::default()
     });
+    found.extend(phoenix_at(&phoenix_app_dir(dir)));
+    found.extend(phoenix_at(&linux_phoenix_app_dir(dir)));
+    // A Linux config folder of one channel (`~/.config/discord`) with Phoenix builds in it.
+    found.extend(early_access_in(dir));
+    // One folder may be reached twice (`Discord` and `discord` are one folder on Windows).
+    let mut unique: Vec<Client> = Vec::new();
+    for c in found {
+        if !is_listed(&unique, &c) {
+            unique.push(c);
+        }
+    }
+    let mut found = unique;
     // The folder is a channel folder or a `.app` bundle itself: look from the folder above and
     // keep only what lives in it.
     if found.is_empty()
@@ -251,8 +356,8 @@ fn windows(roots: &Roots, out: &mut Vec<Client>) {
     }
 }
 
-/// Phoenix's folder in `%LOCALAPPDATA%` and the folder of the current build inside it (no version in
-/// its name: updates do not make a new folder as far as a fresh install shows).
+/// PhoeCord's Phoenix folder in `%LOCALAPPDATA%` and the folder of the build inside it (no version
+/// in its name: PhoeCord updates it in place).
 const PHOENIX_DIR: &str = "DiscordPhoenix";
 const PHOENIX_APP: &str = "app";
 
@@ -260,21 +365,228 @@ const PHOENIX_APP: &str = "app";
 /// or the name `discord-packaging.json` gives it (later packages ship `DiscordDevelopment.exe`;
 /// `discord_build::client` picks). The version is read from the executable on every call, so a
 /// build that was updated in place shows its new number.
+/// A [`Client`] for a macOS Phoenix copy found by [`clients_at`] under `root` (the folder the user
+/// pointed `--client` at, or the `.app` bundle itself), with `exe` its executable.
+fn mac_copy_client(root: &Path, exe: PathBuf) -> Client {
+    Client {
+        channel: Channel::Phoenix,
+        source: Source::Native,
+        version: pe_version::file_version(&exe).or_else(|| linux_version(root)),
+        root: root.to_path_buf(),
+        exe,
+    }
+}
+
 fn phoenix_at(app: &Path) -> Option<Client> {
     let exe = crate::discord_build::client(app)?;
     Some(Client {
         channel: Channel::Phoenix,
         source: Source::Native,
         root: app.to_path_buf(),
-        version: pe_version::file_version(&exe),
+        version: pe_version::file_version(&exe).or_else(|| linux_version(app)),
         exe,
     })
 }
 
+/// Where Flatpak Discord keeps its config, under the home folder.
+const FLATPAK_CONFIG: &str = ".var/app/com.discordapp.Discord/config";
+/// The folders under a Linux config folder that Discord's channels use.
+const LINUX_CONFIG_DIRS: [&str; 4] = [
+    "discord",
+    "discordptb",
+    "discordcanary",
+    "discorddevelopment",
+];
+
+/// Discord's early-access Phoenix on Linux: the newest `phoenix-<version>` with a
+/// `bin/discord-phoenix` in each channel's config folder.
+fn linux_phoenix(roots: &Roots, out: &mut Vec<Client>) {
+    for (bases, source) in [
+        (&roots.config_dirs, Source::Native),
+        (&roots.flatpak_config_dirs, Source::Flatpak),
+    ] {
+        for base in bases {
+            for dir in LINUX_CONFIG_DIRS {
+                out.extend(early_access_in(&base.join(dir)).map(|c| Client { source, ..c }));
+            }
+        }
+    }
+}
+
+/// Discord's early-access Phoenix on macOS (P.89): the newest `phoenix-<version>` with a Phoenix
+/// app bundle in each channel's folder under `~/Library/Application Support`. macOS may refuse to
+/// list those folders to a program the user has not allowed to read other apps' data; then
+/// nothing is found there, and `clients` in `config.toml` can name a copy instead.
+fn macos_phoenix(roots: &Roots, out: &mut Vec<Client>) {
+    for base in &roots.mac_support_dirs {
+        for dir in LINUX_CONFIG_DIRS {
+            out.extend(early_access_in(&base.join(dir)));
+        }
+    }
+}
+
+/// Where PhoeCord installs Phoenix itself on Linux, for a user whose Discord has no early access
+/// (`~/.local/share/phoecord-phoenix/app`, with `bin/discord-phoenix` in it). Like the Windows
+/// one it is a `clients` folder, not looked in by [`discover`].
+#[must_use]
+pub fn linux_phoenix_app_dir(data_local: &Path) -> PathBuf {
+    data_local.join(LINUX_PHOENIX_DIR).join(PHOENIX_APP)
+}
+
+/// The folder [`linux_phoenix_app_dir`] puts the build in.
+const LINUX_PHOENIX_DIR: &str = "phoecord-phoenix";
+
+/// Where PhoeCord installs its own Phoenix on this OS: [`phoenix_app_dir`] on Windows,
+/// [`linux_phoenix_app_dir`] elsewhere, both under `local_data` (`%LOCALAPPDATA%`,
+/// `~/.local/share`).
+#[must_use]
+pub fn own_phoenix_dir(local_data: &Path) -> PathBuf {
+    if cfg!(windows) {
+        phoenix_app_dir(local_data)
+    } else {
+        linux_phoenix_app_dir(local_data)
+    }
+}
+
+/// The icon of the Phoenix build `client`, when its package ships one: the first of a few known
+/// places under its folder. `None`: a `.desktop` entry names the `discord` icon of the theme.
+#[must_use]
+pub fn linux_icon(client: &Client) -> Option<PathBuf> {
+    const ICONS: [&str; 6] = [
+        "share/icons/hicolor/512x512/apps/discord.png",
+        "share/icons/hicolor/256x256/apps/discord.png",
+        "share/pixmaps/discord.png",
+        "share/discord.png",
+        "resources/app.png",
+        "discord.png",
+    ];
+    ICONS
+        .iter()
+        .map(|i| client.root.join(i))
+        .find(|p| p.is_file())
+}
+
+/// The version of a Linux Phoenix build, which has no PE resource: the version in its folder's name
+/// (`phoenix-2.0.101321`), else `discord-packaging.json`'s `version`.
+fn linux_version(app: &Path) -> Option<String> {
+    let name = app.file_name()?.to_string_lossy().into_owned();
+    if phoecord_loader::version::is_early_access_dir(&name) {
+        return Some(name["phoenix-".len()..].to_string());
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(app.join("discord-packaging.json")).ok()?).ok()?;
+    let v = json.get("version")?;
+    let text = match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .map(|n| n.as_u64().map(|n| n.to_string()))
+            .collect::<Option<Vec<_>>>()?
+            .join("."),
+        _ => return None,
+    };
+    phoecord_loader::supported::parts(&text).map(|_| text)
+}
+
 fn phoenix(roots: &Roots, out: &mut Vec<Client>) {
     if let Some(local) = &roots.local_app_data {
-        out.extend(phoenix_at(&local.join(PHOENIX_DIR).join(PHOENIX_APP)));
+        out.extend(early_access_in(&local.join(STABLE_DIR)));
     }
+}
+
+/// Ordinary Stable Discord's folder under `%LOCALAPPDATA%`.
+const STABLE_DIR: &str = "Discord";
+/// Discord's Phoenix data folder beside the `phoenix-<version>` builds.
+const EARLY_ACCESS_DATA: &str = "phoenix";
+/// Discord's launcher settings in its folder: which client its own shortcut starts.
+const LAUNCHER_SETTINGS: &str = "launcher_settings.toml";
+
+/// The newest `phoenix-<version>` folder in `discord_dir` (`%LOCALAPPDATA%\Discord`) with a client
+/// in it: the Phoenix Discord's early access installed. Discord's updater adds a new folder for
+/// each update, so the newest one is asked for on every call.
+#[must_use]
+pub fn early_access_in(discord_dir: &Path) -> Option<Client> {
+    std::fs::read_dir(discord_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !phoecord_loader::version::is_early_access_dir(&name) {
+                return None;
+            }
+            let mut client = phoenix_at(&e.path())?;
+            if client.version.is_none() {
+                client.version = Some(name["phoenix-".len()..].to_string());
+            }
+            Some(client)
+        })
+        .max_by_key(|c| c.version.as_deref().map(version_key))
+}
+
+/// Where Discord's early access installs Phoenix: `%LOCALAPPDATA%\Discord`.
+#[must_use]
+pub fn early_access_dir(local_app_data: &Path) -> PathBuf {
+    local_app_data.join(STABLE_DIR)
+}
+
+/// The data folder of the early-access Phoenix in `discord_dir` (`…\Discord\phoenix`).
+#[must_use]
+pub fn early_access_data(discord_dir: &Path) -> PathBuf {
+    discord_dir.join(EARLY_ACCESS_DATA)
+}
+
+/// Which client Discord's own launcher starts from `discord_dir`, as `launcher_settings.toml`
+/// says: `phoenix` or `app` (Electron). `None` when there is no such file or no such key.
+#[must_use]
+pub fn distribution(discord_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(discord_dir.join(LAUNCHER_SETTINGS)).ok()?;
+    let table: toml::Table = text.parse().ok()?;
+    Some(
+        table
+            .get("distribution")?
+            .as_str()?
+            .trim()
+            .to_ascii_lowercase(),
+    )
+}
+
+/// The early-access Phoenix that stands in for `client` (an Electron Stable install in
+/// `…\Discord\app-x.y.z`) when Discord is switched to Phoenix (`distribution = "phoenix"` in
+/// `launcher_settings.toml`): Discord's own shortcut starts Phoenix then, and so must PhoeCord.
+/// `None` for anything else, `distribution = "app"` included.
+#[must_use]
+pub fn switched_to_phoenix(client: &Client) -> Option<Client> {
+    if client.channel != Channel::Stable || client.source != Source::Native {
+        return None;
+    }
+    let discord_dir = client.root.parent()?;
+    if discord_dir.file_name()? != STABLE_DIR {
+        return None;
+    }
+    (distribution(discord_dir).as_deref() == Some("phoenix"))
+        .then(|| early_access_in(discord_dir))
+        .flatten()
+}
+
+/// Where PhoeCord installs Phoenix itself for a user who has no early access
+/// (`%LOCALAPPDATA%\DiscordPhoenix\app`). Not looked in by [`discover`]: it is one of the
+/// user's `clients` (`crate::early_access::adopt_phoecord_install`).
+#[must_use]
+pub fn phoenix_app_dir(local_app_data: &Path) -> PathBuf {
+    local_app_data.join(PHOENIX_DIR).join(PHOENIX_APP)
+}
+
+/// Whether `client` is a Phoenix PhoeCord installed (`…\DiscordPhoenix\app`, on Linux
+/// `…/phoecord-phoenix/app`).
+#[must_use]
+pub fn is_phoecord_install(client: &Client) -> bool {
+    client.channel == Channel::Phoenix
+        && client.root.file_name() == Some(PHOENIX_APP.as_ref())
+        && client
+            .root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == PHOENIX_DIR || n == LINUX_PHOENIX_DIR)
 }
 
 fn macos(roots: &Roots, out: &mut Vec<Client>) {
@@ -441,6 +753,77 @@ mod tests {
     }
 
     #[test]
+    fn macos_finds_the_newest_early_access_phoenix_bundle() {
+        let t = tempfile::tempdir().unwrap();
+        let support = t.path();
+        let plist = |id: &str| {
+            format!(
+                "<dict><key>CFBundleExecutable</key><string>Discord</string>\n\
+                 <key>CFBundleIdentifier</key><string>{id}</string></dict>"
+            )
+        };
+        for ver in ["2.0.100825", "2.0.101321"] {
+            let app = support.join(format!("discord/phoenix-{ver}/Discord.app/Contents"));
+            touch(&app.join("MacOS/Discord"));
+            write(&app.join("Info.plist"), &plist("com.hnc.Discord"));
+        }
+        // Electron Discord's own bundle carries the same id, and is not Phoenix.
+        let electron = support.join("discordptb/phoenix-9.9.9/Discord.app/Contents");
+        touch(&electron.join("MacOS/Discord"));
+        touch(&electron.join("Frameworks/Electron Framework.framework/x"));
+        write(&electron.join("Info.plist"), &plist("com.hnc.DiscordPTB"));
+        let got = discover_in(&Roots {
+            mac_support_dirs: vec![support.to_path_buf()],
+            ..Roots::default()
+        });
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].channel, Channel::Phoenix);
+        assert_eq!(got[0].version.as_deref(), Some("2.0.101321"));
+        assert!(got[0].root.ends_with("discord/phoenix-2.0.101321"));
+        assert!(
+            got[0]
+                .exe
+                .ends_with("phoenix-2.0.101321/Discord.app/Contents/MacOS/Discord")
+        );
+        assert!(is_early_access(&got[0]));
+    }
+
+    #[test]
+    fn macos_clients_at_takes_a_standalone_phoenix_bundle_or_its_folder() {
+        let t = tempfile::tempdir().unwrap();
+        // A Phoenix copy the user keeps outside Discord's own folders (P.89): a folder that holds
+        // `Discord.app`, not a `phoenix-<version>` or `DiscordPhoenix` folder.
+        let folder = t.path().join("phoenix-re");
+        let contents = folder.join("Discord.app/Contents");
+        touch(&contents.join("MacOS/Discord"));
+        write(
+            &contents.join("Info.plist"),
+            "<dict><key>CFBundleExecutable</key><string>Discord</string>\n\
+             <key>CFBundleIdentifier</key><string>com.hnc.Discord</string></dict>",
+        );
+
+        // The folder that holds the bundle.
+        let by_folder = clients_at(&folder);
+        assert_eq!(by_folder.len(), 1, "{by_folder:?}");
+        assert_eq!(by_folder[0].channel, Channel::Phoenix);
+        assert!(
+            by_folder[0]
+                .exe
+                .ends_with("Discord.app/Contents/MacOS/Discord")
+        );
+        assert!(
+            !is_early_access(&by_folder[0]),
+            "a kept copy, not early access"
+        );
+
+        // The `.app` bundle itself.
+        let by_bundle = clients_at(&folder.join("Discord.app"));
+        assert_eq!(by_bundle.len(), 1, "{by_bundle:?}");
+        assert_eq!(by_bundle[0].channel, Channel::Phoenix);
+        assert_eq!(by_bundle[0].exe, by_folder[0].exe);
+    }
+
+    #[test]
     fn macos_reads_the_bundle_version() {
         let t = tempfile::tempdir().unwrap();
         let apps = t.path();
@@ -589,34 +972,121 @@ mod tests {
         }
     }
 
+    /// PhoeCord's own Phoenix install under `local`, listed in `clients` as after the update.
+    fn picked(local: &Path) -> Vec<Client> {
+        merge(Vec::new(), &[phoenix_app_dir(local)])
+    }
+
+    /// `<discord>/phoenix-<version>/Discord.exe` as Discord's early access installs it.
+    fn early(discord: &Path, version: &str, pe: Option<(u16, u16, u16, u16)>) -> PathBuf {
+        let exe = discord.join(format!("phoenix-{version}/Discord.exe"));
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, crate::pe_version::fake_pe(pe)).unwrap();
+        exe
+    }
+
     #[test]
-    fn phoenix_is_found_with_the_version_of_its_executable() {
+    fn the_default_phoenix_is_the_newest_early_access_build_of_ordinary_discord() {
+        let t = tempfile::tempdir().unwrap();
+        let discord = t.path().join("Discord");
+        touch(&discord.join("app-1.0.9273/Discord.exe"));
+        early(&discord, "2.0.1321", Some((2, 0, 1321, 0)));
+        let newest = early(&discord, "2.0.1400", Some((2, 0, 1400, 0)));
+        // Discord's data folder, a half-made build and a stray folder are not builds.
+        touch(&discord.join("phoenix/device_prefs.json"));
+        fs::create_dir_all(discord.join("phoenix-2.0.101500")).unwrap();
+        touch(&discord.join("phoenix-old/Discord.exe"));
+        // PhoeCord's own install is no longer looked for by default.
+        phoenix_exe(t.path(), Some((0, 1, 0, 2208)));
+        let got = discover_in(&roots(t.path()));
+        assert_eq!(got.len(), 2, "{got:?}");
+        let p = got.iter().find(|c| c.channel == Channel::Phoenix).unwrap();
+        assert_eq!(p.exe, newest);
+        assert_eq!(p.root, newest.parent().unwrap());
+        assert_eq!(p.version.as_deref(), Some("2.0.1400.0"));
+        assert!(is_early_access(p) && !is_phoecord_install(p));
+        assert_eq!(early_access_data(&discord), discord.join("phoenix"));
+        let s = got.iter().find(|c| c.channel == Channel::Stable).unwrap();
+        assert_eq!(s.version.as_deref(), Some("1.0.9273"));
+        // Without a version resource the folder's name says it.
+        let t = tempfile::tempdir().unwrap();
+        early(&t.path().join("Discord"), "2.0.7", None);
+        let got = discover_in(&roots(t.path()));
+        assert_eq!(got[0].version.as_deref(), Some("2.0.7"));
+    }
+
+    #[test]
+    fn the_early_access_phoenix_comes_before_phoecords_install() {
+        let t = tempfile::tempdir().unwrap();
+        early(&t.path().join("Discord"), "2.0.101321", None);
+        phoenix_exe(t.path(), Some((2, 0, 1081, 0)));
+        let got = merge(discover_in(&roots(t.path())), &[phoenix_app_dir(t.path())]);
+        assert_eq!(got.len(), 2);
+        assert!(is_early_access(&got[0]), "{got:?}");
+        assert!(is_phoecord_install(&got[1]));
+        // A picked early-access folder, or ordinary Discord's folder, finds it too.
+        let one = clients_at(&t.path().join("Discord/phoenix-2.0.101321"));
+        assert_eq!(one.len(), 1);
+        assert!(is_early_access(&one[0]));
+        assert!(
+            clients_at(&t.path().join("Discord"))
+                .iter()
+                .any(is_early_access)
+        );
+    }
+
+    #[test]
+    fn discords_launcher_settings_say_which_client_ordinary_discord_starts() {
+        let t = tempfile::tempdir().unwrap();
+        let discord = t.path().join("Discord");
+        touch(&discord.join("app-1.0.9273/Discord.exe"));
+        let stable = || {
+            discover_in(&roots(t.path()))
+                .into_iter()
+                .find(|c| c.channel == Channel::Stable)
+                .unwrap()
+        };
+        // No settings file, no early access: Electron as always.
+        assert_eq!(distribution(&discord), None);
+        assert_eq!(switched_to_phoenix(&stable()), None);
+        let settings = discord.join("launcher_settings.toml");
+        write(&settings, "distribution = \"phoenix\"\n");
+        // Switched, but no Phoenix build there (yet): nothing to stand in.
+        assert_eq!(switched_to_phoenix(&stable()), None);
+        let exe = early(&discord, "2.0.101321", None);
+        assert_eq!(distribution(&discord).as_deref(), Some("phoenix"));
+        assert_eq!(switched_to_phoenix(&stable()).unwrap().exe, exe);
+        // Switched back: Electron again.
+        write(&settings, "distribution = \"app\"\n[other]\nx = 1\n");
+        assert_eq!(distribution(&discord).as_deref(), Some("app"));
+        assert_eq!(switched_to_phoenix(&stable()), None);
+        // A broken file is no switch.
+        write(&settings, "distribution = ");
+        assert_eq!(switched_to_phoenix(&stable()), None);
+    }
+
+    #[test]
+    fn phoecords_install_is_found_with_the_version_of_its_executable() {
         let t = tempfile::tempdir().unwrap();
         let exe = phoenix_exe(t.path(), Some((0, 1, 0, 2208)));
-        // Electron Discord next to it is unaffected.
-        touch(&t.path().join("Discord/app-1.0.9270/Discord.exe"));
-        let got = discover_in(&roots(t.path()));
-        assert_eq!(got.len(), 2);
-        let p = got.iter().find(|c| c.channel == Channel::Phoenix).unwrap();
+        let got = picked(t.path());
+        assert_eq!(got.len(), 1);
+        let p = &got[0];
         assert_eq!(p.version.as_deref(), Some("0.1.0.2208"));
         assert_eq!(p.source, Source::Native);
         assert_eq!(p.exe, exe);
         assert_eq!(p.root, exe.parent().unwrap());
-        let s = got.iter().find(|c| c.channel == Channel::Stable).unwrap();
-        assert_eq!(s.version.as_deref(), Some("1.0.9270"));
+        assert!(is_phoecord_install(p) && !is_early_access(p));
     }
 
     #[test]
     fn phoenix_updated_in_place_shows_its_new_version() {
         let t = tempfile::tempdir().unwrap();
         phoenix_exe(t.path(), Some((0, 1, 0, 2208)));
-        assert_eq!(
-            discover_in(&roots(t.path()))[0].version.as_deref(),
-            Some("0.1.0.2208")
-        );
+        assert_eq!(picked(t.path())[0].version.as_deref(), Some("0.1.0.2208"));
         // The same folder, the executable overwritten by the next build.
         phoenix_exe(t.path(), Some((0, 1, 0, 2300)));
-        let got = discover_in(&roots(t.path()));
+        let got = picked(t.path());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].version.as_deref(), Some("0.1.0.2300"));
     }
@@ -626,9 +1096,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         // A PE with no version resource, then something that is not a PE at all.
         phoenix_exe(t.path(), None);
-        assert_eq!(discover_in(&roots(t.path()))[0].version, None);
+        assert_eq!(picked(t.path())[0].version, None);
         touch(&t.path().join("DiscordPhoenix/app/Discord.exe"));
-        let got = discover_in(&roots(t.path()));
+        let got = picked(t.path());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].channel, Channel::Phoenix);
         assert_eq!(got[0].version, None);
@@ -646,14 +1116,14 @@ mod tests {
             r#"{"runtime_executable": "DiscordDevelopment.exe"}"#,
         )
         .unwrap();
-        let got = discover_in(&roots(t.path()));
+        let got = picked(t.path());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].channel, Channel::Phoenix);
         assert_eq!(got[0].exe, exe);
         assert_eq!(got[0].version.as_deref(), Some("0.1.0.2600"));
         // Without the packaging file the renamed executable is still known by name.
         fs::remove_file(app.join("discord-packaging.json")).unwrap();
-        assert_eq!(discover_in(&roots(t.path()))[0].exe, exe);
+        assert_eq!(picked(t.path())[0].exe, exe);
     }
 
     #[test]
@@ -706,8 +1176,155 @@ mod tests {
             applications: vec![p.clone()],
             path_dirs: vec![p.clone()],
             flatpak_roots: vec![p.clone()],
-            snap_roots: vec![p],
+            snap_roots: vec![p.clone()],
+            config_dirs: vec![p.clone()],
+            flatpak_config_dirs: vec![p.clone()],
+            mac_support_dirs: vec![p],
         });
         assert!(got.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod linux_phoenix_tests {
+    use super::*;
+
+    fn build(config: &Path, channel_dir: &str, version: &str) -> PathBuf {
+        let root = config.join(channel_dir).join(format!("phoenix-{version}"));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/discord-phoenix"), b"\x7fELF").unwrap();
+        std::fs::write(
+            root.join("discord-packaging.json"),
+            br#"{"platform":"linux"}"#,
+        )
+        .unwrap();
+        root
+    }
+
+    fn found(config: &Path) -> Vec<Client> {
+        discover_in(&Roots {
+            config_dirs: vec![config.to_path_buf()],
+            ..Roots::default()
+        })
+    }
+
+    #[test]
+    fn the_newest_phoenix_under_the_config_folder_is_found_with_its_binary() {
+        let t = tempfile::tempdir().unwrap();
+        build(t.path(), "discord", "2.0.101200");
+        let newest = build(t.path(), "discord", "2.0.101321");
+        let got = found(t.path());
+        assert_eq!(got.len(), 1, "{got:?}");
+        let c = &got[0];
+        assert_eq!(c.channel, Channel::Phoenix);
+        assert_eq!(c.source, Source::Native);
+        assert_eq!(c.root, newest);
+        assert_eq!(c.exe, newest.join("bin/discord-phoenix"));
+        assert_eq!(c.version.as_deref(), Some("2.0.101321"));
+        assert!(is_early_access(c) && !is_phoecord_install(c));
+        // Discord's data folder beside the builds is not one.
+        assert_eq!(
+            early_access_data(&t.path().join("discord")),
+            t.path().join("discord/phoenix")
+        );
+    }
+
+    #[test]
+    fn every_channels_config_folder_is_looked_in() {
+        let t = tempfile::tempdir().unwrap();
+        for dir in [
+            "discord",
+            "discordptb",
+            "discordcanary",
+            "discorddevelopment",
+        ] {
+            build(t.path(), dir, "2.0.101321");
+        }
+        build(t.path(), "discordother", "2.0.101321");
+        let got = found(t.path());
+        assert_eq!(got.len(), 4, "{got:?}");
+        // The Stable one first: `launch --channel phoenix` takes the first.
+        assert!(got[0].root.starts_with(t.path().join("discord")));
+        assert!(got[0].root.ends_with("phoenix-2.0.101321"));
+    }
+
+    #[test]
+    fn a_folder_without_the_binary_or_a_script_only_is_not_a_client() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("discord/phoenix-2.0.101321");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Discord"), b"#!/bin/sh\n").unwrap();
+        assert!(found(t.path()).is_empty());
+        std::fs::create_dir_all(t.path().join("discord/phoenix")).unwrap();
+        assert!(found(t.path()).is_empty());
+    }
+
+    #[test]
+    fn flatpaks_config_is_a_second_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = build(t.path(), "discord", "2.0.101321");
+        let got = discover_in(&Roots {
+            flatpak_config_dirs: vec![t.path().to_path_buf()],
+            ..Roots::default()
+        });
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].source, Source::Flatpak);
+        assert_eq!(got[0].root, root);
+    }
+
+    #[test]
+    fn phoecords_own_linux_install_is_a_picked_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let app = linux_phoenix_app_dir(t.path());
+        std::fs::create_dir_all(app.join("bin")).unwrap();
+        std::fs::write(app.join("bin/discord-phoenix"), b"\x7fELF").unwrap();
+        std::fs::write(
+            app.join("discord-packaging.json"),
+            br#"{"version":[2,0,101321]}"#,
+        )
+        .unwrap();
+        for picked in [app.clone(), app.parent().unwrap().to_path_buf()] {
+            let got = clients_at(&picked);
+            assert_eq!(got.len(), 1, "{picked:?}: {got:?}");
+            assert!(is_phoecord_install(&got[0]) && !is_early_access(&got[0]));
+            assert_eq!(got[0].exe, app.join("bin/discord-phoenix"));
+            assert_eq!(got[0].version.as_deref(), Some("2.0.101321"));
+        }
+        // The config folder and one channel's folder can be picked too.
+        let config = t.path().join("cfg");
+        build(&config, "discord", "2.0.101321");
+        assert_eq!(clients_at(&config).len(), 1);
+        assert_eq!(clients_at(&config.join("discord")).len(), 1);
+        assert_eq!(
+            clients_at(&config.join("discord/phoenix-2.0.101321")).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn phoecords_own_phoenix_goes_after_discords_and_the_icon_is_the_packages() {
+        let t = tempfile::tempdir().unwrap();
+        build(t.path(), "discord", "2.0.101321");
+        let app = linux_phoenix_app_dir(&t.path().join("share"));
+        std::fs::create_dir_all(app.join("bin")).unwrap();
+        std::fs::write(app.join("bin/discord-phoenix"), b"\x7fELF").unwrap();
+        let both = merge(found(t.path()), std::slice::from_ref(&app));
+        assert_eq!(both.len(), 2);
+        assert!(is_early_access(&both[0]) && is_phoecord_install(&both[1]));
+        assert_eq!(linux_icon(&both[1]), None);
+        std::fs::create_dir_all(app.join("share/pixmaps")).unwrap();
+        std::fs::write(app.join("share/pixmaps/discord.png"), b"png").unwrap();
+        assert_eq!(
+            linux_icon(&both[1]),
+            Some(app.join("share/pixmaps/discord.png"))
+        );
+        assert_eq!(
+            own_phoenix_dir(Path::new("/x")),
+            if cfg!(windows) {
+                PathBuf::from("/x/DiscordPhoenix/app")
+            } else {
+                PathBuf::from("/x/phoecord-phoenix/app")
+            }
+        );
     }
 }

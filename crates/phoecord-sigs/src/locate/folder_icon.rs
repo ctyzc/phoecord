@@ -18,11 +18,12 @@ const MAX_SOURCE: isize = 0x40;
 /// One for a collapsed folder and one while it opens.
 const GRID_SITES: usize = 2;
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FolderGrid {
     /// `fn(out: &mut BlobMask, id: &ElementId, color: &(u32, Hsla), guilds:
     /// *const Arc<Guild>, count: usize, badge: &Badge, slide: f32, usize,
-    /// usize, cx) -> out`.
+    /// usize, [name: &str,] cx) -> out`, with `name` where
+    /// [`Self::takes_name`].
     pub grid: usize,
     /// `BlobMask::layer(out: &mut BlobMask, self: &mut BlobMask, layer:
     /// &Layer) -> out`, moving `self` into `out`.
@@ -35,14 +36,18 @@ pub struct FolderGrid {
     /// `<ImageSource as From<&str>>::from(out, ptr, len) -> out`, which reads
     /// a string that parses as no URL as an asset path.
     pub source: usize,
-    /// `fn(out: &mut ElementId, name: *const u8, len: usize, id: u64) -> out`.
+    /// `fn(out: &mut ElementId, name: *const u8, len: usize, id: u64) -> out`, or where the folder
+    /// builds the id inline (Canary 2.0.101441) the load of [`FOLDER`] it names the id with.
     pub folder_id: usize,
     /// x86-64 only. arm64 sets the tag in an outlined stub the walk cannot see
     /// into, and `scale_fade` reads the same layout there.
     pub id: Option<IdLayout>,
+    /// Whether [`Self::grid`] takes [`MEDIA_BADGE`] as a `&str` just before
+    /// `cx`, which the folder hands it since 2.0.100825.
+    pub takes_name: bool,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdLayout {
     pub tag_at: usize,
     pub tag: u8,
@@ -50,12 +55,15 @@ pub struct IdLayout {
 }
 
 /// A layer is its `ImageSource`, then [`FIELDS`] `u16`s: its kind, four
-/// corner radii, its offset and its size.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+/// corner radii, its offset and its size. 2.0.100825 puts a field Discord
+/// leaves zero between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LayerLayout {
     /// The bytes [`FolderGrid::layer`] reads.
     pub size: usize,
     pub source: usize,
+    /// Where the kind, the first of the [`FIELDS`], sits.
+    pub fields: usize,
     pub image: u16,
 }
 
@@ -72,15 +80,18 @@ impl FolderGrid {
     /// The `ElementId` layout a hook with the buffer sizes above reads, from
     /// `fade` where [`Self::id`] is `None`. Win64 gives each of the ten
     /// arguments a slot, System V puts the slide in `xmm0` and three on the
-    /// stack, and arm64 uses registers, so a build adding one fails here.
+    /// stack, and arm64 uses registers, so a build adding one fails here. The
+    /// name adds two to each, spilling arm64's last two to the stack.
     pub fn check(
         &self,
         isa: Isa,
         fade: impl FnOnce() -> Found<ScaleFadeLayout>,
     ) -> Found<IdLayout> {
+        let name = if self.takes_name { 2 } else { 0 };
         let args = match isa {
-            Isa::X86_64 { win64: true } => Some(10),
-            Isa::X86_64 { win64: false } => Some(9),
+            Isa::X86_64 { win64: true } => Some(10 + name),
+            Isa::X86_64 { win64: false } => Some(9 + name),
+            Isa::Aarch64 if self.takes_name => Some(8 + name),
             Isa::Aarch64 => None,
             Isa::Thumb2 => return Err("no folder grid on Thumb-2".to_owned()),
         };
@@ -97,11 +108,15 @@ impl FolderGrid {
             ));
         }
         let layout = &self.layout;
-        if layout.source != SOURCE_BYTES || layout.size > LAYER_BYTES {
+        if layout.source != SOURCE_BYTES
+            || layout.size > LAYER_BYTES
+            || !(layout.source..=layout.source + 4).contains(&layout.fields)
+            || layout.fields + 2 * FIELDS > layout.size
+        {
             return Err(format!(
-                "a layer is {:#x} bytes from a {:#x} byte source, not up to {LAYER_BYTES:#x} from \
-             {SOURCE_BYTES:#x}",
-                layout.size, layout.source
+                "a layer is {:#x} bytes from a {:#x} byte source with fields at {:#x}, not up to \
+             {LAYER_BYTES:#x} from {SOURCE_BYTES:#x}",
+                layout.size, layout.source, layout.fields
             ));
         }
         let id = if let Some(id) = self.id {
@@ -133,30 +148,78 @@ struct Put {
     value: Option<u64>,
 }
 
+/// The grid with what it needs found first ([`img_builders`](crate::locate::image::img_builders)),
+/// taken only when [`FolderGrid::check`] passes for this image's ABI, with the id layout it read:
+/// the target PlainFolderIcon (P.67) hooks.
+pub fn checked(ix: &Index<'_>) -> Found<FolderGrid> {
+    use crate::locate::{gpui, gpui_layout, image, scale_fade};
+    let layouts = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?;
+    let img = image::img_builders(ix, layouts.div.interactivity_size)?;
+    let found = folder_grid(ix, img.new)?;
+    let id = found.check(ix.isa, || Ok(scale_fade::scale_fade(ix)?.layout))?;
+    Ok(FolderGrid {
+        id: Some(id),
+        ..found
+    })
+}
+
 /// The grid is the loader of [`MEDIA_BADGE`] that only the loader of
-/// [`rail::FOLDER`] calls, from `GRID_SITES` places. `img_new` is
-/// `img(&str)` from [`crate::locate::image::img_builders`].
+/// [`rail::FOLDER`] calls, from `GRID_SITES` places. `img_new` is `img(&str)`
+/// from [`crate::locate::image::img_builders`].
+///
+/// 2.0.100825 has the folder load the id and hand it to the grid as a `&str`,
+/// in the first call after each load.
 pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
+    /// How far past a load of the id in the folder its grid call comes.
+    const NAME_REACH: usize = 0x80;
+    /// The longest outlined stub, in instructions.
+    const OUTLINED: usize = 12;
     let folders = rail::loader(ix, rail::FOLDER)?;
-    let mut loaders = ix
+    // macOS 2.0.100825 loads the id in an outlined stub, which stands for
+    // the calls to it.
+    let loads = ix
         .text(MEDIA_BADGE)
         .into_iter()
         .flat_map(|at| ix.loads_of(at..at + 1))
-        .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
+        .flat_map(|(site, _)| match ix.function(site) {
+            Some(stub) if ix.outlined(stub.start, OUTLINED).is_some() => ix.call_sites(stub.start),
+            _ => vec![site],
+        })
+        .collect::<Vec<_>>();
+    let called_from_folders = |func: usize| {
+        ix.func(func).is_ok_and(|func| {
+            let sites = func.flat_call_sites();
+            sites.len() == GRID_SITES
+                && sites
+                    .iter()
+                    .all(|&site| ix.function(site).is_some_and(|func| func.start == folders))
+        })
+    };
+    let folder_calls = ix.func(folders)?.calls_at();
+    let mut named = loads
+        .iter()
+        .filter(|&&site| ix.function(site).is_some_and(|func| func.start == folders))
+        .map(|&load| {
+            folder_calls
+                .iter()
+                .find(|&&(site, _)| site > load)
+                .filter(|&&(site, _)| site - load <= NAME_REACH)
+                .map(|&(_, callee)| callee)
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    named.sort_unstable();
+    named.dedup();
+    named.retain(|&callee| called_from_folders(callee));
+    let mut loaders = loads
+        .iter()
+        .filter_map(|&site| ix.function(site).map(|func| func.start))
+        .filter(|&loader| loader != folders && called_from_folders(loader))
         .collect::<Vec<_>>();
     loaders.sort_unstable();
     loaders.dedup();
-    let mut grids = Vec::new();
-    for &loader in &loaders {
-        let sites = ix.func(loader)?.flat_call_sites();
-        if sites.len() == GRID_SITES
-            && sites
-                .iter()
-                .all(|&site| ix.function(site).is_some_and(|func| func.start == folders))
-        {
-            grids.push(loader);
-        }
-    }
+    let takes_name = !named.is_empty();
+    let grids = if takes_name { named } else { loaders };
     let grid = one(
         &format!("the folder grid {folders:#x} calls from {GRID_SITES} places"),
         &grids,
@@ -165,14 +228,27 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
 
     let (layer, mut layout) = layer_push(ix, grid)?;
     let (size, mask_size) = push_sizes(ix, layer)?;
-    let least = layout.source + 2 * FIELDS;
+    let least = layout.fields + 2 * FIELDS;
     if size < least {
         return Err(format!(
             "{layer:#x} copies {size:#x} bytes of a layer sized at {least:#x} or more"
         ));
     }
     layout.size = size;
-    let folder_id = folder_id(ix, folders, grid)?;
+    let (folder_id, id) = match folder_id(ix, folders, grid) {
+        Ok(ctor) => (
+            ctor,
+            (ix.isa != Isa::Aarch64)
+                .then(|| id_layout(ix, ctor))
+                .transpose()?,
+        ),
+        // Canary 2.0.101441 inlines the constructor into the folder.
+        Err(err) if matches!(ix.isa, Isa::X86_64 { .. }) => {
+            let (load, id) = inlined_id(ix, folders, grid).map_err(|_| err)?;
+            (load, Some(id))
+        }
+        Err(err) => return Err(err),
+    };
     Ok(FolderGrid {
         grid,
         args: crate::locate::stack_arity(ix, &ix.func(grid)?),
@@ -181,20 +257,24 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
         layout,
         source: source_from_str(ix, img_new, layout.source)?,
         folder_id,
-        id: (ix.isa != Isa::Aarch64)
-            .then(|| id_layout(ix, folder_id))
-            .transpose()?,
+        id,
+        takes_name,
     })
 }
 
 /// The one call in `grid` taking a frame slot that holds a layer.
 fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
+    const RDI: Reg = 7;
+    const RSI: Reg = 6;
+    const RCX: Reg = 1;
     let isa = ix.isa;
     let (Some(out), Some(this), Some(arg)) = (isa.slot(), isa.slot_arg(0), isa.slot_arg(1)) else {
         return Err("no registers for a layer push".to_owned());
     };
     let steps = ix.func(grid)?.flat_steps();
     let mut puts = Vec::<Put>::new();
+    // `(to, from)` of each frame word stored from another frame slot.
+    let mut moved = Vec::<(isize, isize)>::new();
     let mut found = Vec::new();
     flow::walk(isa, &steps, |_, step, regs| {
         let val = |reg: Reg| regs[usize::from(reg)];
@@ -211,6 +291,11 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
                         size,
                         value: known(value, regs),
                     });
+                    if let Value::Reg(reg) = value
+                        && let Val::Spilled { slot, bias: 0 } = val(reg)
+                    {
+                        moved.push((at + offset, slot));
+                    }
                 }
             }
             Op::StorePair {
@@ -233,14 +318,38 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
                 if let (Val::Stack(_), Val::Stack(_), Val::Stack(slot)) =
                     (val(out), val(this), val(arg))
                 {
-                    let layouts = layer_layouts(&puts, slot);
+                    let mut layouts = layer_layouts(&puts, slot);
+                    if layouts.is_empty()
+                        && let Some(from) = built_at(&moved, slot)
+                    {
+                        layouts = layer_layouts(&puts, from);
+                    }
                     if !layouts.is_empty() {
                         found.push((callee, layouts));
                     }
                 }
                 puts.clear();
+                moved.clear();
             }
-            _ if flow::calls(step) => puts.clear(),
+            _ if flow::calls(step) => {
+                puts.clear();
+                moved.clear();
+            }
+            // macOS x86 2.0.100825 copies the layer it built into the slot it
+            // pushes with a `rep movsb`.
+            _ if crate::locate::rep_movsb(ix, step) => {
+                if let (Val::Stack(to), Val::Stack(from), Val::Imm(len)) =
+                    (val(RDI), val(RSI), val(RCX))
+                {
+                    let words = usize::try_from(len).map_or(0, |len| len.min(LAYER_BYTES) / 8);
+                    moved.extend(
+                        (0..)
+                            .step_by(8)
+                            .take(words)
+                            .map(|past: isize| (to + past, from + past)),
+                    );
+                }
+            }
             _ => {}
         }
     });
@@ -256,24 +365,50 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
     }
 }
 
+/// Where the layer pushed from `slot` was built, when every word moved into
+/// it came from the same distance away. Some builds fill the layer in one
+/// frame slot and move it field by field into the one they push.
+fn built_at(moved: &[(isize, isize)], slot: isize) -> Option<isize> {
+    let end = slot.checked_add_unsigned(LAYER_BYTES)?;
+    let mut deltas = moved
+        .iter()
+        .filter(|&&(to, _)| (slot..end).contains(&to))
+        .map(|&(to, from)| to - from);
+    let delta = deltas.next()?;
+    deltas.all(|other| other == delta).then_some(slot - delta)
+}
+
 /// A field holds the last store touching it only when that store covers
-/// exactly it, since the walk does not rebuild a wider or shifted one.
+/// exactly it, since the walk does not rebuild a wider or shifted one. The
+/// radii and offset need only be written, which 2.0.100825 does for the four
+/// radii at once.
 fn layer_layouts(puts: &[Put], slot: isize) -> Vec<LayerLayout> {
-    let at = |offset: isize, size: u8| {
+    let last = |offset: isize, size: u8| {
         let (start, end) = (slot + offset, slot + offset + isize::from(size));
         puts.iter()
             .rev()
             .find(|put| put.at < end && start < put.at + isize::from(put.size))
-            .filter(|put| put.at == start && put.size == size)
+            .map(|put| (put, start, end))
+    };
+    let at = |offset: isize, size: u8| {
+        last(offset, size)
+            .filter(|&(put, start, _)| put.at == start && put.size == size)
+            .map(|(put, ..)| put)
+    };
+    let covered = |offset: isize| {
+        last(offset, 2).is_some_and(|(put, start, end)| {
+            put.at <= start && end <= put.at + isize::from(put.size)
+        })
     };
     (8..=MAX_SOURCE)
         .step_by(8)
-        .filter_map(|source| {
-            let image = u16::try_from(at(source, 2)?.value?).ok()?;
-            if !(1..=6).all(|field| at(source + 2 * field, 2).is_some()) {
+        .flat_map(|source| [(source, source), (source, source + 4)])
+        .filter_map(|(source, fields)| {
+            let image = u16::try_from(at(fields, 2)?.value?).ok()?;
+            if !(1..=6).all(|field| covered(fields + 2 * field)) {
                 return None;
             }
-            let extent = at(source + 14, 4)?.value?;
+            let extent = at(fields + 14, 4)?.value?;
             let (width, height) = (extent & 0xFFFF, extent >> 16);
             if width != height || width == 0 {
                 return None;
@@ -281,6 +416,7 @@ fn layer_layouts(puts: &[Put], slot: isize) -> Vec<LayerLayout> {
             Some(LayerLayout {
                 size: 0,
                 source: usize::try_from(source).ok()?,
+                fields: usize::try_from(fields).ok()?,
                 image,
             })
         })
@@ -444,6 +580,128 @@ fn folder_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<usize> {
     one("the folder id the grid is named with", &ctors)
 }
 
+/// [`folder_id`] and [`id_layout`] where the folder builds the grid's `ElementId` in its own frame
+/// slot: before its call handing the grid that slot, it stores [`FOLDER`]'s address and length as
+/// the id's name, the hash it computed as a word of the id, and the id's tag as a constant byte.
+/// The name keeps a tag byte of its own just before its address, which is not the id's. The site
+/// loading [`FOLDER`] for the name, and the layout.
+fn inlined_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<(usize, IdLayout)> {
+    let isa = ix.isa;
+    let id_arg = isa.slot_arg(0).ok_or("no register for an element id")?;
+    let name = |at: usize| ix.image.read(at, FOLDER.len()) == Some(FOLDER);
+    let steps = ix.func(folders)?.flat_steps();
+    let mut stores = Vec::<Stored>::new();
+    let mut loads = Vec::<usize>::new();
+    let mut found = Vec::new();
+    flow::walk(isa, &steps, |_, step, regs| {
+        let val = |reg: Reg| regs[usize::from(reg)];
+        match step.op {
+            Op::Addr { target, .. } if name(target) => loads.push(step.at),
+            Op::Store {
+                value,
+                base,
+                offset,
+                size,
+            } => {
+                if let Val::Stack(at) = val(base) {
+                    stores.push(Stored {
+                        slot: at + offset,
+                        size,
+                        value: match value {
+                            Value::Reg(reg) => val(reg),
+                            Value::Imm(imm) => Val::Imm(imm),
+                        },
+                        site: step.at,
+                    });
+                }
+            }
+            Op::Call(callee) if callee == grid => {
+                if let Val::Stack(id) = val(id_arg) {
+                    found.extend(id_stores(&stores, id, name));
+                }
+            }
+            _ => {}
+        }
+    });
+    found.sort_unstable_by_key(|&(site, id)| (site, id.tag_at, id.tag, id.key_at));
+    found.dedup_by_key(|&mut (site, id)| (site, id.tag_at, id.tag, id.key_at));
+    let [(stored, layout)] = found[..] else {
+        return Err(format!(
+            "the folder id built inline for the grid matched {} times",
+            found.len()
+        ));
+    };
+    let load = loads
+        .into_iter()
+        .filter(|&load| load < stored)
+        .max()
+        .ok_or("the folder id's name is never loaded")?;
+    Ok((load, layout))
+}
+
+/// A store into the frame: where, how many bytes, what, and its step.
+#[derive(Clone, Copy)]
+struct Stored {
+    slot: isize,
+    size: u8,
+    value: Val,
+    site: usize,
+}
+
+/// The id layout the last stores in `stores` leave in the `ElementId` at `id`, and the step
+/// storing its name's address.
+fn id_stores(
+    stores: &[Stored],
+    id: isize,
+    name: impl Fn(usize) -> bool,
+) -> Option<(usize, IdLayout)> {
+    /// How far into the id its name sits, and how many bytes past it are read.
+    const REACH: isize = 0x40;
+    let mut last = Vec::<Stored>::new();
+    for store in stores.iter().rev() {
+        let inside = (id..id + REACH).contains(&store.slot);
+        if inside && !last.iter().any(|seen| seen.slot == store.slot) {
+            last.push(*store);
+        }
+    }
+    let names = last
+        .iter()
+        .filter(|store| store.size == 8 && matches!(store.value, Val::Addr(at) if name(at)))
+        .filter(|store| {
+            last.iter()
+                .any(|len| len.slot == store.slot + 8 && len.value == Val::Imm(FOLDER.len() as u64))
+        })
+        .collect::<Vec<_>>();
+    let [named] = names[..] else {
+        return None;
+    };
+    let before = |store: &&Stored| store.slot < named.slot - 8;
+    let keys = last
+        .iter()
+        .filter(before)
+        .filter(|store| store.size == 8 && !matches!(store.value, Val::Imm(_) | Val::Addr(_)))
+        .collect::<Vec<_>>();
+    let tags = last
+        .iter()
+        .filter(before)
+        .filter_map(|store| match store.value {
+            Val::Imm(tag) if store.size == 1 => Some((store.slot, tag)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let ([key], [(tag_at, tag)]) = (&keys[..], &tags[..]) else {
+        return None;
+    };
+    Some((
+        named.site,
+        IdLayout {
+            tag_at: usize::try_from(tag_at - id).ok()?,
+            tag: u8::try_from(*tag).ok()?,
+            key_at: usize::try_from(key.slot - id).ok()?,
+        },
+    ))
+}
+
 /// The tag is the one constant byte `ctor` writes through its slot, and the
 /// key the one word stored straight from a call's return, the hash.
 fn id_layout(ix: &Index<'_>, ctor: usize) -> Found<IdLayout> {
@@ -536,6 +794,26 @@ mod tests {
         let layouts = layer_layouts(&puts, SLOT);
         assert_eq!(layouts.len(), 1);
         assert_eq!(layouts[0].source, 0x20);
+        assert_eq!(layouts[0].fields, 0x20);
+    }
+
+    #[test]
+    fn radii_stored_at_once_after_a_gap_still_read() {
+        let put = |at: isize, size: u8, value: Option<u64>| Put {
+            at: SLOT + at,
+            size,
+            value,
+        };
+        let puts = [
+            put(0x24, 2, Some(1)),
+            put(0x26, 8, None),
+            put(0x2E, 2, None),
+            put(0x30, 2, None),
+            put(0x32, 4, Some(0x0013_0013)),
+        ];
+        let layouts = layer_layouts(&puts, SLOT);
+        assert_eq!(layouts.len(), 1);
+        assert_eq!((layouts[0].source, layouts[0].fields), (0x20, 0x24));
     }
 
     #[test]

@@ -21,14 +21,24 @@
 //! (`emit_send` from a REST event goes out immediately). It carries your real state; the op 4
 //! handler below sees it like any other send and puts the fake on top while the switch is on.
 //!
-//! Not ported: the button and its icon, `showButton`, the keybind and `enableKeybind` (UI,
-//! Phase 2).
+//! The switch is a 🕶
+//! icon in the chat bar next to the client's own, red while on, labelled by what a click does as
+//! its tooltip (`showButton = false` hides it); it is in no context menu. Vencord has it on the account panel, whose layout cannot be
+//! read on 0.1.0.2498.
+//!
+//! Not ported: the keybind and `enableKeybind`.
 
 use crate::commands::{Args, FnCmd, Subcommand};
 use crate::state::Shared;
-use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Val, Verdict};
+use phoecord_core::{
+    Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Plugin, UiEvent, Val, Verdict,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const PLUGIN_ID: &str = "fake_deafen";
+/// The chat bar button's entry id.
+pub const BUTTON: &str = "toggle";
 /// Gateway op 4: voice state update.
 const VOICE_STATE_UPDATE: i64 = 4;
 
@@ -39,6 +49,12 @@ struct Real {
     self_mute: bool,
     self_deaf: bool,
     self_video: bool,
+}
+
+/// The switch, for the chat bar's button to read (the proxy tells a loader behind it).
+pub fn shared_on() -> Arc<AtomicBool> {
+    static SHARED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    SHARED.get_or_init(Arc::default).clone()
 }
 
 #[derive(Default)]
@@ -65,6 +81,7 @@ impl FakeDeafen {
                 );
                 m.authors = vec!["Cheterin Group".into()];
                 m.vencord = Some("FakeDeafen".into());
+                m.menu = vec![MenuEntry::new(BUTTON, "menu-on").in_menu(MenuKind::ChatBar)];
                 m
             },
             state: Shared::default(),
@@ -80,31 +97,20 @@ impl FakeDeafen {
             "fakedeafen",
             "Look deafened to others while you still hear",
             move |host, args: &Args| {
-                let mut st = state.lock();
+                let enabled = state.lock().enabled;
                 let want = match args
                     .get("state")
                     .map(|s| s.trim().to_ascii_lowercase())
                     .as_deref()
                 {
-                    None | Some("") => !st.enabled,
+                    None | Some("") => !enabled,
                     Some("on" | "true" | "1" | "yes") => true,
                     Some("off" | "false" | "0" | "no") => false,
                     Some(other) => {
                         return host.t("fake_deafen-unknown-state", &[("state", other)]);
                     }
                 };
-                st.enabled = want;
-                // The script's `refresh_voice_state`; the Send handler adds the fake when on.
-                let refresh = st.refresh_payload(&*host);
-                drop(st);
-                if let Some(d) = refresh {
-                    host.emit_send(VOICE_STATE_UPDATE, d);
-                    host.log(if want {
-                        "voice state updated to fake deafen"
-                    } else {
-                        "voice state updated to normal"
-                    });
-                }
+                switch(&state, host, want);
                 host.t(
                     if want {
                         "fake_deafen-on"
@@ -117,6 +123,26 @@ impl FakeDeafen {
         )
         .option("state", "on or off; leave empty to flip", false)
         .boxed()
+    }
+}
+
+/// Sets the script's switch and sends the current voice state again, so it shows at once.
+fn switch(state: &Shared<State>, host: &mut dyn Host, want: bool) {
+    let refresh = {
+        let mut st = state.lock();
+        st.enabled = want;
+        // The script's `refresh_voice_state`; the Send handler adds the fake when on.
+        st.refresh_payload(&*host)
+    };
+    shared_on().store(want, Ordering::Relaxed);
+    host.log(if want { "switched on" } else { "switched off" });
+    if let Some(d) = refresh {
+        host.emit_send(VOICE_STATE_UPDATE, d);
+        host.log(if want {
+            "voice state updated to fake deafen"
+        } else {
+            "voice state updated to normal"
+        });
     }
 }
 
@@ -188,12 +214,17 @@ impl Plugin for FakeDeafen {
     fn wants(&self, event: &EventKind) -> bool {
         match event {
             EventKind::Send { op } => *op == VOICE_STATE_UPDATE,
+            EventKind::Ui { name } => *name == "chat_bar_action",
             _ => false,
         }
     }
 
     fn wants_gateway(&self) -> bool {
         true
+    }
+
+    fn menu_label(&self, entry: &str) -> Option<&'static str> {
+        (entry == BUTTON && self.state.lock().enabled).then_some("menu-off")
     }
 
     fn on_event(&self, host: &mut dyn Host, event: Event<'_>) -> Verdict {
@@ -216,6 +247,11 @@ impl Plugin for FakeDeafen {
                 } else {
                     Verdict::Pass
                 }
+            }
+            Event::Ui(UiEvent::ChatBarAction { entry: BUTTON }) => {
+                let want = !self.state.lock().enabled;
+                switch(&self.state, host, want);
+                Verdict::Pass
             }
             _ => Verdict::Pass,
         }
@@ -329,6 +365,46 @@ mod tests {
         let mut off = j(r#"{"op":4,"d":{}}"#);
         off.set("d", h.sent[1].1.clone());
         assert_eq!(chain.send(&mut h, 4, &mut off), Outcome::Untouched);
+    }
+
+    #[test]
+    fn it_is_in_the_chat_bar_only_and_the_button_flips_it() {
+        let p = FakeDeafen::new();
+        assert!(
+            p.manifest()
+                .menu
+                .iter()
+                .all(|e| e.menu == MenuKind::ChatBar),
+            "no context menu entry"
+        );
+        let (chain, _cmd) = setup();
+        let mut h = Rec::default();
+        op4(&chain, &mut h, REAL);
+        let flip = |h: &mut Rec| {
+            let event = UiEvent::ChatBarAction { entry: BUTTON };
+            assert!(chain.ui_to(h, PLUGIN_ID, event).is_some());
+        };
+        flip(&mut h);
+        assert_eq!(chain.menu_label(PLUGIN_ID, BUTTON), Some("menu-off"));
+        assert_eq!(op4(&chain, &mut h, REAL).0, Outcome::Changed);
+        flip(&mut h);
+        assert_eq!(op4(&chain, &mut h, REAL).0, Outcome::Untouched);
+    }
+
+    #[test]
+    fn its_own_catalogs_have_every_menu_label() {
+        // Strings are looked up per plugin: the command's live in `commands.ftl`, not here.
+        for ftl in [
+            include_str!("../i18n/en/fake_deafen.ftl"),
+            include_str!("../i18n/ru/fake_deafen.ftl"),
+        ] {
+            for key in ["menu-on", "menu-off"] {
+                assert!(
+                    ftl.lines().any(|l| l.starts_with(&format!("{key} = "))),
+                    "{key}"
+                );
+            }
+        }
     }
 
     #[test]

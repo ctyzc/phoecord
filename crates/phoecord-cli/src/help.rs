@@ -83,6 +83,16 @@ pub fn localize(mut cmd: Command, l: &Localizer) -> Command {
                         }))
                     } else if id == "transport" {
                         a.help(l.t("cli-arg-transport"))
+                    } else if id == "gate_only" {
+                        a.help(l.t("cli-arg-gate-only"))
+                    } else if id == "full" {
+                        a.help(l.t("cli-arg-full"))
+                    } else if id == "release" {
+                        a.help(l.t("cli-arg-release"))
+                    } else if id == "build" {
+                        a.help(l.t("cli-arg-build"))
+                    } else if id == "no_discord_autostart" {
+                        a.help(l.t("cli-arg-setup-no-discord-autostart"))
                     } else if id == "loader" {
                         a.help(l.t("cli-arg-setup-loader"))
                     } else {

@@ -26,7 +26,7 @@ const ITEM_FIELD: &[u8] = b"can_copy_image";
 const START_FIELD: &[u8] = b"has_gallery";
 
 /// The function building the avatar's `ViewerStart` and where its flags sit.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AvatarViewer {
     /// `fn(out: &mut ViewerStart, url, len, animated, options) -> out`.
     pub build: usize,
@@ -41,14 +41,22 @@ pub struct AvatarViewer {
 }
 
 pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
-    let [copy, save] = fields(ix, ITEM_FIELD, [ITEM_FIELD, b"can_save"])?;
-    let [hide_options] = fields(ix, START_FIELD, [b"hide_media_options"])?;
+    let build = build(ix)?;
+    let serialized = fields(ix, ITEM_FIELD, [ITEM_FIELD, b"can_save"]).and_then(|item| {
+        fields(ix, START_FIELD, [b"hide_media_options"]).map(|[hide]| (item, hide))
+    });
+    let ([copy, save], hide_options) = match serialized {
+        Ok(found) => found,
+        // 2.0.x serializes neither type: the builder's own stores say.
+        Err(why) => {
+            built_flags(ix, &build.flat_steps()).map_err(|built| format!("{why}; {built}"))?
+        }
+    };
     if save != copy + 1 {
         return Err(format!(
             "ViewerItem keeps can_copy_image at +{copy:#x} and can_save at +{save:#x}"
         ));
     }
-    let build = build(ix)?;
     let items = items(ix, &build.flat_steps(), hide_options)?;
     crate::locate::entry_hookable(ix, build.start)?;
     Ok(AvatarViewer {
@@ -102,22 +110,107 @@ fn build<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
     Ok(build)
 }
 
-/// Whether `steps` write `avatar` as `avat` and then `ar` right after it, or
-/// load the literal to copy it.
+/// The flags as the avatar's builder sets them, for builds that serialize neither type.
+///
+/// The item is built in the frame and copied whole into its allocation; its flags
+/// `can_zoom, can_copy_image, can_save, has_details` are one 4-byte store of 1 (zoom on, the rest
+/// off), so the copy and save flags are its second and third bytes. The returned `ViewerStart`
+/// gets its byte flags as immediates, of which only `hide_media_options` is 1.
+fn built_flags(ix: &Index<'_>, steps: &[Step]) -> Found<([isize; 2], isize)> {
+    use crate::index::flow::Val;
+    let regs = crate::locate::regs_of(ix, steps);
+    let frame = |at: usize, base: Reg| match regs[at][usize::from(base)] {
+        Val::Stack(offset) => Some(offset),
+        _ => None,
+    };
+    let items = crate::locate::copies(ix, steps, &regs)
+        .into_iter()
+        .filter_map(|copy| match copy.src {
+            Val::Stack(src) => Some((src, isize::try_from(copy.len).ok()?)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(item, len)] = items[..] else {
+        return Err(format!("the avatar item is copied {} times", items.len()));
+    };
+    let mut zoom = steps
+        .iter()
+        .enumerate()
+        .filter_map(|(at, step)| match step.op {
+            Op::Store {
+                value: Value::Imm(1),
+                base,
+                offset,
+                size: 4,
+            } => Some(frame(at, base)? + offset - item),
+            _ => None,
+        })
+        .filter(|&offset| (0..len - 4).contains(&offset))
+        .collect::<Vec<_>>();
+    zoom.dedup();
+    let [zoom] = zoom[..] else {
+        return Err(format!(
+            "the avatar item's flags are set {} times",
+            zoom.len()
+        ));
+    };
+    // The register returned at the end holds the `ViewerStart`.
+    let ret = ix.isa.ret();
+    let start = steps
+        .iter()
+        .rev()
+        .find_map(|step| match step.op {
+            Op::Move { dst, src } if dst == ret => Some(src),
+            _ => None,
+        })
+        .ok_or("the avatar builder returns no register")?;
+    let mut hide = Vec::new();
+    for step in steps {
+        if let Op::Store {
+            value: Value::Imm(value),
+            base,
+            offset,
+            size: size @ 1..=2,
+        } = step.op
+            && base == start
+        {
+            for byte in 0..size {
+                if value >> (8 * byte) & 0xFF == 1 {
+                    hide.push(offset + isize::from(byte));
+                }
+            }
+        }
+    }
+    let [hide] = hide[..] else {
+        return Err(format!("the ViewerStart has {} flags set", hide.len()));
+    };
+    Ok(([zoom + 1, zoom + 2], hide))
+}
+
+/// Whether `steps` write `avatar` as `avat` and `ar` right after it, in
+/// either order, or load the literal to copy it.
 fn names_avatar(ix: &Index<'_>, steps: &[Step]) -> bool {
     let copied = steps.iter().any(|step| {
         matches!(step.op, Op::Addr { target, .. }
          if ix.image.read(target, AVATAR.len()) == Some(AVATAR))
     });
+    // `(value, offset)` of each store through one base register.
+    let store = |step: &Step, want: u64, size: u8| match step.op {
+        Op::Store {
+            value: Value::Imm(value),
+            base,
+            offset,
+            size: len,
+        } if value == want && len == size => Some((base, offset)),
+        _ => None,
+    };
     copied
         || steps.windows(2).any(|pair| {
-            matches!(
-               (pair[0].op, pair[1].op),
-               (
-                  Op::Store { value: Value::Imm(AVAT), base, offset, size: 4 },
-                  Op::Store { value: Value::Imm(AR), base: next, offset: after, size: 2 },
-               ) if next == base && after == offset + 4
-            )
+            let forwards = store(&pair[0], AVAT, 4).zip(store(&pair[1], AR, 2));
+            let backwards = store(&pair[1], AVAT, 4).zip(store(&pair[0], AR, 2));
+            forwards.is_some_and(|((base, at), (next, after))| next == base && after == at + 4)
+                || backwards
+                    .is_some_and(|((base, at), (next, after))| next == base && after == at + 4)
         })
 }
 

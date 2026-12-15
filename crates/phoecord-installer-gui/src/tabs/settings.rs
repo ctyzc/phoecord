@@ -105,6 +105,28 @@ impl App {
             });
         });
 
+        // Gate-only (2.4.30): Discord Phoenix with the access gate's bypass and nothing else.
+        let t = self.tr.t("gui-settings-gate-only");
+        let h = self.tr.t("gui-settings-gate-only-hint");
+        self.setting(ui, &t, &h, |app, ui| {
+            use phoecord_proxy::config::GateOnly;
+            let opts = [
+                (GateOnly::Auto, app.tr.t("gui-settings-gate-only-auto")),
+                (GateOnly::On, app.tr.t("gui-settings-gate-only-on")),
+                (GateOnly::Off, app.tr.t("gui-settings-gate-only-off")),
+            ];
+            let cur = app.config.phoenix.gate_only;
+            let idx = opts.iter().position(|(v, _)| *v == cur).unwrap_or(0);
+            let labels: Vec<String> = opts.iter().map(|o| o.1.clone()).collect();
+            if let Some(i) = widgets::tabs(ui, Id::new("gate-only-seg"), &labels, idx, 16.0) {
+                let v = opts[i].0;
+                if let Err(e) = app.save_config(|c| c.phoenix.gate_only = v) {
+                    let t = app.tr.f("gui-pkg-err-io", &[("why", &e)]);
+                    app.toast(ui.ctx(), t, Tone::Danger);
+                }
+            }
+        });
+
         // PDSTheme's UI sounds in the themes tab (3.1.2).
         let t = self.tr.t("gui-settings-sounds");
         let h = self.tr.t("gui-settings-sounds-hint");
@@ -132,6 +154,11 @@ impl App {
         let t = self.tr.t("gui-settings-update");
         let h = self.tr.t("gui-settings-update-hint");
         self.setting(ui, &t, &h, |app, ui| {
+            if !app.actions.self_update {
+                // Portable mode: the launcher updates PhoeCord; no switch, no button.
+                widgets::caption(ui, app.tr.t("gui-settings-update-portable"));
+                return;
+            }
             ui.horizontal(|ui| {
                 let label = app.tr.t("gui-settings-update-switch");
                 let on = phoecord_installer::update::auto_enabled(&app.config.extra);
@@ -162,13 +189,84 @@ impl App {
                 }
                 _ => {}
             }
-            widgets::caption(ui, &line);
+            let checked = match &app.update_check {
+                crate::update::CheckState::Checking => {
+                    Some(app.tr.t("gui-settings-update-checking"))
+                }
+                crate::update::CheckState::UpToDate(v) => {
+                    Some(app.tr.f("gui-settings-update-uptodate", &[("version", v)]))
+                }
+                crate::update::CheckState::Available(v) => {
+                    Some(app.tr.f("gui-settings-update-available", &[("version", v)]))
+                }
+                crate::update::CheckState::Portable => {
+                    Some(app.tr.t("gui-settings-update-portable"))
+                }
+                crate::update::CheckState::Failed(why) => Some(
+                    app.tr
+                        .f("gui-settings-update-check-failed", &[("why", why)]),
+                ),
+                _ => None,
+            };
+            widgets::caption(ui, checked.as_deref().unwrap_or(&line));
+            ui.add_space(theme::S1);
+            let label = app.tr.t("gui-settings-update-check");
+            if Button::new(&label, Kind::Secondary)
+                .enabled(!app.update_check.is_checking())
+                .show(ui)
+                .clicked()
+            {
+                app.update_check = crate::update::CheckState::Checking;
+                crate::update::check_now(&app.backend);
+            }
+            if let Some(crate::update::Note::Ready(_)) = &app.update_note {
+                // A newer release is downloaded and checked: install it now.
+                let label = app.tr.t("gui-settings-update-now");
+                ui.add_space(theme::S1);
+                if Button::new(&label, Kind::Primary).show(ui).clicked()
+                    && let Err(why) = crate::update::install_now(&app.backend.mode)
+                {
+                    app.update_error = Some(why);
+                }
+            }
             if let Some(e) = &app.update_error {
                 let col = Tone::Danger.colors().0;
                 let msg = app.tr.f("gui-update-failed", &[("why", e)]);
                 widgets::text(ui, msg, theme::regular(theme::T_CAPTION), col);
             }
         });
+
+        // Open Discord with PhoeCord at sign-in (Windows).
+        if phoecord_installer::system::Os::current() == phoecord_installer::system::Os::Windows {
+            let t = self.tr.t("gui-settings-discord-autostart");
+            let h = self.tr.t("gui-settings-discord-autostart-hint");
+            self.setting(ui, &t, &h, |app, ui| {
+                if !app.actions.discord_autostart {
+                    widgets::caption(ui, app.tr.t("gui-portable-note"));
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    let label = app.tr.t("gui-settings-discord-autostart-switch");
+                    let on = app.status.as_ref().is_some_and(|s| s.discord_autostart);
+                    if widgets::switch(ui, on, &label).clicked() {
+                        // The install the Run value starts: the picked one, else the first.
+                        let target = app.status.as_ref().and_then(|s| {
+                            app.selected
+                                .as_ref()
+                                .and_then(|p| s.target_of(p))
+                                .or_else(|| {
+                                    let listed: Vec<_> =
+                                        s.clients.iter().map(|c| c.client.clone()).collect();
+                                    phoecord_installer::discord_autostart::default_target(&listed)
+                                })
+                        });
+                        app.backend.set_discord_autostart(!on, target);
+                    }
+                    ui.add_space(theme::S2);
+                    widgets::body(ui, label);
+                });
+            });
+        }
 
         // Upstream proxy.
         let t = self.tr.t("gui-settings-upstream");
@@ -234,7 +332,7 @@ impl App {
     }
 
     /// Change and save `config.toml` (the proxy picks it up live).
-    fn save_config(&mut self, f: impl FnOnce(&mut Config)) -> Result<(), String> {
+    pub(crate) fn save_config(&mut self, f: impl FnOnce(&mut Config)) -> Result<(), String> {
         let mut c = Config::load_or_init(&self.store.config).map_err(|e| format!("{e:#}"))?;
         f(&mut c);
         c.save(&self.store.config).map_err(|e| format!("{e:#}"))?;

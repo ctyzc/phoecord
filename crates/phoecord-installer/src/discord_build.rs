@@ -24,7 +24,7 @@
 //! behind [`Http`], so tests use a fake and never touch it.
 
 use crate::pe_version;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use phoecord_loader::supported::{self, Distro, Manifest};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -43,12 +43,20 @@ pub const MAX_UNPACKED: u64 = 4 << 30;
 pub const MAX_FILES: usize = 10_000;
 /// The folder under PhoeCord's data folder that holds staged builds.
 pub const DIR: &str = "discord";
+/// Where a package names its executable (2.0.x packages; 0.1.0.2498's has none).
+const PACKAGING: &str = "discord-packaging.json";
 /// What an old file is renamed to while the new one is moved in.
 const OLD_SUFFIX: &str = ".phoecord-old";
 
-/// Phoenix's executable names: build 2498's package 2.0.1 ships `Discord.exe`; later packages may
-/// name it `DiscordDevelopment.exe` and say so in `discord-packaging.json`.
-const CLIENTS: [&str; 2] = ["Discord.exe", "DiscordDevelopment.exe"];
+/// Phoenix's executable names: build 2498's package 2.0.1 ships `Discord.exe`; later packages
+/// name it after their channel (`DiscordDevelopment.exe`, `DiscordPTB.exe`, `DiscordCanary.exe`)
+/// and say so in `discord-packaging.json`, which is read first.
+const CLIENTS: [&str; 4] = [
+    "Discord.exe",
+    "DiscordDevelopment.exe",
+    "DiscordPTB.exe",
+    "DiscordCanary.exe",
+];
 
 /// The network: a small GET and a byte range. HTTPS only in the real one.
 pub trait Http: Sync {
@@ -56,6 +64,28 @@ pub trait Http: Sync {
     fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>>;
     /// Bytes `start..=end` of `url`.
     fn range(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>>;
+    /// The length of `url`'s body, without its bytes (Discord's channel manifests name no size).
+    fn size(&self, url: &str) -> Result<u64> {
+        bail!("{url}: no size");
+    }
+}
+
+/// A failed request of [`HttpRange`] (connection, TLS, HTTP status, a body cut short). It is only
+/// a marker for callers that sort errors (`phoecord phoenix install` exit code 10); the text is
+/// the one the request failed with.
+#[derive(Debug)]
+pub struct NetworkError(pub String);
+
+impl std::fmt::Display for NetworkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NetworkError {}
+
+fn net(text: String) -> anyhow::Error {
+    anyhow::Error::new(NetworkError(text))
 }
 
 /// The real network, through the same client as PhoeCord's own updates: `https://` only, no
@@ -79,12 +109,12 @@ impl Http for HttpRange {
         let mut resp = HttpRange::agent(3)
             .get(url)
             .call()
-            .map_err(|e| anyhow!("{url}: {e}"))?;
+            .map_err(|e| net(format!("{url}: {e}")))?;
         resp.body_mut()
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|e| anyhow!("{url}: {e}"))
+            .map_err(|e| net(format!("{url}: {e}")))
     }
 
     fn range(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
@@ -95,7 +125,7 @@ impl Http for HttpRange {
             .get(url)
             .header("Range", format!("bytes={start}-{end}"))
             .call()
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| net(e.to_string()))?;
         // A server that ignores the range would send the whole file.
         if resp.status().as_u16() != 206 {
             bail!("the server answered {} to a range request", resp.status());
@@ -104,8 +134,325 @@ impl Http for HttpRange {
             .with_config()
             .limit(end - start + 1)
             .read_to_vec()
-            .map_err(|e| anyhow!("{e}"))
+            .map_err(|e| net(e.to_string()))
     }
+
+    fn size(&self, url: &str) -> Result<u64> {
+        if !supported::url_allowed(url) {
+            bail!("not Discord's download host: {url}");
+        }
+        let resp = HttpRange::agent(0)
+            .head(url)
+            .call()
+            .map_err(|e| net(format!("{url}: {e}")))?;
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| anyhow!("{url}: no Content-Length"))
+    }
+}
+
+/// One of Discord's release channels, as its Phoenix manifest API names them (2.4.30).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Release {
+    Stable,
+    Ptb,
+    Canary,
+    Development,
+}
+
+impl Release {
+    /// In the order the app lists them.
+    pub const ALL: [Release; 4] = [
+        Release::Stable,
+        Release::Ptb,
+        Release::Canary,
+        Release::Development,
+    ];
+
+    /// The `channel` parameter of the manifest API.
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Release::Stable => "stable",
+            Release::Ptb => "ptb",
+            Release::Canary => "canary",
+            Release::Development => "development",
+        }
+    }
+}
+
+/// The `platform` parameter of Discord's manifest API: its name for an operating system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Win,
+    Linux,
+    Osx,
+}
+
+impl Platform {
+    /// The OS PhoeCord runs on.
+    #[must_use]
+    pub const fn current() -> Platform {
+        if cfg!(windows) {
+            Platform::Win
+        } else if cfg!(target_os = "macos") {
+            Platform::Osx
+        } else {
+            Platform::Linux
+        }
+    }
+
+    /// The `platform` value of the manifest API.
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Platform::Win => "win",
+            Platform::Linux => "linux",
+            Platform::Osx => "osx",
+        }
+    }
+}
+
+/// Discord's own manifest of the newest Phoenix on `release` for this system's OS and CPU, the one
+/// its installer reads (Sunbird's installer reads it too).
+#[must_use]
+pub fn latest_url(release: Release) -> String {
+    latest_url_for(release, Platform::current())
+}
+
+/// [`latest_url`] for another `platform` (the CPU is this system's).
+#[must_use]
+pub fn latest_url_for(release: Release, platform: Platform) -> String {
+    let arch = if std::env::consts::ARCH == "aarch64" {
+        "arm64"
+    } else {
+        "x64"
+    };
+    format!(
+        "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel={}&platform={}&arch={arch}",
+        release.api_name(),
+        platform.api_name()
+    )
+}
+
+/// The newest Phoenix package on `release`, checked like a `discord.json` entry. Its version is
+/// the host version (`2.0.101081`), which the client's file version repeats.
+pub fn latest(http: &dyn Http, release: Release) -> Result<Distro> {
+    #[derive(serde::Deserialize)]
+    struct Full {
+        host_version: Vec<u32>,
+        url: String,
+        package_sha256: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Latest {
+        full: Full,
+    }
+    let url = latest_url(release);
+    let body = http.get(&url, supported::MAX_MANIFEST)?;
+    let latest: Latest = serde_json::from_slice(&body).map_err(|e| anyhow!("{url}: {e}"))?;
+    let version = latest
+        .full
+        .host_version
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    let size = http.size(&latest.full.url)?;
+    let distro = Distro {
+        version,
+        url: latest.full.url,
+        sha256: latest.full.package_sha256.to_ascii_lowercase(),
+        size,
+    };
+    distro.check().map_err(|e| anyhow!("{e}"))?;
+    Ok(distro)
+}
+
+/// Whether two dotted versions name one build: `2.0.101081` and `2.0.101081.0` do.
+#[must_use]
+pub fn same_build(a: &str, b: &str) -> bool {
+    let trim = |v: &str| {
+        let mut p = supported::parts(v)?;
+        while p.len() > 1 && p.last() == Some(&0) {
+            p.pop();
+        }
+        Some(p)
+    };
+    matches!((trim(a), trim(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Marks the staged `version` as picked by the user (2.4.30): [`apply`] then installs it even
+/// over a newer build, so the supported build can be gone back to.
+pub fn mark_chosen(data_dir: &Path, version: &str) -> io::Result<()> {
+    fs::write(chosen_marker(data_dir, version), b"")
+}
+
+fn chosen_marker(data_dir: &Path, version: &str) -> PathBuf {
+    staging_dir(data_dir).join(format!("{version}.chosen"))
+}
+
+/// The files Phoenix 0.1.0.x reads from `%LOCALAPPDATA%\DiscordPhoenix` that 2.0.x moves to
+/// `%APPDATA%\DiscordPhoenix` on its first start.
+const MOVED_FILES: [&str; 2] = ["accounts.json", "session.json"];
+/// What 2.0.x leaves in the local folder once it moved them.
+const MOVED_MARK: &str = ".roaming-moved";
+/// 0.1.0.x's UI and voice preferences (zoom, sidebar width, volume, …) in the local folder, and
+/// where 2.0.x moves the keys it takes (live, 2026-12-09).
+const LOCAL_PREFS: &str = "device_prefs.json";
+const ROAMING_PREFS: &str = "roaming_prefs.json";
+
+/// Puts back what a Discord 2.0.x build moved out of Phoenix's local data folder (2.4.30).
+///
+/// On its first start 2.0.x moves `accounts.json` and `session.json` from
+/// `%LOCALAPPDATA%\DiscordPhoenix` (`local`) to `%APPDATA%\DiscordPhoenix` (`roaming`) and marks
+/// `local` with `.roaming-moved`; 0.1.0.2498 then finds no account and starts signed out (live,
+/// 2026-12-09). Before an older build starts, each moved file missing in `local` is copied back
+/// from `roaming` (the roaming copy stays, for 2.0.x). Returns the files put back.
+pub fn restore_moved_data(local: &Path, roaming: &Path) -> io::Result<Vec<String>> {
+    let moved = local.join(MOVED_MARK).is_file();
+    let mut restored = Vec::new();
+    for name in MOVED_FILES {
+        let (here, there) = (local.join(name), roaming.join(name));
+        if here.is_file() || !there.is_file() {
+            continue;
+        }
+        // Without the mark only the accounts file says it was moved; a lone session file is
+        // left alone.
+        if !moved && name != MOVED_FILES[0] {
+            continue;
+        }
+        fs::create_dir_all(local)?;
+        fs::copy(&there, &here)?;
+        restored.push(name.to_string());
+    }
+    let keys = merge_moved_prefs(&local.join(LOCAL_PREFS), &roaming.join(ROAMING_PREFS))?;
+    if keys > 0 {
+        restored.push(format!("{LOCAL_PREFS} ({keys} settings)"));
+    }
+    Ok(restored)
+}
+
+/// Copies each top-level key of the roaming preferences that the local ones lack back into the
+/// local file, never overwriting a key the local file has: the zoom, sidebar width and voice
+/// settings 2.0.x moved out. Returns how many keys went back; a file that is not a JSON object is
+/// left alone.
+fn merge_moved_prefs(local: &Path, roaming: &Path) -> io::Result<usize> {
+    let Ok(bytes) = fs::read(roaming) else {
+        return Ok(0);
+    };
+    let Ok(serde_json::Value::Object(moved)) = serde_json::from_slice(&bytes) else {
+        return Ok(0);
+    };
+    let mut prefs = match fs::read(local) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => return Ok(0),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(e),
+    };
+    let mut added = 0;
+    for (key, value) in moved {
+        if !prefs.contains_key(&key) {
+            prefs.insert(key, value);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let text = serde_json::to_vec_pretty(&serde_json::Value::Object(prefs))
+            .map_err(io::Error::other)?;
+        let tmp = local.with_extension("json.phoecord-tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, local)?;
+    }
+    Ok(added)
+}
+
+/// Whether `version` is a Phoenix 0.x build, which keeps its account in the local data folder.
+#[must_use]
+pub fn keeps_local_data(version: &str) -> bool {
+    supported::parts(version).is_some_and(|p| p.first() == Some(&0))
+}
+
+/// Where builds kept beside the installed one live (2.4.30), under Phoenix's own folder:
+/// `%LOCALAPPDATA%\DiscordPhoenix\phoecord-builds\<version>`. The path keeps the
+/// `DiscordPhoenix` component, by which the loader knows a Phoenix client.
+pub const BESIDE_DIR: &str = "phoecord-builds";
+
+/// The folder of builds beside `app` (`…\DiscordPhoenixpp`).
+#[must_use]
+pub fn beside_root(app: &Path) -> PathBuf {
+    app.parent().unwrap_or(app).join(BESIDE_DIR)
+}
+
+/// Moves the staged build next to `app` instead of into it (2.4.30): the installed build stays
+/// as it is, and the launcher starts either. Returns the build's version and folder.
+pub fn install_beside(data_dir: &Path, app: &Path) -> Result<Option<(String, PathBuf)>> {
+    let Some((version, staged)) = staged(data_dir) else {
+        return Ok(None);
+    };
+    let root = beside_root(app);
+    fs::create_dir_all(&root)?;
+    let dest = root.join(&version);
+    if dest.exists() {
+        if client(&dest).as_deref().is_some_and(in_use) {
+            bail!("Discord {version} is running from {}", dest.display());
+        }
+        fs::remove_dir_all(&dest)?;
+    }
+    fs::rename(&staged, &dest)
+        .with_context(|| format!("moving {} to {}", staged.display(), dest.display()))?;
+    let _ = fs::remove_file(chosen_marker(data_dir, &version));
+    Ok(Some((version, dest)))
+}
+
+/// The builds beside `app`, `(version, executable)`, newest first; a folder without a client is
+/// left out.
+#[must_use]
+pub fn beside_builds(app: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = fs::read_dir(beside_root(app))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let exe = client(&e.path())?;
+            let version = pe_version::file_version(&exe)
+                .or_else(|| e.file_name().to_str().map(str::to_string))?;
+            Some((version, exe))
+        })
+        .collect::<Vec<_>>();
+    found.sort_by_key(|(v, _)| std::cmp::Reverse(supported::parts(v)));
+    found
+}
+
+/// The build beside `app` that is `version` (`2.0.101081` matches `2.0.101081.0`).
+#[must_use]
+pub fn beside_build(app: &Path, version: &str) -> Option<PathBuf> {
+    beside_builds(app)
+        .into_iter()
+        .find(|(v, _)| same_build(v, version))
+        .map(|(_, exe)| exe)
+}
+
+/// Removes the build beside `app` that is `version`; refused while it runs.
+pub fn remove_beside(app: &Path, version: &str) -> Result<()> {
+    let Some(exe) = beside_build(app, version) else {
+        return Ok(());
+    };
+    if in_use(&exe) {
+        bail!("Discord {version} is running");
+    }
+    let dir = exe.parent().context("the build has no folder")?;
+    // Data a build kept in its own folder stays: it moves to the release's (2.4.31).
+    if dir.join("data").is_dir() {
+        let release = crate::phoenix_release::release_of(&exe, version);
+        let _ = crate::phoenix_release::data_for(app, release, None, false);
+    }
+    fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
 }
 
 /// The manifest from [`supported::MANIFEST_URL`], else the compiled-in one with why.
@@ -292,6 +639,30 @@ pub fn unpack(package: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), Erro
         if kind.is_dir() {
             continue;
         }
+        if kind.is_symlink() && cfg!(unix) {
+            // A Linux package may link a library to its versioned name. Only a link that stays
+            // inside the build is made.
+            count += 1;
+            if count > MAX_FILES {
+                return Err(Error::Unpack("the package unpacks too large".into()));
+            }
+            let target = entry
+                .link_name()
+                .map_err(bad)?
+                .ok_or_else(|| Error::Unpack(format!("{} links nowhere", path.display())))?;
+            if !link_stays_inside(&rel, &target) {
+                return Err(Error::Unpack(format!(
+                    "{} links outside the package",
+                    path.display()
+                )));
+            }
+            let dest = to.join(&rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            make_symlink(&target, &dest)?;
+            continue;
+        }
         if !kind.is_file() {
             return Err(Error::Unpack(format!(
                 "{} is not a regular file",
@@ -313,8 +684,50 @@ pub fn unpack(package: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), Erro
         if copied != size {
             return Err(Error::Unpack(format!("{} is cut short", path.display())));
         }
+        // A Linux build runs `bin/discord-phoenix` and its helpers: the package's permission bits
+        // are kept (without setuid, setgid and the sticky bit).
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode() {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
     }
     Ok(())
+}
+
+/// Whether a symlink at `rel` (inside the build) pointing at `target` stays inside the build: a
+/// relative target without a root or drive whose `..` never climbs above the build's folder.
+fn link_stays_inside(rel: &Path, target: &Path) -> bool {
+    // The link's own folder, in the build.
+    let mut depth = rel.components().count().saturating_sub(1) as i64;
+    for c in target.components() {
+        match c {
+            Component::Normal(n) => {
+                if n.to_string_lossy().contains(['\\', ':']) {
+                    return false;
+                }
+                depth += 1;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => depth -= 1,
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &Path, dest: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(dest);
+    std::os::unix::fs::symlink(target, dest)
+}
+
+#[cfg(not(unix))]
+fn make_symlink(_target: &Path, _dest: &Path) -> io::Result<()> {
+    Err(io::Error::other("symbolic links are not made here"))
 }
 
 /// The part of a tar path under `files/`: `None` for other entries, an error for a path under
@@ -413,9 +826,20 @@ pub fn discard(data_dir: &Path) {
     let _ = fs::remove_dir_all(staging_dir(data_dir));
 }
 
-/// Phoenix's executable in `app`: the one `discord-packaging.json` names, else the higher version
-/// of the known names.
+/// Phoenix's executable in a Linux build, relative to the build's folder: Discord's `Discord`
+/// script (a shell script that starts it) sits beside the `bin` folder.
+pub const LINUX_CLIENT: &str = "bin/discord-phoenix";
+
+/// Phoenix's executable in `app`: the Linux `bin/discord-phoenix`, else the one
+/// `discord-packaging.json` names, else the higher version of the known names.
 pub fn client(app: &Path) -> Option<PathBuf> {
+    let linux = app.join(LINUX_CLIENT);
+    if linux.is_file() {
+        return Some(linux);
+    }
+    if let Some(exe) = mac_bundle_client(app) {
+        return Some(exe);
+    }
     packaged(app).or_else(|| {
         CLIENTS
             .iter()
@@ -425,10 +849,53 @@ pub fn client(app: &Path) -> Option<PathBuf> {
     })
 }
 
+/// macOS Phoenix (P.89): a `phoenix-<version>` folder holds one app bundle (`Discord.app`), whose
+/// `Info.plist` names the executable. Only Phoenix is taken: its bundle id is `com.hnc.Discord*`
+/// (since 2.0.x, the ids Electron Discord also uses) or `com.discord.DesktopGpui` (0.1.0.x), and
+/// it has no `Electron Framework.framework` nor the updater's `updater_bootstrap`.
+pub fn mac_bundle_client(app: &Path) -> Option<PathBuf> {
+    let mut bundles: Vec<PathBuf> = fs::read_dir(app)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "app"))
+        .collect();
+    bundles.sort();
+    bundles.into_iter().find_map(|bundle| {
+        let contents = bundle.join("Contents");
+        let plist = fs::read_to_string(contents.join("Info.plist")).ok()?;
+        let id = plist_string(&plist, "CFBundleIdentifier")?;
+        let phoenix = id == "com.discord.DesktopGpui" || id.starts_with("com.hnc.Discord");
+        if !phoenix
+            || contents
+                .join("Frameworks/Electron Framework.framework")
+                .exists()
+            || contents.join("Helpers/updater_bootstrap").exists()
+        {
+            return None;
+        }
+        let name = plist_string(&plist, "CFBundleExecutable")?;
+        let exe = contents.join("MacOS").join(&name);
+        (Path::new(&name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
+    })
+}
+
+/// A `<string>` value of `key` in an XML `Info.plist`.
+pub fn plist_string(text: &str, key: &str) -> Option<String> {
+    let after = text.split(&format!("<key>{key}</key>")).nth(1)?;
+    let start = after.find("<string>")? + "<string>".len();
+    // The value must be the key's own: no other key between them.
+    if after[..start].contains("<key>") {
+        return None;
+    }
+    let end = after[start..].find("</string>")?;
+    Some(after[start..start + end].trim().to_string())
+}
+
 /// The executable `discord-packaging.json` names, when it is a bare file name in `app`.
 fn packaged(app: &Path) -> Option<PathBuf> {
     let json: serde_json::Value =
-        serde_json::from_slice(&fs::read(app.join("discord-packaging.json")).ok()?).ok()?;
+        serde_json::from_slice(&fs::read(app.join(PACKAGING)).ok()?).ok()?;
     let name = json.get("runtime_executable")?.as_str()?;
     let exe = app.join(name);
     (Path::new(name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
@@ -475,32 +942,46 @@ pub fn apply(data_dir: &Path, app: &Path) -> Result<Applied> {
     // error the caller must see, not silent success, and the staged download (hundreds of MB)
     // stays on disk for the next try instead of being thrown away over what may be a transient
     // read failure.
+    // A build the user picked (2.4.30) goes in over any other one, older too.
+    let chosen = chosen_marker(data_dir, &version).is_file();
     let newer = match &old {
         None => true,
         Some(exe) => {
-            let installed = pe_version::file_version(exe)
-                .and_then(|v| supported::parts(&v))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "the installed Discord build's version could not be read; kept the \
-                         staged {version} build to try again"
-                    )
-                })?;
-            installed < wanted
+            let text = pe_version::file_version(exe);
+            let installed = text.as_deref().and_then(supported::parts).ok_or_else(|| {
+                anyhow!(
+                    "the installed Discord build's version could not be read; kept the \
+                     staged {version} build to try again"
+                )
+            })?;
+            if chosen {
+                !text.is_some_and(|t| same_build(&t, &version))
+            } else {
+                installed < wanted
+            }
         }
     };
     if !newer {
         let _ = fs::remove_dir_all(&staged);
+        let _ = fs::remove_file(chosen_marker(data_dir, &version));
         return Ok(Applied::Kept(version));
     }
+    // The build's own executable, read before its files move: a package without
+    // `discord-packaging.json` (0.1.0.2498's) must not leave a newer build's naming another exe.
+    let new_name = client(&staged).and_then(|exe| exe.file_name().map(ToOwned::to_owned));
+    let stale_packaging = !staged.join(PACKAGING).is_file();
     swap(&staged, app)?;
+    if stale_packaging {
+        let _ = fs::remove_file(app.join(PACKAGING));
+    }
     // A renamed executable leaves the old one, which nothing updates.
     if let Some(old) = old
-        && client(app).is_some_and(|new| new != old)
+        && new_name.is_some_and(|name| app.join(name) != old)
     {
         let _ = fs::remove_file(old);
     }
     let _ = fs::remove_dir_all(&staged);
+    let _ = fs::remove_file(chosen_marker(data_dir, &version));
     Ok(Applied::Installed(version))
 }
 
@@ -910,6 +1391,191 @@ mod tests {
         assert!(unpack(&pkg, &t.path().join("o2"), &AtomicBool::new(false)).is_err());
     }
 
+    /// Discord's channel manifest, then the package's size from a `HEAD`.
+    struct Channels;
+
+    impl Http for Channels {
+        fn get(&self, url: &str, _: u64) -> Result<Vec<u8>> {
+            assert!(url.contains("channel=ptb"), "{url}");
+            Ok(br#"{"modules": {}, "full": {"host_version": [2, 0, 101230], "package_sha256": "B3C4C723AE8AF2EE2953B791CA6095632BD11C987277C5092A2F986667AE2499", "url": "https://ptb.dl2.discordapp.net/distro/phoenix/ptb/win/x64/2.0.101230/full.distro"}, "deltas": [], "required_modules": []}"#.to_vec())
+        }
+        fn range(&self, _: &str, _: u64, _: u64) -> Result<Vec<u8>> {
+            bail!("not used")
+        }
+        fn size(&self, url: &str) -> Result<u64> {
+            assert!(url.ends_with("/2.0.101230/full.distro"));
+            Ok(211_075_734)
+        }
+    }
+
+    #[test]
+    fn the_latest_build_of_a_channel_is_read_from_discords_manifest() {
+        let d = latest(&Channels, Release::Ptb).unwrap();
+        assert_eq!(d.version, "2.0.101230");
+        assert_eq!(d.size, 211_075_734);
+        assert_eq!(
+            d.sha256,
+            "b3c4c723ae8af2ee2953b791ca6095632bd11c987277c5092a2f986667ae2499"
+        );
+        assert!(
+            latest_url_for(Release::Development, Platform::Win)
+                .contains("channel=development&platform=win")
+        );
+    }
+
+    #[test]
+    fn one_build_with_or_without_a_trailing_zero() {
+        assert!(same_build("2.0.101081", "2.0.101081.0"));
+        assert!(same_build("0.1.0.2498", "0.1.0.2498"));
+        assert!(!same_build("2.0.101081", "2.0.101230"));
+        assert!(!same_build("x", "x"));
+    }
+
+    #[test]
+    fn a_chosen_older_build_goes_in_over_a_newer_one() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        let app = t.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        let old_exe = pe_version::fake_pe(Some((0, 1, 0, 2498)));
+        let pkg = package(&[("files/Discord.exe", &old_exe)]);
+        let d = distro(&pkg);
+        let no = AtomicBool::new(false);
+        let newer = pe_version::fake_pe(Some((2, 0, 3, 0)));
+        fs::write(app.join("Discord.exe"), &newer).unwrap();
+        stage(&Fake::new(pkg), &d, &data, &no, Duration::ZERO, &mut |_| {}).unwrap();
+        mark_chosen(&data, "0.1.0.2498").unwrap();
+        assert_eq!(
+            apply(&data, &app).unwrap(),
+            Applied::Installed("0.1.0.2498".into())
+        );
+        assert_eq!(fs::read(app.join("Discord.exe")).unwrap(), old_exe);
+        assert!(!chosen_marker(&data, "0.1.0.2498").exists());
+    }
+
+    #[test]
+    fn going_back_to_a_build_without_packaging_drops_the_newer_exe_and_its_packaging() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        let app = t.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("DiscordDevelopment.exe"),
+            pe_version::fake_pe(Some((2, 0, 3, 0))),
+        )
+        .unwrap();
+        fs::write(
+            app.join(PACKAGING),
+            r#"{"runtime_executable": "DiscordDevelopment.exe"}"#,
+        )
+        .unwrap();
+        let old_exe = pe_version::fake_pe(Some((0, 1, 0, 2498)));
+        let pkg = package(&[("files/Discord.exe", &old_exe)]);
+        let no = AtomicBool::new(false);
+        stage(
+            &Fake::new(pkg.clone()),
+            &distro(&pkg),
+            &data,
+            &no,
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap();
+        mark_chosen(&data, "0.1.0.2498").unwrap();
+        assert_eq!(
+            apply(&data, &app).unwrap(),
+            Applied::Installed("0.1.0.2498".into())
+        );
+        assert!(!app.join("DiscordDevelopment.exe").exists());
+        assert!(!app.join(PACKAGING).exists());
+        assert_eq!(client(&app), Some(app.join("Discord.exe")));
+    }
+
+    #[test]
+    fn what_2_0_moved_to_roaming_is_put_back_for_an_older_build() {
+        let t = tempfile::tempdir().unwrap();
+        let (local, roaming) = (t.path().join("local"), t.path().join("roaming"));
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&roaming).unwrap();
+        // Nothing moved: nothing to do.
+        assert!(restore_moved_data(&local, &roaming).unwrap().is_empty());
+        // 2.0.x moved both and left its mark.
+        fs::write(roaming.join("accounts.json"), b"{\"a\":1}").unwrap();
+        fs::write(roaming.join("session.json"), b"{\"s\":1}").unwrap();
+        fs::write(local.join(MOVED_MARK), b"1").unwrap();
+        assert_eq!(
+            restore_moved_data(&local, &roaming).unwrap(),
+            ["accounts.json", "session.json"]
+        );
+        assert_eq!(fs::read(local.join("accounts.json")).unwrap(), b"{\"a\":1}");
+        assert!(
+            roaming.join("accounts.json").is_file(),
+            "the roaming copy stays"
+        );
+        // Already back: left alone, never overwritten.
+        fs::write(local.join("accounts.json"), b"local").unwrap();
+        assert!(restore_moved_data(&local, &roaming).unwrap().is_empty());
+        assert_eq!(fs::read(local.join("accounts.json")).unwrap(), b"local");
+        // No mark: only a missing accounts file is taken back.
+        let local2 = t.path().join("local2");
+        fs::create_dir_all(&local2).unwrap();
+        assert_eq!(
+            restore_moved_data(&local2, &roaming).unwrap(),
+            ["accounts.json"]
+        );
+        // The moved preferences: missing keys back, kept ones untouched.
+        fs::write(local.join(LOCAL_PREFS), br#"{"desktop.chat_bar": true}"#).unwrap();
+        fs::write(
+            roaming.join(ROAMING_PREFS),
+            br#"{"desktop.appearance.zoom": 0.8, "desktop.chat_bar": false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            restore_moved_data(&local, &roaming).unwrap(),
+            ["device_prefs.json (1 settings)"]
+        );
+        let prefs: serde_json::Value =
+            serde_json::from_slice(&fs::read(local.join(LOCAL_PREFS)).unwrap()).unwrap();
+        assert_eq!(prefs["desktop.appearance.zoom"], 0.8);
+        assert_eq!(prefs["desktop.chat_bar"], true);
+        assert!(restore_moved_data(&local, &roaming).unwrap().is_empty());
+        assert!(keeps_local_data("0.1.0.2498"));
+        assert!(!keeps_local_data("2.0.101081"));
+    }
+
+    #[test]
+    fn a_build_beside_leaves_the_installed_one_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        let app = t.path().join("DiscordPhoenix/app");
+        fs::create_dir_all(&app).unwrap();
+        let installed = pe_version::fake_pe(Some((0, 1, 0, 2498)));
+        fs::write(app.join("Discord.exe"), &installed).unwrap();
+        let newer = pe_version::fake_pe(Some((2, 0, 3, 0)));
+        let pkg = package(&[
+            ("files/DiscordDevelopment.exe", &newer),
+            (
+                "files/discord-packaging.json",
+                br#"{"runtime_executable": "DiscordDevelopment.exe"}"#,
+            ),
+        ]);
+        let mut d = distro(&pkg);
+        d.version = "2.0.3".into();
+        let no = AtomicBool::new(false);
+        stage(&Fake::new(pkg), &d, &data, &no, Duration::ZERO, &mut |_| {}).unwrap();
+        let (v, dir) = install_beside(&data, &app).unwrap().unwrap();
+        assert_eq!(v, "2.0.3");
+        assert_eq!(dir, t.path().join("DiscordPhoenix/phoecord-builds/2.0.3"));
+        assert_eq!(fs::read(app.join("Discord.exe")).unwrap(), installed);
+        assert_eq!(staged(&data), None);
+        let exe = beside_build(&app, "2.0.3.0").unwrap();
+        assert_eq!(exe, dir.join("DiscordDevelopment.exe"));
+        assert_eq!(beside_builds(&app).len(), 1);
+        remove_beside(&app, "2.0.3").unwrap();
+        assert!(beside_builds(&app).is_empty());
+        assert!(app.join("Discord.exe").is_file());
+    }
+
     #[test]
     fn stage_then_apply_installs_a_newer_build_only() {
         let t = tempfile::tempdir().unwrap();
@@ -1077,5 +1743,80 @@ mod tests {
         let (m, why) = manifest(&Bad);
         assert_eq!(m, Manifest::builtin());
         assert!(why.is_some());
+    }
+}
+
+#[cfg(test)]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn the_manifest_url_names_the_platform() {
+        let url = latest_url_for(Release::Stable, Platform::Linux);
+        assert!(url.contains("channel=stable&platform=linux&arch="), "{url}");
+        assert!(latest_url_for(Release::Canary, Platform::Osx).contains("platform=osx"));
+        assert!(latest_url_for(Release::Ptb, Platform::Win).contains("platform=win"));
+        assert_eq!(
+            latest_url(Release::Stable),
+            latest_url_for(Release::Stable, Platform::current())
+        );
+    }
+
+    #[test]
+    fn linux_build_has_its_client_in_bin() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(client(t.path()).is_none());
+        fs::create_dir_all(t.path().join("bin")).unwrap();
+        fs::write(t.path().join(LINUX_CLIENT), b"\x7fELF").unwrap();
+        assert_eq!(client(t.path()), Some(t.path().join("bin/discord-phoenix")));
+    }
+
+    #[test]
+    fn links_must_stay_inside_the_build() {
+        let at = |link: &str, target: &str| link_stays_inside(Path::new(link), Path::new(target));
+        assert!(at("lib/libx.so", "libx.so.1"));
+        assert!(at("lib/libx.so", "./libx.so.1"));
+        assert!(at("bin/x", "../lib/libx.so.1"));
+        assert!(at("x", "bin/discord-phoenix"));
+        assert!(!at("x", "../outside"));
+        assert!(!at("bin/x", "../../outside"));
+        assert!(!at("x", "/etc/passwd"));
+        assert!(!at("bin/x", "a/../../../b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_keeps_modes_and_safe_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3);
+        h.set_mode(0o755);
+        h.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut h, "files/bin/discord-phoenix", &b"elf"[..])
+            .unwrap();
+        let mut l = tar::Header::new_gnu();
+        l.set_entry_type(tar::EntryType::Symlink);
+        l.set_size(0);
+        tar.append_link(&mut l, "files/libx.so", "bin/discord-phoenix")
+            .unwrap();
+        let raw = tar.into_inner().unwrap();
+        let mut packed = Vec::new();
+        brotli::BrotliCompress(&mut &raw[..], &mut packed, &Default::default()).unwrap();
+        let pkg = t.path().join("p.distro");
+        fs::write(&pkg, packed).unwrap();
+        let out = t.path().join("out");
+        unpack(&pkg, &out, &AtomicBool::new(false)).unwrap();
+        let mode = fs::metadata(out.join("bin/discord-phoenix"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(
+            fs::read_link(out.join("libx.so")).unwrap(),
+            Path::new("bin/discord-phoenix")
+        );
+        assert!(client(&out).is_some());
     }
 }

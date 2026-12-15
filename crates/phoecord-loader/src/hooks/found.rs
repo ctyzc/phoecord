@@ -23,6 +23,8 @@
 //! | `message_menu_after_anchor` | the instruction right after the call that appends the native "Copy Message Link" entry (a return address) | message menu |
 //! | `user_menu_push`, `channel_menu_push`, `server_menu_push` | entry of that menu's entry-append helper (inline hook; menus may share one) | context menus (2.3.11) |
 //! | `user_menu_after_anchor`, `channel_menu_after_anchor`, `server_menu_after_anchor` | the instruction after the call that appends the menu's anchor entry ("Block", "Copy Link", "Mark As Read") | context menus |
+//! | `server_menu_dispatch`, `server_menu_submenu` | Discord 2.0.x's server menu: the id dispatcher a click goes to by element id, and the builder that fills a submenu by its opening record's id (PhoeCord's entries are one submenu there, 2.4.33); structural only | context menus |
+//! | `server_menu_records` | Discord 2.0.x's server menu: the record-to-item pass its builder's records are handed to; where the builder has no push helper (2.0.101441) PhoeCord's record goes into the Vec there, through `rust_alloc`/`rust_dealloc`; structural only | context menus |
 //! | `link_website_trusted`, `link_protocol_trusted` | entry of the link classifier's "is this website / app protocol trusted" check (inline hook) | AlwaysTrust (2.3.20) |
 //! | `link_suspicious_download` | entry of the suspicious-download detector the classifier calls (inline hook) | AlwaysTrust |
 //! | `jump_rejection` | entry of the check that refuses jumping to a blocked, ignored or likely spamming author's message (inline hook) | NoUnblockToJump (2.3.20) |
@@ -31,9 +33,12 @@
 //! | `reaction_add` | entry of the call that builds and sends `PUT /channels/{c}/messages/{m}/reactions/{e}/@me`: `(out, channel, message, emoji, …)` (inline hook, calls through) | MessageLogger's `+:emoji:` patch (2.4.11) |
 //! | `reaction_command_step` | entry of a step of the composer command's future that adds a `+:emoji:` reaction; a reaction from a click on a reaction never goes through it (inline hook, calls through; live probe, ken, 2026-12-03) | MessageLogger's `+:emoji:` patch (2.4.11) |
 //! | `rail_items_clone` | entry of the `to_vec` the rail's sync makes of the shared rail items, `(out, ptr, len)` (inline hook, calls through with a reordered copy; live probe, `re-2-3-19-list-ids-2026-12-05.md`) | rail order (2.3.19) |
+//! | `member_row_build` | entry of the builder of a member list row (inline hook, sets the row's "is owner" flag, calls through; 0.1.0.2498) | ForceOwnerCrown |
+//! | `voice_user_row` | entry of the builder of a voice user's row under a voice channel (inline hook, calls through, then draws over the element in `out`; static on 0.1.0.2498) | CallTimer's hover card (P.25) |
+//! | `user_panel_render`, `user_panel_wrap` | entry of the user area's panel stack render (`user-panels-host`), and of the function its last call wraps the finished stack `Div` with (inline hooks: the render only marks its return slot, the wrapper pins the call time onto the stack when called with that slot, then calls through; structural only, Discord 2.0.x Windows) | CallTimer's time in the panel stack |
 //! | `dm_list_ids` | entry of the function that returns the DM list's channel ids as a `&[u64]` (inline hook, calls through and may return a reordered copy) | DM list order (2.3.19) |
 //! | `<view>_render` ([`View`]) | entry of a view's `Render::render` (no hook yet) | UI surfaces 2.3.4, 2.3.14, 2.3.15, 2.3.17–2.3.19, 2.3.21, 2.3.23 |
-//! | `volume_*` ([`VolumeSite`]) | the instructions that use the 200 % volume ceiling: clamps and sliders, [`VolumeSite::offset`] bytes into the match, the menu slider's [`VolumeSite::in_callee`] bytes into the function called there (operand patch) | VolumeBooster (2.3.16) |
+//! | `volume_*` ([`VolumeSite`]) | the instructions that use the 200 % volume ceiling: clamps and sliders, [`VolumeSite::offset`] bytes into the match (per build), the menu slider's [`VolumeSite::in_callee`] bytes into the function called there (operand patch) | VolumeBooster (2.3.16) |
 //! | `picture_url_*`, `picture_size_*`, `picture_attachment_url` ([`PictureUrl`]) | entry of a media library function that builds or sizes a picture URL (the user banner and decoration ones are hooked, `cdn`; the attachment one, `attachment_size`) | CDN pictures (2.3.8, 2.3.9) |
 //! | `element_div`, `element_push_child`, `element_into_any` (through `rip`: one call of it) | GPUI's `div()`, the push of a child onto a `Div` and `Div`'s `into_any_element` ([`ElementBuilders`], all or none) | adding to a view's element (2.3.14) |
 //! | `element_layout` | the whole of `StyleRefinement::default()`, the function `element_style_default` leads to ([`ElementLayout`]) | the layout and colours of PhoeCord's own divs (2.3.24) |
@@ -69,6 +74,9 @@ pub const MENU_PUSH: &str = "message_menu_push";
 pub const MENU_AFTER_ANCHOR: &str = "message_menu_after_anchor";
 pub const MENU_BUILD_CALL: &str = "message_menu_build_call";
 pub const USER_PUSH: &str = "user_menu_push";
+/// The builder of the menu on a person, found by `phoecord-sigs` only (it takes the user's id in
+/// `rdx` and the server's in `r9`).
+pub const USER_BUILDER: &str = "user_menu_builder";
 pub const USER_AFTER: &str = "user_menu_after_anchor";
 pub const CHANNEL_PUSH: &str = "channel_menu_push";
 pub const CHANNEL_AFTER: &str = "channel_menu_after_anchor";
@@ -82,13 +90,20 @@ pub const MODIFIER_UPDATE: &str = "modifier_update";
 pub const LAST_EDITABLE_PICK: &str = "last_editable_pick";
 pub const REACTION_ADD: &str = "reaction_add";
 pub const REACTION_COMMAND_STEP: &str = "reaction_command_step";
+pub const REACTION_COMMAND_STEP_TWIN: &str = "reaction_command_step_twin";
 pub const RAIL_ITEMS_CLONE: &str = "rail_items_clone";
 pub const DM_LIST_IDS: &str = "dm_list_ids";
+pub const VOICE_USER_ROW: &str = "voice_user_row";
+/// The user panel render and the wrapper its last call reaches (CallTimer's panel stack).
+pub const USER_PANEL_RENDER: &str = "user_panel_render";
+pub const USER_PANEL_WRAP: &str = "user_panel_wrap";
+pub const MEMBER_ROW_BUILD: &str = "member_row_build";
 /// Not a signature: the name [`Scan::menu_item_drop`] reports its misses under.
 pub const MENU_ITEM_DROP: &str = "message_menu_item_drop";
 
 /// The message menu's append helper from `+0x3b`, `None` a masked byte: the tail of the copy and
-/// return (`mov ecx, 0x1f8` .. `ret`), then the helper's cleanup (`mov [rsp+0x10], rdx` .. `mov rcx,
+/// return (`mov ecx, 0x1f8` .. `ret`; the record size, bytes 1 to 4, is the build's own, 0x210 on
+/// 0.1.0.2498, and replaces these), then the helper's cleanup (`mov [rsp+0x10], rdx` .. `mov rcx,
 /// [rbp-0x10]`) and its `call rel32` of the record's drop glue (the last five bytes). Every copy
 /// of the helper in 0.1.0.2208 has this tail with the drop glue of its own record type.
 pub const MENU_ITEM_DROP_TAIL: (u32, &[Option<u8>]) = {
@@ -177,6 +192,8 @@ pub const SIDEBAR_CLONE_WEAK: &str = "settings_sidebar_clone_weak";
 pub const ELEMENT_LAYOUT: &str = "element_layout";
 pub const ELEMENT_CLICK: &str = "element_click";
 pub const ELEMENT_ID: &str = "element_id";
+pub const DISMISS_BUILD: &str = "dismiss_build";
+pub const DISMISS_REGISTER: &str = "dismiss_register";
 pub const ELEMENT_INPUT_NEW: &str = "element_input_new";
 pub const ELEMENT_INPUT_READ: &str = "element_input_read";
 pub const ELEMENT_INPUT_VALUE: &str = "element_input_value";
@@ -297,11 +314,26 @@ pub struct RailItemsClone;
 /// gives its rows these ids in this order (2.3.19).
 #[derive(Debug, PartialEq, Eq)]
 pub struct DmListIds;
+
+/// The builder of a voice user's row in the channel list (P.25).
+#[derive(Debug, PartialEq, Eq)]
+pub struct VoiceUserRow;
+/// The user area's panel stack: the wrapper function (`Found::rva` is the render's).
+#[derive(Debug, PartialEq, Eq)]
+pub struct UserPanel {
+    pub wrap_rva: u32,
+}
+/// The builder of a member list row (ForceOwnerCrown).
+#[derive(Debug, PartialEq, Eq)]
+pub struct MemberRowBuild;
 /// The `+:emoji:` patch's two functions (2.4.11): the reaction call and the command's step that
 /// leads to it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EmojiCommand {
     pub command_step_rva: u32,
+    /// A byte-identical second copy of the step, when the build has one (0.1.0.2498): which of
+    /// the two `+:emoji:` runs through is not known, so both are hooked.
+    pub twin_step_rva: Option<u32>,
 }
 /// The drop glue of the message menu's entry record, `drop_in_place(record)`: what the client
 /// runs on a record it no longer keeps (2.4.11).
@@ -410,21 +442,27 @@ impl VolumeSite {
         }
     }
 
-    /// How far into the signature's match the instruction starts; for a site with
-    /// [`VolumeSite::in_callee`], how far in the `call` to its function starts.
-    pub fn offset(self) -> u32 {
+    /// How far into the signature table's match the instruction starts on `build` (a structural
+    /// result is the instruction itself, [`Scan::volume_load`]); for a site with
+    /// [`VolumeSite::in_callee`], how far in the `call` to its function starts. Only the stream
+    /// slider's fill differs: 0.1.0.2498's pattern has a `mov [rbp+disp32]` between the compare
+    /// and the divide (read from both builds with the loader's own opcode check, 2.4.21).
+    pub fn offset(self, build: &str) -> u32 {
         match self {
             VolumeSite::UserClamp | VolumeSite::StreamClamp => 22,
             VolumeSite::MenuSliderMax => 19,
             VolumeSite::EngineClamp | VolumeSite::StreamDrag => 17,
+            VolumeSite::StreamFill if build == "0.1.0.2498" => 20,
             VolumeSite::StreamFill | VolumeSite::StreamKeys => 16,
         }
     }
 
     /// For a site whose function cannot be told from its twins by its own code: how far into the
-    /// function called at [`VolumeSite::offset`] the instruction starts.
-    pub fn in_callee(self) -> Option<u32> {
+    /// function called at [`VolumeSite::offset`] the instruction starts on `build` (`0xDD` on
+    /// 0.1.0.2208, `0xCE` on 0.1.0.2498: the callee is the same function, 548 and 498 bytes).
+    pub fn in_callee(self, build: &str) -> Option<u32> {
         match self {
+            VolumeSite::MenuSliderMax if build == "0.1.0.2498" => Some(0xCE),
             VolumeSite::MenuSliderMax => Some(0xDD),
             _ => None,
         }
@@ -451,6 +489,18 @@ impl VolumeSite {
 pub struct VolumeLoad {
     pub site: VolumeSite,
 }
+
+/// The signature of the avatar crop window's zoom slider (UnlockedAvatarZoom, P.56): the end of
+/// the code that builds the slider, up to its call of the generic range constructor.
+pub const AVATAR_CROP_ZOOM: &str = "avatar_crop_zoom_slider_call";
+/// How far into that match the maximum's load starts (`movss xmm2, [rip+disp32]`, eight bytes
+/// before the call; the minimum's `movss xmm1` is the eight bytes before it).
+pub const AVATAR_CROP_ZOOM_OFFSET: u32 = 40;
+
+/// The load of the crop slider's maximum, the shared `2.0` (0.1.0.2498 only: phoecord-recon
+/// `re-2-3-18-viewer-2498-2026-12-08.md` §7).
+#[derive(Debug, PartialEq, Eq)]
+pub struct AvatarCropZoom;
 
 /// A view whose render function the UI surfaces of 2.3.15–2.3.23 hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,10 +548,50 @@ pub enum View {
     /// locator is the closure of GPUI's cached component path, which has a render's signature
     /// (`out`, the component's cell, window, cx) and writes an `AnyElement` to `out`.
     Avatar,
+    /// A second copy of [`View::Avatar`]'s closure (Linux 2.0.101321 compiles two, 3.4.4).
+    Avatar2,
+    /// The closures that take [`View::Avatar`]'s component out of a plain `Option` cell (no
+    /// `RefCell` flag): the popout's avatar on Linux 2.0.101321 (3.4.4).
+    Avatar3,
+    Avatar4,
+    /// `features_ui::profile_banner::BaseUserProfileBanner`, a profile's or a popout's banner
+    /// (P.1): a component like [`View::Avatar`], whose cell the closure gets through a pointer.
+    /// The client compiles three copies of the closure; each is a view of its own.
+    Banner,
+    Banner2,
+    Banner3,
+    /// The builder of a profile's roles section, the one function loading "Collapse Roles"
+    /// (P.1): no view render, but its first arguments are a render's (`out`, then the
+    /// `ProfileView`), and it writes the section's element to `out`.
+    ProfileRoles,
+    /// `chat::typing::TypingIndicator`, the "… is typing" line under the chat input (2.3.15).
+    Typing,
+    /// The chat input's button row (gift, GIF, stickers, emoji, apps): no view, the one function
+    /// loading `gift-button.wrap`, `(out, pane, _, _, window, cx)`, which writes the row's
+    /// element to `out` (`phoecord_sigs::locate::composer::composer_buttons`). Found
+    /// structurally only: no build's table has a pattern for it.
+    ComposerButtons,
+    /// What draws a server's tooltip in the server list (P.81): the render of what is under its
+    /// line, `(out: &mut Option<AnyElement>, &self, window, cx)`, whose `self` keeps the
+    /// server's id (`phoecord_sigs::locate::server_tooltip`). Found structurally only.
+    ServerTooltip,
+    /// `discord_desktop_profile::nav::profile::status_bubble::Hosted`, the custom status's
+    /// thought bubble on a profile (P.85's probe, `hooks::status_bubble_probe`): a component like
+    /// [`View::Avatar`], the closures of GPUI's component path that render it
+    /// (`phoecord_sigs::table::elements::status_bubble_closures`).
+    StatusBubble,
+    StatusBubble2,
+    /// The closures that render the message row's body on 2.0.x
+    /// (`discord_desktop_message_row::chat::row_body::Lowered`, `phoecord_sigs::table::body`),
+    /// `(out, env, window, cx)`: the message's content, made while GPUI lays the row out, after
+    /// [`View::MessageRow`]'s render returned (`hooks::message_body`). Found structurally only.
+    MessageBody,
+    MessageBody2,
+    MessageBody3,
 }
 
 impl View {
-    pub const ALL: [View; 20] = [
+    pub const ALL: [View; 35] = [
         View::Composer,
         View::AccountPanel,
         View::MediaViewer,
@@ -522,6 +612,21 @@ impl View {
         View::MessageRow,
         View::LayerHost,
         View::Avatar,
+        View::Avatar2,
+        View::Avatar3,
+        View::Avatar4,
+        View::Banner,
+        View::Banner2,
+        View::Banner3,
+        View::ProfileRoles,
+        View::Typing,
+        View::ComposerButtons,
+        View::ServerTooltip,
+        View::StatusBubble,
+        View::StatusBubble2,
+        View::MessageBody,
+        View::MessageBody2,
+        View::MessageBody3,
     ];
 
     /// The name of the signature that finds this view's render function.
@@ -547,6 +652,21 @@ impl View {
             View::MessageRow => "message_row_render",
             View::LayerHost => "layer_host_render",
             View::Avatar => "avatar_render",
+            View::Avatar2 => "avatar_render_2",
+            View::Avatar3 => "avatar_render_3",
+            View::Avatar4 => "avatar_render_4",
+            View::Banner => "banner_render",
+            View::Banner2 => "banner_render_2",
+            View::Banner3 => "banner_render_3",
+            View::ProfileRoles => "profile_roles_render",
+            View::Typing => "typing_render",
+            View::ComposerButtons => "composer_buttons_render",
+            View::ServerTooltip => "server_tooltip_render",
+            View::StatusBubble => "status_bubble_render",
+            View::StatusBubble2 => "status_bubble_render_2",
+            View::MessageBody => "message_body_render",
+            View::MessageBody2 => "message_body_render_2",
+            View::MessageBody3 => "message_body_render_3",
         }
     }
 }
@@ -592,7 +712,31 @@ pub struct SettingsSidebar {
     /// The copies of a row's click: its context and its weak handle.
     pub clone_context_rva: u32,
     pub clone_weak_rva: u32,
+    /// What the `Found` RVA is: the list's function, or the render's own call of the list's
+    /// method where the build inlines that function (2.0.x).
+    pub list: SidebarList,
 }
+
+/// Where the settings sidebar's finished list is caught.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarList {
+    /// The entry of the function the render hands the list to (`settings_sidebar_list`, the list
+    /// in `r9`): an inline hook (0.1.0.2208, 0.1.0.2498).
+    Function,
+    /// The render's `call qword ptr [rip + slot]` (Control Flow Guard's dispatch, the method in
+    /// `rax`) that hands the list to its method, the list in the first stack argument: the call is
+    /// redirected (2.0.x, found structurally as `sidebar_list_call`).
+    Call,
+    /// System V (Linux 2.0.x, 3.4.4): the render's `call reg` to the list's method, the list in
+    /// `r8`; the instruction that loads the register is redirected
+    /// (`hooks::settings_sidebar::redirect_dyn_call`). On arm64 (macOS, P.89) the render's
+    /// `blr xN`, the list in `x3`: it and the instruction before it are redirected
+    /// (`hooks::settings_sidebar::redirect_blr`).
+    Register,
+}
+
+/// `call qword ptr [rip + disp32]`'s opcode, the list call 2.0.x makes.
+pub const CALL_RIP_SLOT: [u8; 2] = [0xFF, 0x15];
 
 /// What `crate::hooks::settings_title` hooks: the `Found` RVA is the settings pane's header, and
 /// this is the function that gives a page's title (2.3.24).
@@ -669,8 +813,10 @@ pub struct ContextMenu {
 /// needs.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MessageMenu {
-    /// Return address of the call that appends the native "Copy Message Link" entry.
-    pub after_anchor_rva: u32,
+    /// Return address of the call that appends the native "Copy Message Link" entry; `None` where
+    /// it is not known (a build without a table whose entries share one push), and the entry is
+    /// told by its element id instead ([`crate::ui::context_menu::MESSAGE_ANCHOR_ID`]).
+    pub after_anchor_rva: Option<u32>,
     /// The `call` of the build function (E8 rel32) in its live caller.
     pub build_call_rva: u32,
 }
@@ -711,11 +857,19 @@ impl Scan<'_> {
     }
 
     fn rva(&self, name: &'static str) -> Result<u32, LocatorError> {
+        self.located(name).map(|(rva, _)| rva)
+    }
+
+    /// [`Scan::rva`], and whether a structural locator found it (`true`) rather than the
+    /// signature table. Names whose table entry points before the place the hook needs
+    /// ([`VolumeSite::offset`], [`AVATAR_CROP_ZOOM_OFFSET`]) are found structurally at the place
+    /// itself, so their offset applies to a table match only.
+    fn located(&self, name: &'static str) -> Result<(u32, bool), LocatorError> {
         let structural = match self.structural.and_then(|s| s.rva(name)) {
             Some(Ok(rva)) if rva >= self.image_len => {
                 return Err(LocatorError::OutOfImage(name, rva));
             }
-            Some(Ok(rva)) => return Ok(rva),
+            Some(Ok(rva)) => return Ok((rva, true)),
             Some(Err(why)) => Some(why),
             None => None,
         };
@@ -731,7 +885,7 @@ impl Scan<'_> {
         if rva >= self.image_len {
             return Err(LocatorError::OutOfImage(name, rva));
         }
-        Ok(rva)
+        Ok((rva, false))
     }
 
     /// Where the `call rel32` at `rva` goes; `None` if there is none there.
@@ -811,12 +965,17 @@ impl Scan<'_> {
         })
     }
 
-    /// All three places of the message menu hook, or none.
+    /// The user menu's builder, which the user menu's ids are read from (2.4.21).
+    pub fn user_menu_builder(&self) -> Result<u32, LocatorError> {
+        self.rva(USER_BUILDER)
+    }
+
+    /// The message menu hook's push and build call, and its anchor's return address when known.
     pub fn message_menu(&self) -> Result<Found<MessageMenu>, LocatorError> {
         Ok(Found {
             rva: self.rva(MENU_PUSH)?,
             target: MessageMenu {
-                after_anchor_rva: self.rva(MENU_AFTER_ANCHOR)?,
+                after_anchor_rva: self.rva(MENU_AFTER_ANCHOR).ok(),
                 build_call_rva: self.rva(MENU_BUILD_CALL)?,
             },
         })
@@ -866,10 +1025,18 @@ impl Scan<'_> {
             let i = at.checked_sub(self.text_rva)? as usize;
             self.text.get(i..i.checked_add(pattern.len())?)
         });
+        // The record size is the pattern's `mov ecx, imm32`: the build's own.
+        let size =
+            crate::ui::context_menu::for_build(Some(self.build)).map_or(0x1f8, |l| l.item_size);
+        let size = (size as u32).to_le_bytes();
         let matches = tail.is_some_and(|t| {
             t.iter()
                 .zip(pattern)
-                .all(|(b, p)| p.is_none_or(|p| p == *b))
+                .enumerate()
+                .all(|(i, (b, p))| match i {
+                    1..=4 => *b == size[i - 1],
+                    _ => p.is_none_or(|p| p == *b),
+                })
         });
         let call = at.map_or(0, |at| at + pattern.len() as u32 - 5);
         let rva = matches
@@ -891,6 +1058,8 @@ impl Scan<'_> {
             rva: self.rva(REACTION_ADD)?,
             target: EmojiCommand {
                 command_step_rva: self.rva(REACTION_COMMAND_STEP)?,
+                // Optional: a build without the entry, or whose entry misses, has one copy.
+                twin_step_rva: self.rva(REACTION_COMMAND_STEP_TWIN).ok(),
             },
         })
     }
@@ -916,6 +1085,31 @@ impl Scan<'_> {
         })
     }
 
+    pub fn member_row_build(&self) -> Result<Found<MemberRowBuild>, LocatorError> {
+        Ok(Found {
+            rva: self.rva(MEMBER_ROW_BUILD)?,
+            target: MemberRowBuild,
+        })
+    }
+
+    pub fn voice_user_row(&self) -> Result<Found<VoiceUserRow>, LocatorError> {
+        Ok(Found {
+            rva: self.rva(VOICE_USER_ROW)?,
+            target: VoiceUserRow,
+        })
+    }
+
+    /// The user panel render and the wrapper its last call reaches, both or none: the render
+    /// marks its return slot, the wrapper pins the call time onto the finished stack.
+    pub fn user_panel(&self) -> Result<Found<UserPanel>, LocatorError> {
+        Ok(Found {
+            rva: self.rva(USER_PANEL_RENDER)?,
+            target: UserPanel {
+                wrap_rva: self.rva(USER_PANEL_WRAP)?,
+            },
+        })
+    }
+
     /// The render function of one view; each is located on its own.
     pub fn view_render(&self, view: View) -> Result<Found<ViewRender>, LocatorError> {
         Ok(Found {
@@ -937,17 +1131,78 @@ impl Scan<'_> {
 
     /// The settings sidebar's functions and vtable, or none: a section built with some of them
     /// would hand the client half-made rows.
+    ///
+    /// The list is caught at its function's entry; on a build that inlines that function (2.0.x)
+    /// at the render's call of the list's method, found structurally
+    /// ([`crate::structural::layouts`]'s `sidebar_list_call`).
     pub fn settings_sidebar(&self) -> Result<Found<SettingsSidebar>, LocatorError> {
+        let list_call = crate::structural::layouts().map(|l| l.sidebar_list_call.clone());
+        self.settings_sidebar_with(list_call)
+    }
+
+    /// [`Scan::settings_sidebar`] with the structural list call (an RVA, or why it missed) given.
+    fn settings_sidebar_with(
+        &self,
+        list_call: Option<Result<usize, String>>,
+    ) -> Result<Found<SettingsSidebar>, LocatorError> {
+        let (rva, list) = match self.rva(SIDEBAR_LIST) {
+            Ok(rva) => (rva, SidebarList::Function),
+            Err(missed) => match list_call {
+                Some(Ok(call)) => {
+                    let call = u32::try_from(call)
+                        .map_err(|_| LocatorError::OutOfImage(SIDEBAR_LIST, u32::MAX))?;
+                    if self.calls_through_slot(call) {
+                        (call, SidebarList::Call)
+                    } else if self.calls_register(call) {
+                        (call, SidebarList::Register)
+                    } else {
+                        return Err(LocatorError::NotACall(SIDEBAR_LIST, call));
+                    }
+                }
+                _ => return Err(missed),
+            },
+        };
         Ok(Found {
-            rva: self.rva(SIDEBAR_LIST)?,
+            rva,
             target: SettingsSidebar {
                 row_rva: self.rva(SIDEBAR_ROW)?,
                 row_vtable_rva: self.rva(SIDEBAR_ROW_VTABLE)?,
                 push_rva: self.rva(SIDEBAR_PUSH)?,
                 clone_context_rva: self.rva(SIDEBAR_CLONE_CONTEXT)?,
                 clone_weak_rva: self.rva(SIDEBAR_CLONE_WEAK)?,
+                list,
             },
         })
+    }
+
+    /// Whether a `call qword ptr [rip + disp32]` is at `rva`, inside `.text`.
+    /// Whether a `call r64` (`FF D0+r`, or `41 FF D0+r` for `r8`..`r15`) is at `rva`.
+    fn calls_register(&self, rva: u32) -> bool {
+        // arm64 (macOS, P.89): `blr xN`.
+        if cfg!(target_arch = "aarch64") {
+            return rva
+                .checked_sub(self.text_rva)
+                .map(|at| at as usize)
+                .and_then(|at| self.text.get(at..at.checked_add(4)?))
+                .is_some_and(|code| {
+                    let word = u32::from_le_bytes([code[0], code[1], code[2], code[3]]);
+                    word & 0xFFFF_FC1F == 0xD63F_0000
+                });
+        }
+        rva.checked_sub(self.text_rva)
+            .map(|at| at as usize)
+            .and_then(|at| self.text.get(at..at.checked_add(3)?))
+            .is_some_and(|code| match code {
+                [0xFF, modrm, _] | [0x41, 0xFF, modrm] => modrm & 0xF8 == 0xD0,
+                _ => false,
+            })
+    }
+
+    fn calls_through_slot(&self, rva: u32) -> bool {
+        rva.checked_sub(self.text_rva)
+            .map(|at| at as usize)
+            .and_then(|at| self.text.get(at..at.checked_add(6)?))
+            .is_some_and(|code| code[..2] == CALL_RIP_SLOT)
     }
 
     /// The pane's header and the page title function, both or none.
@@ -973,13 +1228,20 @@ impl Scan<'_> {
     /// `StyleRefinement` PhoeCord then sizes, so its call of the default must be the very
     /// function [`Scan::element_layout`] takes: else the build is not the one read.
     pub fn element_image(&self) -> Result<Found<ElementImage>, LocatorError> {
-        let rva = self.rva(ELEMENT_IMAGE)?;
+        let (rva, structural) = self.located(ELEMENT_IMAGE)?;
         let layout = self.element_layout()?.rva;
-        let call = rva + IMAGE_STYLE_CALL;
-        match self.call_target(call) {
-            None => return Err(LocatorError::NotACall(ELEMENT_IMAGE, call)),
-            Some(to) if to != layout => return Err(LocatorError::Disagrees(ELEMENT_IMAGE, to)),
-            Some(_) => {}
+        // The structural locator takes only a constructor whose one call is the style default
+        // (`phoecord_sigs::table::elements::image_news`), whatever its encoding: on Linux it is
+        // `call [rip + slot]` through the GOT. A table match is checked at its known place.
+        if !structural {
+            let call = rva + IMAGE_STYLE_CALL;
+            match self.call_target(call) {
+                None => return Err(LocatorError::NotACall(ELEMENT_IMAGE, call)),
+                Some(to) if to != layout => {
+                    return Err(LocatorError::Disagrees(ELEMENT_IMAGE, to));
+                }
+                Some(_) => {}
+            }
         }
         Ok(Found {
             rva,
@@ -1032,9 +1294,17 @@ impl Scan<'_> {
     /// Asking the client for one more frame: both functions and the window's list offset, or
     /// none. The offset is read from `frame_schedule`'s own code, never assumed.
     pub fn frame_requests(&self) -> Result<Found<FrameRequests>, LocatorError> {
-        let rva = self.rva(FRAME_SCHEDULE)?;
-        let callbacks = self
-            .callbacks_offset(rva)
+        let (rva, structural) = self.located(FRAME_SCHEDULE)?;
+        // A structural match brings the offset its locator decoded: on Linux the window comes in
+        // `rdi`, so the Windows `mov r14, [rsi + disp32]` the table route looks for is not there.
+        let decoded = self
+            .structural
+            .filter(|_| structural)
+            .and_then(|s| s.targets.frames.as_ref().ok())
+            .map(|f| f.callbacks)
+            .filter(|c| (0x1000..0x10_0000).contains(c));
+        let callbacks = decoded
+            .or_else(|| self.callbacks_offset(rva))
             .ok_or(LocatorError::NoOffset(FRAME_SCHEDULE, rva))?;
         Ok(Found {
             rva,
@@ -1081,6 +1351,11 @@ impl Scan<'_> {
         }
     }
 
+    /// The builder of a dismiss stack entry, and the registrar.
+    pub fn dismiss_stack(&self) -> Result<(u32, u32), LocatorError> {
+        Ok((self.rva(DISMISS_BUILD)?, self.rva(DISMISS_REGISTER)?))
+    }
+
     /// All of the text field, or none: a state that cannot be read, or text that cannot be
     /// freed, is no field.
     pub fn element_input(&self) -> Result<Found<ElementInput>, LocatorError> {
@@ -1099,8 +1374,16 @@ impl Scan<'_> {
     /// One instruction that uses the 200 % volume ceiling. The signature may start before it.
     pub fn volume_load(&self, site: VolumeSite) -> Result<Found<VolumeLoad>, LocatorError> {
         let name = site.signature();
-        let mut rva = self.rva(name)?.saturating_add(site.offset());
-        if let Some(inside) = site.in_callee() {
+        let (found, structural) = self.located(name)?;
+        if structural {
+            // The structural locator names the instruction itself (`phoecord_sigs::table::volume`).
+            return Ok(Found {
+                rva: found,
+                target: VolumeLoad { site },
+            });
+        }
+        let mut rva = found.saturating_add(site.offset(self.build));
+        if let Some(inside) = site.in_callee(self.build) {
             rva = self
                 .call_target(rva)
                 .ok_or(LocatorError::NotACall(name, rva))?
@@ -1112,6 +1395,22 @@ impl Scan<'_> {
         Ok(Found {
             rva,
             target: VolumeLoad { site },
+        })
+    }
+
+    /// The load of the avatar crop slider's maximum ([`AvatarCropZoom`]).
+    pub fn avatar_crop_zoom(&self) -> Result<Found<AvatarCropZoom>, LocatorError> {
+        let rva = match self.located(AVATAR_CROP_ZOOM)? {
+            // The structural locator names the load itself (`phoecord_sigs::table::volume`).
+            (rva, true) => rva,
+            (rva, false) => rva.saturating_add(AVATAR_CROP_ZOOM_OFFSET),
+        };
+        if rva >= self.image_len {
+            return Err(LocatorError::OutOfImage(AVATAR_CROP_ZOOM, rva));
+        }
+        Ok(Found {
+            rva,
+            target: AvatarCropZoom,
         })
     }
 
@@ -1346,7 +1645,7 @@ mod tests {
             Ok(Found {
                 rva: 0x1010,
                 target: MessageMenu {
-                    after_anchor_rva: 0x1040,
+                    after_anchor_rva: Some(0x1040),
                     build_call_rva: 0x1080,
                 },
             })
@@ -1926,6 +2225,7 @@ mod sidebar_tests {
                     push_rva: 0x1090,
                     clone_context_rva: 0x1050,
                     clone_weak_rva: 0x1060,
+                    list: SidebarList::Function,
                 },
             })
         );
@@ -1933,6 +2233,60 @@ mod sidebar_tests {
             let fewer: Vec<_> = sigs.iter().filter(|s| s.name != name).cloned().collect();
             assert_eq!(find(&fewer, &text), Err(LocatorError::Missing(name)));
         }
+    }
+
+    /// x86-64 encodings; an arm64 client's call is a `blr` (`calls_register`).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_settings_sidebar_takes_the_list_call_where_the_list_function_is_inlined() {
+        // As above, without `settings_sidebar_list`, and a `call [rip + slot]` at 0x1070.
+        let mut text = vec![0xCCu8; 0x100];
+        text[0x20..0x22].copy_from_slice(&[0xAA, 0x22]);
+        text[0x30..0x35].copy_from_slice(&[0xE8, 0xCB, 0x07, 0, 0]);
+        text[0x35..0x37].copy_from_slice(&[0xAA, 0x23]);
+        text[0x40..0x45].copy_from_slice(&[0xE8, 0x4B, 0, 0, 0]);
+        text[0x45..0x47].copy_from_slice(&[0xAA, 0x24]);
+        text[0x50..0x52].copy_from_slice(&[0xAA, 0x25]);
+        text[0x60..0x62].copy_from_slice(&[0xAA, 0x26]);
+        text[0x70..0x76].copy_from_slice(&[0xFF, 0x15, 0x10, 0x20, 0x30, 0x00]);
+        // System V: `call r10` at 0x1080.
+        text[0x80..0x83].copy_from_slice(&[0x41, 0xFF, 0xD2]);
+        let table = "[build.\"1\"]\n\
+            settings_sidebar_row = { aob = \"AA 22\" }\n\
+            settings_sidebar_row_vtable = { aob = \"E8 ?? ?? ?? ?? AA 23\", rip = 1 }\n\
+            settings_sidebar_push = { aob = \"E8 ?? ?? ?? ?? AA 24\", rip = 1 }\n\
+            settings_sidebar_clone_context = { aob = \"AA 25\" }\n\
+            settings_sidebar_clone_weak = { aob = \"AA 26\" }\n";
+        let set = SignatureSet::parse(table).unwrap();
+        let (_, sigs) = set.select(&version("1")).unwrap();
+        let scan = Scan {
+            sigs,
+            text: &text,
+            text_rva: 0x1000,
+            image_len: 0x2000,
+            structural: None,
+            build: "",
+        };
+        let found = scan.settings_sidebar_with(Some(Ok(0x1070))).unwrap();
+        assert_eq!(found.rva, 0x1070);
+        assert_eq!(found.target.list, SidebarList::Call);
+        assert_eq!(found.target.row_rva, 0x1020);
+        let dynamic = scan.settings_sidebar_with(Some(Ok(0x1080))).unwrap();
+        assert_eq!(dynamic.target.list, SidebarList::Register);
+        // Not a `call [rip + slot]` there: refused, never patched.
+        assert_eq!(
+            scan.settings_sidebar_with(Some(Ok(0x1060))),
+            Err(LocatorError::NotACall(SIDEBAR_LIST, 0x1060))
+        );
+        // No list call either: the list's own miss.
+        assert_eq!(
+            scan.settings_sidebar_with(Some(Err("inlined".into()))),
+            Err(LocatorError::Missing(SIDEBAR_LIST))
+        );
+        assert_eq!(
+            scan.settings_sidebar_with(None),
+            Err(LocatorError::Missing(SIDEBAR_LIST))
+        );
     }
 
     #[test]
@@ -2127,7 +2481,24 @@ mod view_tests {
             text_len: 0,
         };
         let (_, sigs) = set.select(&version).unwrap();
-        for view in View::ALL {
+        // The chat input's button row and the server tooltip are found structurally only (2.0.x);
+        // on 0.1.0.x the chat bar keeps its place over the whole composer. The avatar closure's twin exists only
+        // where the client compiles a second copy (Linux 2.0.101321).
+        for view in View::ALL.into_iter().filter(|v| {
+            !matches!(
+                v,
+                View::ComposerButtons
+                    | View::ServerTooltip
+                    | View::StatusBubble
+                    | View::StatusBubble2
+                    | View::MessageBody
+                    | View::MessageBody2
+                    | View::MessageBody3
+                    | View::Avatar2
+                    | View::Avatar3
+                    | View::Avatar4
+            )
+        }) {
             assert!(
                 sigs.iter().any(|s| s.name == view.signature()),
                 "{}",
@@ -2182,6 +2553,44 @@ mod volume_tests {
     }
 
     #[test]
+    fn the_sites_differ_per_build_only_where_the_code_does() {
+        // Read from both builds' code (2.4.21): the fill's divide sits 20 bytes into 2498's
+        // match (a `mov [rbp+disp32]` before it), the menu slider's load 0xCE bytes into its
+        // callee there instead of 0xDD.
+        for site in VolumeSite::ALL {
+            let (a, b) = (site.offset("0.1.0.2208"), site.offset("0.1.0.2498"));
+            assert_eq!(a == b, site != VolumeSite::StreamFill, "{site:?}");
+            assert_eq!(site.offset(""), a, "an unknown build keeps the 2208 value");
+        }
+        assert_eq!(
+            VolumeSite::MenuSliderMax.in_callee("0.1.0.2208"),
+            Some(0xDD)
+        );
+        assert_eq!(
+            VolumeSite::MenuSliderMax.in_callee("0.1.0.2498"),
+            Some(0xCE)
+        );
+        assert_eq!(VolumeSite::UserClamp.in_callee("0.1.0.2498"), None);
+        // Both builds' tables name every site.
+        let set = SignatureSet::parse(crate::signatures::BUILTIN).unwrap();
+        for build in ["0.1.0.2208", "0.1.0.2498"] {
+            let version = crate::version::ClientVersion {
+                file_version: Some(build.into()),
+                text_hash: "00".into(),
+                text_rva: 0x1000,
+                text_len: 0,
+            };
+            let (_, sigs) = set.select(&version).unwrap();
+            for site in VolumeSite::ALL {
+                assert!(
+                    sigs.iter().any(|s| s.name == site.signature()),
+                    "{build} {site:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_menu_slider_is_found_through_its_call() {
         let set =
             SignatureSet::parse("[build.\"1\"]\nvolume_menu_slider_call = { aob = \"11 22\" }")
@@ -2198,24 +2607,89 @@ mod volume_tests {
         text[..2].copy_from_slice(&[0x11, 0x22]);
         text[19] = 0xE8;
         text[20..].copy_from_slice(&0x100u32.to_le_bytes());
-        let locate = |text: &[u8]| {
+        let locate = |text: &[u8], build: &str| {
             Scan {
                 sigs,
                 text,
                 text_rva: 0x1000,
                 image_len: 0x2000,
                 structural: None,
-                build: "",
+                build,
             }
             .volume_load(VolumeSite::MenuSliderMax)
             .map(|found| found.rva)
         };
-        assert_eq!(locate(&text), Ok(0x1000 + 19 + 5 + 0x100 + 0xDD));
+        assert_eq!(locate(&text, ""), Ok(0x1000 + 19 + 5 + 0x100 + 0xDD));
+        assert_eq!(
+            locate(&text, "0.1.0.2498"),
+            Ok(0x1000 + 19 + 5 + 0x100 + 0xCE)
+        );
         // Cut short, or with another instruction there, nothing is located.
         let refused = Err(LocatorError::NotACall("volume_menu_slider_call", 0x1013));
-        assert_eq!(locate(&text[..23]), refused);
+        assert_eq!(locate(&text[..23], ""), refused);
         text[19] = 0xE9;
-        assert_eq!(locate(&text), refused);
+        assert_eq!(locate(&text, ""), refused);
+    }
+}
+
+#[cfg(test)]
+mod avatar_crop_zoom_tests {
+    use super::*;
+    use crate::signatures::SignatureSet;
+
+    fn version(build: &str) -> crate::version::ClientVersion {
+        crate::version::ClientVersion {
+            file_version: Some(build.into()),
+            text_hash: "00".into(),
+            text_rva: 0x1000,
+            text_len: 0,
+        }
+    }
+
+    #[test]
+    fn the_maximum_load_is_found_in_2498s_table_only() {
+        let set = SignatureSet::parse(crate::signatures::BUILTIN).unwrap();
+        let (_, sigs) = set.select(&version("0.1.0.2498")).unwrap();
+        let sig = sigs.iter().find(|s| s.name == AVATAR_CROP_ZOOM).unwrap();
+        // The 49 bytes probe v6 logged before and at the call (buslan, 2026-12-09).
+        #[rustfmt::skip]
+        let code: [u8; 49] = [
+            0x4D, 0x68,
+            0x0F, 0x10, 0x01,
+            0x0F, 0x10, 0x49, 0x10,
+            0x0F, 0x11, 0x4D, 0xF8,
+            0x0F, 0x11, 0x45, 0xE8,
+            0x48, 0x8B, 0x85, 0x88, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x45, 0xE0,
+            0xF3, 0x0F, 0x10, 0x1B,
+            0xF3, 0x0F, 0x10, 0x0D, 0xD7, 0xDE, 0xA9, 0x10,
+            0xF3, 0x0F, 0x10, 0x15, 0xB3, 0xE1, 0xA9, 0x10,
+            0xE8,
+        ];
+        let mut text = vec![0xCC; 0x20];
+        text.extend_from_slice(&code);
+        text.extend_from_slice(&[0, 0, 0, 0]);
+        let scan = Scan {
+            sigs,
+            text: &text,
+            text_rva: 0x1000,
+            image_len: 0x2000,
+            structural: None,
+            build: "0.1.0.2498",
+        };
+        let at = scan.avatar_crop_zoom().unwrap().rva;
+        assert_eq!(at, 0x1000 + 0x20 + AVATAR_CROP_ZOOM_OFFSET);
+        let at = (at - 0x1000) as usize;
+        // `movss xmm2` (the maximum), after `movss xmm1` (the minimum).
+        assert_eq!(text[at..at + 4], [0xF3, 0x0F, 0x10, 0x15]);
+        assert_eq!(text[at - 8..at - 4], [0xF3, 0x0F, 0x10, 0x0D]);
+        // The 100..300 site of the scan has a `lea` between its loads: not matched.
+        let mut other = text.clone();
+        other.splice(0x20 + 32..0x20 + 32, [0x48, 0x8D, 0x4D, 0xA0]);
+        assert!(sig.resolve(&other, 0x1000).is_err());
+        // 2208 has no entry: the plugin stays off there.
+        let (_, sigs) = set.select(&version("0.1.0.2208")).unwrap();
+        assert!(!sigs.iter().any(|s| s.name == AVATAR_CROP_ZOOM));
     }
 }
 

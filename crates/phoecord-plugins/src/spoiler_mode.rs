@@ -18,17 +18,30 @@
 //! - `/phoecord spoiler [on|off]` (no argument flips it): the toggle the original's chat bar
 //!   button is. It lives in memory and starts off.
 //!
-//! Not ported: the chat bar button (a chat input surface, 2.3.15).
+//! The chat bar button (2.3.15, entry [`BUTTON`] in `MenuKind::ChatBar`) flips the same flag; the
+//! loader draws it accent while it is on ([`shared_armed`]).
 
 use crate::commands::{Args, CommandOption, Subcommand};
-use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Val, Verdict};
-use std::sync::Arc;
+use phoecord_core::{
+    Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Plugin, UiEvent, Val, Verdict,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const PLUGIN_ID: &str = "spoiler_mode";
 /// Discord's message length.
 const LIMIT: usize = 2000;
 const PREFIX: &str = "SPOILER_";
+
+/// The chat bar button's entry id.
+pub const BUTTON: &str = "toggle";
+
+/// The switch of the built-in plugin, which the chat bar's button in the same process also
+/// flips.
+pub fn shared_armed() -> Arc<AtomicBool> {
+    static SHARED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    SHARED.get_or_init(Arc::default).clone()
+}
 
 pub struct SpoilerMode {
     manifest: Manifest,
@@ -37,6 +50,11 @@ pub struct SpoilerMode {
 
 impl SpoilerMode {
     pub fn new() -> SpoilerMode {
+        SpoilerMode::with_armed(Arc::default())
+    }
+
+    /// A plugin whose switch is `armed`.
+    pub fn with_armed(armed: Arc<AtomicBool>) -> SpoilerMode {
         SpoilerMode {
             manifest: {
                 let mut m = Manifest::new(
@@ -46,9 +64,14 @@ impl SpoilerMode {
                     "Send your messages and files behind a spoiler",
                 );
                 m.authors = vec!["Cheterin Group".into()];
+                m.menu = vec![
+                    MenuEntry::new(BUTTON, "chat-bar-spoiler")
+                        .with_icon("EyeSlash")
+                        .in_menu(MenuKind::ChatBar),
+                ];
                 m
             },
-            armed: Arc::new(AtomicBool::new(false)),
+            armed,
         }
     }
 
@@ -127,10 +150,20 @@ impl Plugin for SpoilerMode {
     }
 
     fn wants(&self, event: &EventKind) -> bool {
-        matches!(event, EventKind::RestRequest { method, route } if is_send(method, route))
+        match event {
+            EventKind::RestRequest { method, route } => is_send(method, route),
+            EventKind::Ui { name } => *name == "chat_bar_action",
+            _ => false,
+        }
     }
 
     fn on_event(&self, host: &mut dyn Host, event: Event<'_>) -> Verdict {
+        if let Event::Ui(UiEvent::ChatBarAction { entry }) = event {
+            if entry == BUTTON {
+                self.armed.fetch_xor(true, Ordering::Relaxed);
+            }
+            return Verdict::Pass;
+        }
         let Event::RestRequest {
             method,
             route,

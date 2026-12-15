@@ -208,7 +208,7 @@ impl InProcessTransport {
         log(if active {
             "in-process transport on: every entry point was found"
         } else {
-            "in-process transport off for this launch: the proxy carries all network traffic"
+            "in-process transport off for this launch: the launcher set up no proxy, so the client talks to Discord directly and no network plugin runs; the next launch takes the proxy"
         });
         let delivery = Delivery::new(engine.clone(), active, None, log.clone());
         InProcessTransport {
@@ -304,6 +304,17 @@ impl InProcessTransport {
             .hooks
             .engine()
             .modal_event("message_click_actions", event)?;
+        self.deliver(|d| d.effects(effects));
+        Ok(())
+    }
+
+    /// A click on one of the Spotify player card's buttons (2.3.17), `action` one of
+    /// `previous`, `toggle` and `next`: the plugin calls Spotify. Call it off the UI thread.
+    pub fn player_action(&self, action: &str) -> Result<(), String> {
+        let effects = self.hooks.engine().modal_event(
+            "spotify_controls",
+            phoecord_core::UiEvent::PlayerAction { action },
+        )?;
         self.deliver(|d| d.effects(effects));
         Ok(())
     }

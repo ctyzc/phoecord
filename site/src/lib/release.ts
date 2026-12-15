@@ -5,7 +5,7 @@
 export const REPO = "https://github.com/Nanda070/phoecord";
 export const LATEST = `${REPO}/releases/latest`;
 
-export type Target = "windows" | "macosArm" | "macosIntel" | "deb" | "rpm";
+export type Target = "windows" | "macosArm" | "deb" | "rpm";
 
 export interface Release {
   tag: string | null;
@@ -16,7 +16,6 @@ export interface Release {
 const PATTERNS: Record<Target, RegExp> = {
   windows: /_x64-setup\.exe$/,
   macosArm: /_aarch64\.dmg$/,
-  macosIntel: /_x64\.dmg$/,
   deb: /_amd64\.deb$/,
   rpm: /_x86_64\.rpm$/,
 };
@@ -53,5 +52,39 @@ async function load(): Promise<Release> {
     return out;
   } catch {
     return fallback();
+  }
+}
+
+// PhoeCord Portable (github.com/Nanda070/phoecord-portable): its latest release, if it has one.
+// Before the first release `zip` is null and the download page shows "coming soon" with a link
+// to the repository; the daily rebuild turns the button on once a release is out.
+export const PORTABLE_REPO = "https://github.com/Nanda070/phoecord-portable";
+
+export interface PortableRelease {
+  tag: string | null;
+  zip: string | null;
+}
+
+let portableCached: Promise<PortableRelease> | null = null;
+
+export function getPortableRelease(): Promise<PortableRelease> {
+  portableCached ??= loadPortable();
+  return portableCached;
+}
+
+async function loadPortable(): Promise<PortableRelease> {
+  try {
+    const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
+    if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    const res = await fetch("https://api.github.com/repos/Nanda070/phoecord-portable/releases/latest", {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return { tag: null, zip: null };
+    const data = (await res.json()) as { tag_name: string; assets: { name: string; browser_download_url: string }[] };
+    const hit = data.assets.find((a) => /^PhoeCord-Portable-.*-win-x64\.zip$/.test(a.name));
+    return { tag: data.tag_name, zip: hit ? hit.browser_download_url : null };
+  } catch {
+    return { tag: null, zip: null };
   }
 }

@@ -11,7 +11,9 @@
 //! this and neither does the port. Use it at your own risk.
 //!
 //! Switching it on: `[plugins.quest_master] enabled = true` (off by default; it is one of the
-//! owner's userplugins, not a default plugin). Controls (the dashboard is UI, Phase 2):
+//! owner's userplugins, not a default plugin). Its window (`ui.rs`: the picker, the dashboard
+//! and the consent prompt) opens from a title bar button, its settings page and
+//! `/phoecord quests open`; the commands below do the same without it:
 //! - `/phoecord quests list`: the quest picker (incomplete quests, type and reward),
 //! - `/phoecord quests start` (picker's START with every quest checked) or
 //!   `/phoecord quests start <quest id>` (only that quest),
@@ -21,7 +23,8 @@
 //!   "Authorize application?" dialog (Authorize, "don't ask again this session", Cancel; 60 s).
 //!
 //! Progress and the script's log lines go to the PhoeCord log; with `fileLogging` every line,
-//! debug included, is also appended to `data/plugins/quest_master/questmaster.log` (the script's
+//! debug included, is also appended to `plugins/quest_master/questmaster.log` in PhoeCord's data
+//! folder (`%APPDATA%\phoecord` on Windows; the script's
 //! `Documents/QuestMaster/questmaster.log`). A completed quest raises a desktop notification, as
 //! the script's `Notification` does; its toasts are notifications too.
 //!
@@ -71,12 +74,13 @@
 //!   captcha detection, the claim command for the rest;
 //! - settings with the script's names and defaults: `fileLogging` (true), `concurrentGames` (1),
 //!   `concurrentVideos` (3), `autoEnroll` (true), `autoClaim` (false), `playSound` (false),
-//!   `randomDelay` (false), `hideActivity` (false), `autoStart` (true: open the picker, here a
-//!   logged quest list, once the client is connected; nothing runs until `start`).
+//!   `randomDelay` (false), `hideActivity` (false), `autoStart` (true: open the picker window,
+//!   and log the quest list, once the client is connected; nothing runs until START).
 //!
-//! Not ported: the completion sound (`playSound`), the dashboard, picker filters and the cosmetic
-//! 1 s video ticker (UI, Phase 2); the bypass's local relay (127.0.0.1:43210) and DiscordNative
-//! fallbacks (PhoeCord sends the native.ts request itself).
+//! Not ported: the completion sound (`playSound`: the Host API plays no sound), the Shift+.
+//! hide key (`MenuKind::Shortcut` keys are only arrows), GO TO QUESTS (no navigation API), the
+//! picker's reward filter and the cosmetic 1 s video ticker; the bypass's local relay
+//! (127.0.0.1:43210) and DiscordNative fallbacks (PhoeCord sends the native.ts request itself).
 //!
 //! Unverified against a live account (shapes taken from the script and the client's known
 //! formats, checked only with synthetic payloads): the desktop heartbeat body
@@ -89,7 +93,9 @@
 
 use crate::commands::{Args, FnCmd, Subcommand};
 use crate::state::Shared;
-use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, TIMER_EVENT, Val, Verdict};
+use phoecord_core::{
+    Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Plugin, TIMER_EVENT, Val, Verdict,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod bypass;
@@ -97,6 +103,7 @@ mod data;
 mod spoof;
 #[cfg(test)]
 mod tests;
+mod ui;
 
 use data::*;
 use spoof::FakeGame;
@@ -109,7 +116,8 @@ const MAX_TIME_MS: u64 = 25 * 60 * 1000;
 const MAX_TASK_FAILURES: u32 = 5;
 const MAX_RETRIES: u32 = 3;
 const LOG_FILE: &str = "questmaster.log";
-const LOG_PATH: &str = "data/plugins/quest_master/questmaster.log";
+/// Where [`LOG_FILE`] is, in PhoeCord's data folder (`Paths::plugin_dir`).
+const LOG_PATH: &str = "plugins/quest_master/questmaster.log";
 /// Timer that runs what a `/phoecord quests` command asked for, in this plugin's own scope.
 const CMD_TAG: &str = "cmd";
 const RETRYABLE: [u16; 6] = [429, 500, 502, 503, 504, 408];
@@ -118,6 +126,10 @@ const CLIENT_ERRORS: [u16; 5] = [400, 403, 404, 409, 410];
 const VIDEO_SPEED: f64 = 7.0;
 const VIDEO_MAX_FUTURE: i64 = 10;
 const TICK_MS: u64 = 1000;
+/// The most game quests run at once; `concurrentGames` is cut to 1..=this, as the settings tab does.
+pub const MAX_GAMES: usize = 4;
+/// The most video quests run at once; `concurrentVideos` is cut to 1..=this.
+pub const MAX_VIDEOS: usize = 8;
 /// Dispatches that feed the channel lookup and `autoStart`.
 const DISPATCHES: &[&str] = &[
     "READY",
@@ -184,6 +196,17 @@ impl ApiErr {
 }
 
 /// `Mods.API.<method>(...)`: a 2xx body, or the error the RestAPI would throw.
+/// How many quests of one lane run at once: the setting `key` (`default` when unset or unusable)
+/// brought into `1..=max`, whatever the config file holds.
+fn lane_limit(host: &dyn Host, key: &str, default: f64, max: usize) -> usize {
+    let n = setting_num(host, key, default);
+    if n.is_finite() {
+        (n.max(1.0) as usize).min(max)
+    } else {
+        max
+    }
+}
+
 fn call(host: &mut dyn Host, method: &str, route: &str, body: Option<&Val>) -> Result<Val, ApiErr> {
     match host.rest(method, route, body) {
         Ok(r) if (200..300).contains(&r.status) => Ok(r.body.unwrap_or(Val::Null)),
@@ -230,6 +253,8 @@ enum Phase {
 enum Sel {
     All,
     One(String),
+    /// The picker window's START: the quests checked in it.
+    Many(BTreeSet<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -409,6 +434,8 @@ enum Cmd {
     Retry,
     Claim(String),
     Refresh,
+    /// `/phoecord quests open`: the window, as the title bar button shows it.
+    Open,
     /// The consent prompt's Authorize (`remember`: "don't ask again this session") or Cancel.
     Consent {
         app: Option<String>,
@@ -429,6 +456,11 @@ struct Engine {
     auto_enroll: bool,
     auto_claim: bool,
     random_delay: bool,
+    /// How many game and video quests run at once, and whether the faked game stays out of the
+    /// presence: the settings, or what the window's options chose for the run.
+    games_at_once: usize,
+    videos_at_once: usize,
+    hide_activity: bool,
     /// The QuestStore copy, in Discord's order.
     quests: Vec<Val>,
     /// Picker ids (in order) and the selection.
@@ -460,6 +492,8 @@ struct Engine {
     granted: HashSet<String>,
     /// The consent prompt waiting for an answer: `(quest, app)`.
     consent_wait: Option<(String, String)>,
+    /// The picker / dashboard and consent windows.
+    ui: ui::Ui,
 }
 
 impl Default for Engine {
@@ -473,6 +507,9 @@ impl Default for Engine {
             auto_enroll: true,
             auto_claim: false,
             random_delay: false,
+            games_at_once: 1,
+            videos_at_once: 3,
+            hide_activity: false,
             quests: Vec::new(),
             picker: Vec::new(),
             selection: None,
@@ -495,6 +532,7 @@ impl Default for Engine {
             voice: None,
             granted: HashSet::new(),
             consent_wait: None,
+            ui: ui::Ui::default(),
         }
     }
 }
@@ -535,6 +573,7 @@ impl Engine {
         let msg = host.t(key, args);
         if lvl != Lvl::Debug {
             host.log(&msg);
+            self.ui.note(&msg);
         }
         self.file_log(host, lvl, &msg);
     }
@@ -567,6 +606,11 @@ impl Engine {
     fn on_timer(&mut self, host: &mut dyn Host, tag: &str) {
         if tag == CMD_TAG {
             self.run_cmds(host);
+            return;
+        }
+        if tag == ui::TIMER_TAG {
+            // The window is drawn after this event (`ui_sync`).
+            self.ui.timer = false;
             return;
         }
         self.tags.remove(tag);
@@ -647,6 +691,7 @@ impl Engine {
                     self.claim_wake_now(host, &id);
                 }
                 Cmd::Refresh => self.refresh(host),
+                Cmd::Open => self.ui_ask(host, "command"),
                 Cmd::Consent { app, yes, remember } => self.consent_cmd(host, app, yes, remember),
             }
         }
@@ -739,6 +784,9 @@ impl Engine {
         self.auto_enroll = flag(host, "autoEnroll", true);
         self.auto_claim = flag(host, "autoClaim", false);
         self.random_delay = flag(host, "randomDelay", false);
+        self.games_at_once = lane_limit(host, "concurrentGames", 1.0, MAX_GAMES);
+        self.videos_at_once = lane_limit(host, "concurrentVideos", 3.0, MAX_VIDEOS);
+        self.hide_activity = flag(host, "hideActivity", false);
         self.skipped.clear();
         self.reset_traffic();
         self.selection = sel;
@@ -746,6 +794,13 @@ impl Engine {
             self.say(host, Lvl::Info, "qm-file-path", &[("path", LOG_PATH)]);
             let line = host.t("qm-session-start", &[("version", PLUGIN_VERSION)]);
             self.file_log(host, Lvl::Info, &line);
+        }
+        // The window asked for shows "loading" at once: the quest list below is a Discord call
+        // that can take a moment, and the window used to wait for it.
+        if self.ui.open {
+            self.ui_sync(host, true);
+            // The list that follows is drawn at once too, not after the throttle.
+            self.ui.drawn_at = None;
         }
         self.load(host);
         true
@@ -816,6 +871,12 @@ impl Engine {
         self.selected = match sel {
             Sel::All => self.picker.iter().cloned().collect(),
             Sel::One(id) => self.picker.iter().filter(|p| **p == id).cloned().collect(),
+            Sel::Many(ids) => self
+                .picker
+                .iter()
+                .filter(|p| ids.contains(*p))
+                .cloned()
+                .collect(),
         };
         if self.selected.is_empty() {
             self.say(host, Lvl::Info, "qm-no-selection", &[]);
@@ -932,13 +993,8 @@ impl Engine {
                 continue;
             };
             let app = q_app_id(&q);
+            // Not a game, stream or video quest: ignored, no card and no log line.
             let Some((kind, key, target)) = detect_type(cfg, app.as_deref()) else {
-                let name = q_config(&q)
-                    .and_then(|c| get(c, "messages"))
-                    .and_then(|m| pick(m, "questName", "quest_name"))
-                    .and_then(text)
-                    .unwrap_or_else(|| id.clone());
-                self.say(host, Lvl::Warn, "qm-unknown-type", &[("name", &name)]);
                 continue;
             };
             if target <= 0.0 {
@@ -989,8 +1045,7 @@ impl Engine {
             let ms = self.rng.rnd(4000, 6000);
             return self.after(host, ms, "cyc", "post");
         }
-        let game_limit = setting_num(host, "concurrentGames", 1.0).max(1.0) as usize;
-        let video_limit = setting_num(host, "concurrentVideos", 3.0).max(1.0) as usize;
+        let (game_limit, video_limit) = (self.games_at_once, self.videos_at_once);
         let args = [
             ("videos", videos.to_string()),
             ("vlimit", video_limit.to_string()),
@@ -2300,6 +2355,10 @@ impl QuestMaster {
                 m.authors = vec!["Cheterin Group".into()];
                 m.vencord = Some("QuestMaster".into());
                 m.fetch = vec!["*.discordsays.com".into()];
+                m.menu = vec![
+                    MenuEntry::new(ui::TITLE_BUTTON, "qm-ui-open").in_menu(MenuKind::TitleBar),
+                    MenuEntry::new(ui::PAGE, "qm-ui-open").in_menu(MenuKind::SettingsPage),
+                ];
                 m
             },
             state: Shared::default(),
@@ -2312,12 +2371,12 @@ impl QuestMaster {
         FnCmd::new(
             PLUGIN_ID,
             "quests",
-            "QuestMaster: list, start, stop, status, claim, retry, consent, deny",
+            "QuestMaster: open, list, start, stop, status, claim, retry, consent, deny",
             move |host, args: &Args| answer(&mut state.lock(), host, args),
         )
         .option(
             "action",
-            "list, start, stop, status, claim, retry, consent, consent-always or deny",
+            "open, list, start, stop, status, claim, retry, consent, consent-always or deny",
             true,
         )
         .option(
@@ -2334,6 +2393,10 @@ fn answer(st: &mut Engine, host: &mut dyn Host, args: &Args) -> String {
     let action = args.get("action").unwrap_or("").trim().to_ascii_lowercase();
     let quest = args.get("quest").map(str::trim).filter(|q| !q.is_empty());
     match action.as_str() {
+        "open" => {
+            st.pending.push(Cmd::Open);
+            host.t("quest_master-opening", &[])
+        }
         "list" => {
             st.pending.push(Cmd::Refresh);
             let items = st.picker_items();
@@ -2426,25 +2489,7 @@ fn status_text(st: &Engine, host: &mut dyn Host) -> String {
         "quest_master-status-header",
         &[("phase", &phase), ("loop", &loop_n)],
     )];
-    // The dashboard's order: running by progress, then queued, failed, done.
-    let mut cards: Vec<(&String, &Card)> = st.cards.iter().collect();
-    let rank = |c: &Card| match c.status {
-        Status::Completed | Status::Claimed => 3,
-        Status::Failed => 2,
-        Status::Queue | Status::Pending => 1,
-        Status::Running => 0,
-    };
-    cards.sort_by(|a, b| {
-        let pct = |c: &Card| if c.max > 0.0 { c.cur / c.max } else { 0.0 };
-        rank(a.1)
-            .cmp(&rank(b.1))
-            .then(
-                pct(b.1)
-                    .partial_cmp(&pct(a.1))
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-            .then(a.1.order.cmp(&b.1.order))
-    });
+    let cards = ui::sorted_cards(&st.cards);
     if cards.is_empty() {
         out.push(host.t("quest_master-status-empty", &[]));
     }
@@ -2499,6 +2544,10 @@ impl Plugin for QuestMaster {
             EventKind::Send { op } => {
                 *op == spoof::PRESENCE_UPDATE || *op == spoof::VOICE_STATE_UPDATE
             }
+            EventKind::Ui { name } => matches!(
+                *name,
+                "title_bar_action" | "settings_page_action" | "modal_action" | "modal_closed"
+            ),
             _ => false,
         }
     }
@@ -2512,6 +2561,10 @@ impl Plugin for QuestMaster {
     fn on_event(&self, host: &mut dyn Host, event: Event<'_>) -> Verdict {
         let mut st = self.state.lock();
         match event {
+            Event::Ui(ui) => {
+                st.ui_event(host, ui);
+                return Verdict::Pass;
+            }
             Event::Dispatch { name, payload, .. } if name == TIMER_EVENT => {
                 let tag = payload
                     .get("d")
@@ -2538,7 +2591,7 @@ impl Plugin for QuestMaster {
                 if name == "READY" && !st.autostarted && !st.active() {
                     st.autostarted = true;
                     if flag(host, "autoStart", true) {
-                        st.open(host, None);
+                        st.ui_show(host);
                     }
                 }
             }
@@ -2546,7 +2599,7 @@ impl Plugin for QuestMaster {
                 st.voice_seen(payload.get("d").unwrap_or(payload));
             }
             Event::Send { op, payload } if op == spoof::PRESENCE_UPDATE => {
-                if st.presence_sent(&*host, payload) {
+                if st.presence_sent(payload) {
                     return Verdict::Changed;
                 }
             }
@@ -2581,6 +2634,8 @@ impl Plugin for QuestMaster {
             }
             _ => {}
         }
+        // The open window follows what the event changed.
+        st.ui_sync(host, false);
         Verdict::Pass
     }
 }

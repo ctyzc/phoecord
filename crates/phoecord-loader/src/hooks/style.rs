@@ -68,6 +68,8 @@ pub enum Length {
 pub enum Direction {
     Row = 0,
     Column = 1,
+    /// The first child at the bottom: painted before the ones above it, which so lie over it.
+    ColumnReverse = 3,
 }
 
 /// `align-items`.
@@ -149,14 +151,26 @@ pub struct Style {
     pub margin: Option<Edges>,
     pub width: Option<Length>,
     pub height: Option<Length>,
+    /// The least width: `Px(0.0)` lets a flex item narrower than its content, so cells of one
+    /// row keep the width they are given whatever they hold.
+    pub min_width: Option<Length>,
     /// The least and the most height (2.4.10: a modal's panel and its scrolling body).
     pub min_height: Option<Length>,
     pub max_height: Option<Length>,
     /// What does not fit scrolls up and down (`overflow-y: scroll`); the wheel moves it only on a
     /// block with an id ([`crate::hooks::element::Block::id`]), else it is only cut off.
     pub scroll_y: bool,
+    /// What lies outside the block is not drawn, both ways (`overflow: clip`; P.85: the profile
+    /// status bubble's tail circles, which stand out of the bubble).
+    pub clip: bool,
     pub background: Option<Hsla>,
     pub border: Option<Border>,
+    /// Each corner on its own (top left, top right, bottom right, bottom left), in pixels; over
+    /// [`Style::radius`] where both are given.
+    pub corners: Option<[f32; 4]>,
+    /// Placed out of the flow, at these insets (top, right, bottom, left; `None` leaves an edge
+    /// unset) from its parent: `position: absolute`. Drawn over the siblings before it.
+    pub inset: Option<[Option<f32>; 4]>,
     /// All four corners, in pixels.
     pub radius: Option<f32>,
     /// Inherited by the text inside.
@@ -205,11 +219,24 @@ const HEIGHT: usize = 0x1f0;
 /// other).
 const MIN_HEIGHT: usize = 0x200;
 const MAX_HEIGHT: usize = 0x210;
+/// `min_size.width`: the word before `min_size.height`, as `size.width` is before `size.height`
+/// (`size` at 0x1e8, `min_size` at 0x1f8, `max_size` at 0x208, each `{ width, height }`).
+const MIN_WIDTH: usize = 0x1f8;
+/// `position`, one byte (`Position::Absolute` = [`ABSOLUTE`]), and the insets before `size`
+/// (GPUI's `Edges`: top, right, bottom, left), as `hooks::element` pins a `Div` with them.
+const POSITION: usize = 0x275;
+const ABSOLUTE: u8 = 1;
+/// `position` unset: not [`NO_ENUM`] (`hooks::element`'s `NO_POSITION`).
+const NO_POSITION: u8 = 2;
+const INSETS: [usize; 4] = [0x1c8, 0x1d0, 0x1d8, 0x1e0];
 const MARGIN: [usize; 4] = [0x218, 0x220, 0x228, 0x230];
 /// `overflow.y` (`overflow.x` is the byte before), one byte, `Overflow::Scroll` = [`SCROLL`]
 /// (found live with the heights above).
 const OVERFLOW_Y: usize = 0x271;
 const SCROLL: u8 = 3;
+/// `overflow.x`, and `Overflow::Clip` (GPUI's `Visible`, `Clip`, `Hidden`, `Scroll`).
+const OVERFLOW_X: usize = 0x270;
+const CLIP: u8 = 1;
 const BORDER_COLOR: usize = 0x250;
 const WRAP: usize = 0x276;
 const DISPLAY: usize = 0x277;
@@ -323,11 +350,29 @@ impl Style {
             let sides = MARGIN.into_iter().zip(margin.sides());
             fields.extend(sides.map(|(at, px)| length(at, Length::Px(px))));
         }
+        if let Some(inset) = self.inset {
+            fields.push(Field {
+                tag: POSITION,
+                unset: Tag::Byte(NO_POSITION),
+                at: POSITION,
+                bytes: vec![ABSOLUTE],
+            });
+            for (at, edge) in INSETS.into_iter().zip(inset) {
+                fields.extend(edge.map(|px| length(at, Length::Px(px))));
+            }
+        }
         fields.extend(self.width.map(|w| length(WIDTH, w)));
+        fields.extend(self.min_width.map(|w| length(MIN_WIDTH, w)));
         fields.extend(self.min_height.map(|h| length(MIN_HEIGHT, h)));
         fields.extend(self.max_height.map(|h| length(MAX_HEIGHT, h)));
         if self.scroll_y {
             fields.push(byte(OVERFLOW_Y, SCROLL));
+        }
+        if self.clip {
+            fields.push(byte(OVERFLOW_X, CLIP));
+            if !self.scroll_y {
+                fields.push(byte(OVERFLOW_Y, CLIP));
+            }
         }
         fields.extend(self.height.map(|h| length(HEIGHT, h)));
         if let Some(color) = self.background {
@@ -350,6 +395,12 @@ impl Style {
         }
         if let Some(radius) = self.radius {
             fields.extend(RADII.map(|at| words(at, NO_ABSOLUTE, PIXELS, &[radius])));
+        }
+        if let Some(corners) = self.corners {
+            // GPUI's `Corners`: top left, top right, bottom right, bottom left.
+            for (at, px) in RADII.into_iter().zip(corners) {
+                fields.push(words(at, NO_ABSOLUTE, PIXELS, &[px]));
+            }
         }
         fields.extend(
             self.text_color
@@ -403,11 +454,97 @@ pub unsafe fn write(into: *mut u8, style: &Style) -> bool {
     true
 }
 
+/// Whether the `StyleRefinement` at `from` sets a text colour of its own.
+///
+/// # Safety
+/// As [`write()`]: `from` is a `StyleRefinement` of the matched build, readable.
+pub unsafe fn has_text_color(from: *const u8) -> bool {
+    // SAFETY: the tag is inside the style, by the caller's contract; read unaligned.
+    unsafe { from.add(TEXT_COLOR).cast::<u32>().read_unaligned() != NONE }
+}
+
+/// How many bytes of a `StyleRefinement` [`looks_like_refinement`] reads.
+pub const REFINEMENT_LEN: usize = SIZE;
+
+/// Whether `bytes` (the first [`REFINEMENT_LEN`] bytes at an address) read as a
+/// `StyleRefinement` of the matched build: the tags of the text colour, the opacity and the
+/// font size hold one of their few values, a set text colour is a colour, and the one-byte enums
+/// (position, overflow) are in range. A pointer that only looked like a `Div`'s style (an element
+/// reached through a stale word) fails it far more often than not, so nothing is written there.
+#[must_use]
+pub fn looks_like_refinement(bytes: &[u8]) -> bool {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let float = |at: usize| word(at).map(f32::from_bits);
+    if bytes.len() < SIZE {
+        return false;
+    }
+    let colour_ok = match word(TEXT_COLOR) {
+        Some(NONE) => true,
+        Some(SOME) => (1..=4).all(|i| {
+            float(TEXT_COLOR + 4 * i).is_some_and(|v| v.is_finite() && (-0.01..=1.01).contains(&v))
+        }),
+        _ => false,
+    };
+    let opacity_ok = matches!(word(OPACITY), Some(NONE | SOME));
+    let font_ok = matches!(word(FONT_SIZE), Some(PIXELS | 1 | NO_ABSOLUTE));
+    let position_ok = matches!(bytes[POSITION], 0 | ABSOLUTE | NO_POSITION);
+    let overflow_ok = [OVERFLOW_X, OVERFLOW_Y]
+        .iter()
+        .all(|&at| matches!(bytes[at], 0..=SCROLL | NO_ENUM));
+    colour_ok && opacity_ok && font_ok && position_ok && overflow_ok
+}
+
+/// Whether the `StyleRefinement` read into `bytes` sets a text colour (`false` when it does not
+/// read as one).
+#[must_use]
+pub fn text_color_in(bytes: &[u8]) -> bool {
+    looks_like_refinement(bytes)
+        && bytes
+            .get(TEXT_COLOR..TEXT_COLOR + 4)
+            .is_some_and(|tag| tag != NONE.to_le_bytes())
+}
+
+/// Sets the text colour of the `StyleRefinement` at `into` to `color`, whatever it was (a
+/// deleted message's text in red over the colour the client's own `Div` gives it).
+/// `Option<Hsla>` owns nothing, so the old value is written over without a drop.
+///
+/// # Safety
+/// As [`write()`]: `into` is a `StyleRefinement` of the matched build, readable and writable,
+/// not borrowed elsewhere while this runs.
+pub unsafe fn force_text_color(into: *mut u8, color: Hsla) {
+    let field = words(TEXT_COLOR, NONE, SOME, &parts(color));
+    // SAFETY: the field lies inside the style, by the caller's contract.
+    unsafe {
+        std::ptr::copy_nonoverlapping(field.bytes.as_ptr(), into.add(field.at), field.bytes.len())
+    };
+}
+
 #[cfg(test)]
 pub(crate) mod stand_in {
     //! The unset tags the client's `StyleRefinement::default` writes, for every field here.
 
     use super::*;
+
+    fn word_at(style: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(style[at..at + 4].try_into().unwrap())
+    }
+
+    fn float_at(style: &[u8], at: usize) -> f32 {
+        f32::from_le_bytes(style[at..at + 4].try_into().unwrap())
+    }
+
+    /// The opacity of a style's solid background, if it has one.
+    pub fn background_alpha(style: &[u8]) -> Option<f32> {
+        (word_at(style, BACKGROUND_SPACE) != NO_BACKGROUND)
+            .then(|| float_at(style, BACKGROUND_COLOR + 12))
+    }
+
+    /// A style's left padding in pixels, if it is set.
+    pub fn padding_left(style: &[u8]) -> Option<f32> {
+        (word_at(style, PADDING[3]) != NO_DEFINITE).then(|| float_at(style, PADDING[3] + 4))
+    }
 
     /// # Safety
     /// `at` is `SIZE` zeroed, writable bytes.
@@ -421,16 +558,21 @@ pub(crate) mod stand_in {
         }
         for offset in MARGIN
             .into_iter()
-            .chain([WIDTH, HEIGHT, MIN_HEIGHT, MAX_HEIGHT])
+            .chain(INSETS)
+            .chain([WIDTH, HEIGHT, MIN_WIDTH, MIN_HEIGHT, MAX_HEIGHT])
         {
             word(offset, NO_LENGTH);
         }
         for offset in BORDER_WIDTHS.into_iter().chain(RADII).chain([FONT_SIZE]) {
             word(offset, NO_ABSOLUTE);
         }
+        // SAFETY: as above.
+        unsafe { at.add(POSITION).write(NO_POSITION) };
         word(BACKGROUND_SPACE, NO_BACKGROUND);
         word(STRIKE, NO_STRIKE);
-        for offset in [WRAP, DISPLAY, DIRECTION, ALIGN, JUSTIFY, CURSOR, OVERFLOW_Y] {
+        for offset in [
+            WRAP, DISPLAY, DIRECTION, ALIGN, JUSTIFY, CURSOR, OVERFLOW_X, OVERFLOW_Y,
+        ] {
             // SAFETY: as above.
             unsafe { at.add(offset).write(NO_ENUM) };
         }
@@ -451,6 +593,27 @@ mod tests {
         style
     }
 
+    #[test]
+    fn a_refinement_looks_like_one_and_stray_bytes_do_not() {
+        let mut style = fresh();
+        assert!(looks_like_refinement(&style.0));
+        // SAFETY: a fresh refinement of `SIZE` bytes.
+        unsafe {
+            assert!(write(style.0.as_mut_ptr(), &all()));
+        }
+        assert!(looks_like_refinement(&style.0));
+        assert!(!looks_like_refinement(&style.0[..SIZE - 1]));
+        // Text (a label, a path) where a style was hoped for.
+        assert!(!looks_like_refinement(&[b'a'; SIZE]));
+        assert!(!looks_like_refinement(&[0xff; SIZE]));
+        let mut bad = fresh();
+        bad.0[TEXT_COLOR..TEXT_COLOR + 4].copy_from_slice(&7u32.to_le_bytes());
+        assert!(!looks_like_refinement(&bad.0));
+        let mut bad = fresh();
+        bad.0[POSITION] = 9;
+        assert!(!looks_like_refinement(&bad.0));
+    }
+
     fn word(style: &Refinement, at: usize) -> u32 {
         u32::from_le_bytes(style.0[at..at + 4].try_into().unwrap())
     }
@@ -467,6 +630,8 @@ mod tests {
             a: 0.4,
         };
         Style {
+            corners: None,
+            inset: None,
             flex: Some(Direction::Column),
             wrap: true,
             align: Some(Align::Center),
@@ -483,9 +648,11 @@ mod tests {
             margin: Some(Edges::xy(5.0, 6.0)),
             width: Some(Length::Fraction(1.0)),
             height: Some(Length::Auto),
+            min_width: Some(Length::Px(0.0)),
             min_height: Some(Length::Px(0.0)),
             max_height: Some(Length::Fraction(0.9)),
             scroll_y: true,
+            clip: false,
             background: Some(color),
             border: Some(Border { width: 1.5, color }),
             radius: Some(12.0),
@@ -496,6 +663,18 @@ mod tests {
             pointer: true,
             blocks_hits: false,
         }
+    }
+
+    #[test]
+    fn clip_sets_both_overflows_to_clip() {
+        let mut style = fresh();
+        let clip = Style {
+            clip: true,
+            ..Style::default()
+        };
+        // SAFETY: a stand-in `StyleRefinement`.
+        assert!(unsafe { write(style.0.as_mut_ptr(), &clip) });
+        assert_eq!([style.0[OVERFLOW_X], style.0[OVERFLOW_Y]], [CLIP, CLIP]);
     }
 
     #[test]
@@ -520,6 +699,7 @@ mod tests {
             (0x220, 0, 5.0),
             (WIDTH, 2, 1.0),
             (HEIGHT, u32::MAX, 0.0),
+            (MIN_WIDTH, 0, 0.0),
             (MIN_HEIGHT, 0, 0.0),
             (MAX_HEIGHT, 2, 0.9),
             (0x110, 0, 1.5),
@@ -550,6 +730,58 @@ mod tests {
             [0.1, 0.2, 0.3, 0.4]
         );
         assert!(style.0[0x168..0x198].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_text_colour_is_forced_over_one_already_set() {
+        let mut style = fresh();
+        let green = Style {
+            text_color: Some(Hsla::rgb(0x00ff00, 1.0)),
+            ..Style::default()
+        };
+        // SAFETY: a fresh refinement of `SIZE` bytes.
+        unsafe {
+            assert!(!has_text_color(style.0.as_ptr()));
+            assert!(write(style.0.as_mut_ptr(), &green));
+            assert!(has_text_color(style.0.as_ptr()));
+            let red = Hsla::rgb(0xF23F43, 1.0);
+            force_text_color(style.0.as_mut_ptr(), red);
+            assert_eq!(word(&style, TEXT_COLOR), SOME);
+            assert_eq!(
+                [4, 8, 12, 16].map(|o| float(&style, TEXT_COLOR + o)),
+                parts(red)
+            );
+        }
+        // Nothing else moved: the rest is as a fresh one.
+        let mut other = fresh();
+        let at = TEXT_COLOR..TEXT_COLOR + 20;
+        other.0[at.clone()].copy_from_slice(&style.0[at]);
+        assert_eq!(other.0, style.0);
+    }
+
+    #[test]
+    fn an_absolute_block_and_its_own_corners() {
+        let mut style = fresh();
+        let s = Style {
+            inset: Some([Some(4.0), None, None, Some(-8.0)]),
+            corners: Some([2.0, 30.0, 30.0, 30.0]),
+            ..Style::default()
+        };
+        // SAFETY: a fresh refinement of `SIZE` bytes.
+        assert!(unsafe { write(style.0.as_mut_ptr(), &s) });
+        assert_eq!(style.0[POSITION], ABSOLUTE);
+        assert_eq!((word(&style, 0x1c8), float(&style, 0x1cc)), (0, 4.0));
+        assert_eq!(word(&style, 0x1d0), NO_LENGTH, "the right edge stays unset");
+        assert_eq!((word(&style, 0x1e0), float(&style, 0x1e4)), (0, -8.0));
+        assert_eq!(
+            RADII.map(|at| float(&style, at + 4)),
+            [2.0, 30.0, 30.0, 30.0]
+        );
+        // A position the client set already is left alone, and so is the rest of the style.
+        let mut taken = fresh();
+        taken.0[POSITION] = 0;
+        // SAFETY: as above.
+        assert!(!unsafe { write(taken.0.as_mut_ptr(), &s) });
     }
 
     #[test]

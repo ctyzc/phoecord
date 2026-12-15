@@ -1,24 +1,47 @@
 use super::stand_in::{self, List};
 use super::*;
-use crate::hooks::detour::ProcessMemory;
 use std::sync::Mutex;
 
 fn labels() -> Labels {
     Labels {
         heading: "PhoeCord",
-        pages: ["PhoeCord", "Plugins", "Themes", "Backup"],
+        pages: [
+            "PhoeCord",
+            "Plugins",
+            "Themes",
+            "Backup",
+            "Experiments",
+            "Sessions",
+            "Implicit Friends",
+            "QuestMaster",
+        ],
     }
 }
 
 fn sidebar() -> Sidebar {
     // SAFETY: the functions and the vtable are the stand-ins.
-    unsafe { Sidebar::new(&ProcessMemory, stand_in::FUNCTIONS, stand_in::vtable()) }
-        .expect("the stand-in vtable has the right shape")
+    unsafe {
+        Sidebar::new(
+            &ProcessMemory,
+            stand_in::FUNCTIONS,
+            stand_in::vtable(),
+            CAPTURES_2208,
+        )
+    }
+    .expect("the stand-in vtable has the right shape")
 }
 
 fn extend(list: &mut List, selected: Option<PhoeCordPage>) -> Result<(), SidebarError> {
     // SAFETY: the list is a stand-in one, extended once.
-    unsafe { sidebar().extend(&ProcessMemory, list.address(), &labels(), selected) }
+    unsafe {
+        sidebar().extend(
+            &ProcessMemory,
+            list.address(),
+            &labels(),
+            &PhoeCordPage::ALL,
+            selected,
+        )
+    }
 }
 
 /// Account (selected), appearance and developer, with their own icons, between a heading and a
@@ -34,12 +57,12 @@ fn list() -> List {
 }
 
 #[test]
-fn a_divider_a_heading_and_four_rows_follow_the_clients_items() {
+fn a_divider_a_heading_and_eight_rows_follow_the_clients_items() {
     let mut list = list();
     stand_in::take();
     assert_eq!(extend(&mut list, None), Ok(()));
     let kinds: Vec<u32> = list.items().iter().map(|i| i.kind()).collect();
-    assert_eq!(kinds, [2, 0, 0, 7, 0, 7, 2, 0, 0, 0, 0]);
+    assert_eq!(kinds, [2, 0, 0, 7, 0, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(list.items()[6].text_at(8), "PhoeCord");
 
     let built = stand_in::take();
@@ -50,17 +73,33 @@ fn a_divider_a_heading_and_four_rows_follow_the_clients_items() {
             "phoecord-sidebar-main",
             "phoecord-sidebar-plugins",
             "phoecord-sidebar-themes",
-            "phoecord-sidebar-backup"
+            "phoecord-sidebar-backup",
+            "phoecord-sidebar-experiments",
+            "phoecord-sidebar-sessions",
+            "phoecord-sidebar-implicit",
+            "phoecord-sidebar-quests"
         ]
     );
     let names: Vec<&str> = built.rows.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(names, ["PhoeCord", "Plugins", "Themes", "Backup"]);
+    assert_eq!(
+        names,
+        [
+            "PhoeCord",
+            "Plugins",
+            "Themes",
+            "Backup",
+            "Experiments",
+            "Sessions",
+            "Implicit Friends",
+            "QuestMaster"
+        ]
+    );
     // Developer's and appearance's icons are there to borrow; for the others the first row's.
     let icons: Vec<u16> = built.rows.iter().map(|r| r.icon).collect();
-    assert_eq!(icons, [116, 100, 111, 100]);
+    assert_eq!(icons, [116, 100, 111, 100, 116, 100, 100, 111]);
     assert!(built.rows.iter().all(|r| !r.selected && r.flag == 0));
     // Each row's click is a counted copy of the first client row's, sent to the carrier page.
-    assert_eq!((built.context_clones, built.weak_clones), (4, 4));
+    assert_eq!((built.context_clones, built.weak_clones), (8, 8));
     for row in &built.rows {
         assert_eq!(row.captures[..0x50], stand_in::captures(1)[..0x50]);
         assert_eq!(row.captures[0x50], CARRIER);
@@ -78,14 +117,14 @@ fn every_page_row_gets_a_wrapper_with_the_clients_drop_size_and_align() {
         .filter(|i| i.kind() == 0)
         .map(|i| i.word(0x58) as usize)
         .collect();
-    assert_eq!(tables.len(), 7);
+    assert_eq!(tables.len(), 11);
     assert!(tables.iter().all(|t| *t != client));
-    // The three client rows share one; PhoeCord's four each have their own.
+    // The three client rows share one; PhoeCord's eight each have their own.
     assert!(tables[..3].iter().all(|t| *t == tables[0]));
     let mut own = tables[2..].to_vec();
     own.sort_unstable();
     own.dedup();
-    assert_eq!(own.len(), 5);
+    assert_eq!(own.len(), 9);
     for table in tables {
         // SAFETY: a vtable of at least six words.
         let (theirs, ours) = unsafe {
@@ -104,7 +143,10 @@ fn a_selected_page_is_highlighted_and_no_client_row_is() {
     stand_in::take();
     assert_eq!(extend(&mut list, Some(PhoeCordPage::Themes)), Ok(()));
     let selected: Vec<bool> = stand_in::take().rows.iter().map(|r| r.selected).collect();
-    assert_eq!(selected, [false, false, true, false]);
+    assert_eq!(
+        selected,
+        [false, false, true, false, false, false, false, false]
+    );
     let client: Vec<u8> = [1, 2, 4].map(|i| list.items()[i].byte(0xa2)).to_vec();
     assert_eq!(client, [0, 0, 0]);
 }
@@ -131,7 +173,7 @@ fn the_open_rows_click_can_be_the_one_copied() {
     list.push_open_row(1, 100);
     stand_in::take();
     assert_eq!(extend(&mut list, None), Ok(()));
-    assert_eq!(stand_in::take().rows.len(), 4);
+    assert_eq!(stand_in::take().rows.len(), 8);
     assert_eq!(list.open_row(0).byte(0xa2), 1);
 }
 
@@ -238,12 +280,20 @@ fn what_is_not_a_list_is_left_alone() {
     for header in [[8, 0, 1], [1, 8, 2], [100_000, 8, 100_000], [8, 9, 1]] {
         let header: [u64; 3] = header;
         // SAFETY: nothing is read through the pointer of such a header.
-        let result =
-            unsafe { sidebar().extend(&ProcessMemory, header.as_ptr() as usize, &labels(), None) };
+        let result = unsafe {
+            sidebar().extend(
+                &ProcessMemory,
+                header.as_ptr() as usize,
+                &labels(),
+                &PhoeCordPage::ALL,
+                None,
+            )
+        };
         assert_eq!(result, Err(SidebarError::NotAList), "{header:?}");
     }
     // SAFETY: an address nothing is at.
-    let result = unsafe { sidebar().extend(&ProcessMemory, 0x10, &labels(), None) };
+    let result =
+        unsafe { sidebar().extend(&ProcessMemory, 0x10, &labels(), &PhoeCordPage::ALL, None) };
     assert_eq!(result, Err(SidebarError::Unreadable));
     assert!(stand_in::take().rows.is_empty());
 }
@@ -258,8 +308,14 @@ fn a_vtable_of_another_shape_is_refused() {
     ] {
         let words: [usize; 6] = words;
         // SAFETY: nothing of it is called.
-        let made =
-            unsafe { Sidebar::new(&ProcessMemory, stand_in::FUNCTIONS, words.as_ptr() as usize) };
+        let made = unsafe {
+            Sidebar::new(
+                &ProcessMemory,
+                stand_in::FUNCTIONS,
+                words.as_ptr() as usize,
+                CAPTURES_2208,
+            )
+        };
         assert_eq!(made.err(), Some(SidebarError::OtherVtable), "{words:?}");
     }
 }
@@ -302,4 +358,72 @@ fn labels_follow_the_pages_order() {
     for page in PhoeCordPage::ALL {
         assert_eq!(made.page(page), format!("<{}>", page.title_key()));
     }
+}
+
+#[test]
+fn the_click_closure_is_told_by_each_checked_builds_layout() {
+    // A closure of 0.1.0.2498: three counted pointers in the context, the weak handle at 0x38,
+    // the page at 0x58.
+    fn closure(layout: &CaptureLayout, page: u8) -> &'static [u64] {
+        let mut words = vec![0u64; layout.len / 8];
+        words[0] = 1;
+        for offset in layout.counted {
+            words[offset / 8] = 0x1000 + *offset as u64;
+        }
+        words[(layout.weak + 8) / 8] = 0x2000;
+        words[layout.page / 8] = u64::from(page);
+        Box::leak(words.into_boxed_slice())
+    }
+    for layout in [CAPTURES_2208, CAPTURES_2498] {
+        let at = closure(&layout, 3).as_ptr() as usize;
+        assert!(
+            looks_like_captures(&ProcessMemory, at, &layout),
+            "{layout:?}"
+        );
+        let at = closure(&layout, CLIENT_PAGES).as_ptr() as usize;
+        assert!(
+            !looks_like_captures(&ProcessMemory, at, &layout),
+            "a page the client lacks"
+        );
+    }
+    // A closure of the other build is not taken for this one's.
+    let theirs = closure(&CAPTURES_2498, 3).as_ptr() as usize;
+    assert!(!looks_like_captures(&ProcessMemory, theirs, &CAPTURES_2208));
+    const { assert!(CAPTURES_2208.len <= CAPTURES_MAX && CAPTURES_2498.len <= CAPTURES_MAX) };
+    assert_eq!(captures_for_build(Some("0.1.0.2208")), Some(CAPTURES_2208));
+    assert_eq!(captures_for_build(Some("0.1.0.2498")), Some(CAPTURES_2498));
+    assert_eq!(captures_for_build(Some("0.1.0.7")), None);
+    assert_eq!(captures_for_build(None), None);
+}
+
+#[test]
+fn a_row_vtable_of_the_other_builds_closure_size_is_refused() {
+    let words: [usize; 6] = [0x1000, CAPTURES_2498.len, 8, 0x2000, 0x3000, 0x4000];
+    // SAFETY: the vtable is the words above; the functions are the stand-ins'.
+    let refused = unsafe {
+        Sidebar::new(
+            &ProcessMemory,
+            stand_in::FUNCTIONS,
+            words.as_ptr() as usize,
+            CAPTURES_2208,
+        )
+    };
+    assert!(matches!(refused, Err(SidebarError::OtherVtable)));
+}
+
+/// The loader calls `clone_context` as a function, so its match must start at the function's
+/// entry. On 0.1.0.2498 the function opens with `push rsi` (`56`) before the code 0.1.0.2208's
+/// match starts at; a match without it makes the call land after the push, and the closing
+/// `pop rsi; ret` returns into garbage (a jump to address 1, live 2026-12-07).
+#[test]
+fn clone_context_matches_at_its_entry_on_both_builds() {
+    let table: toml::Table = toml::from_str(crate::signatures::BUILTIN).expect("the table parses");
+    let aob = |build: &str| {
+        table["build"][build]["settings_sidebar_clone_context"]["aob"]
+            .as_str()
+            .expect("an aob")
+            .to_owned()
+    };
+    assert!(aob("0.1.0.2208").starts_with("83 3A 01"));
+    assert!(aob("0.1.0.2498").starts_with("56 83 3A 01"));
 }

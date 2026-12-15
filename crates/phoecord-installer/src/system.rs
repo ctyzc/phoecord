@@ -42,9 +42,25 @@ pub struct Env {
     pub start_menu: PathBuf,
     /// Linux: the user's `applications` folder (`$XDG_DATA_HOME/applications`).
     pub applications_dir: PathBuf,
+    /// Portable mode (`phoecord_core::portable`): nothing is written to the PC (the registry,
+    /// shortcuts, Discord's own settings, the system updater). Set by [`Env::system`] from the
+    /// running executable; a field so tests inject it.
+    pub portable: bool,
 }
 
 impl Env {
+    /// Portable mode's guard: `true` when `what` must not be done on the PC. The first time per
+    /// process it also logs `portable: skipped <what>`.
+    pub fn skip_host_write(&self, what: &str) -> bool {
+        if !self.portable {
+            return false;
+        }
+        if let Some(line) = phoecord_core::portable::note_skipped(what) {
+            tracing::info!("{line}");
+        }
+        true
+    }
+
     pub fn system() -> Result<Env> {
         let home = dirs::home_dir().context("cannot find the home folder")?;
         Ok(Env {
@@ -58,6 +74,7 @@ impl Env {
             applications_dir: dirs::data_dir()
                 .unwrap_or_else(|| home.join(".local/share"))
                 .join("applications"),
+            portable: phoecord_core::portable::current().is_some(),
             home,
         })
     }
@@ -73,6 +90,9 @@ pub trait System {
     /// Windows: set `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\<name>`.
     fn run_key_set(&self, name: &str, value: &str) -> Result<()>;
     fn run_key_delete(&self, name: &str) -> Result<()>;
+    /// Windows: every string (`REG_SZ`) value of that Run key as (name, value). Values of other
+    /// kinds are left out: they cannot be put back exactly the way a string can.
+    fn run_key_list(&self) -> Result<Vec<(String, String)>>;
     /// macOS: `launchctl load -w <plist>`.
     fn launchctl_load(&self, plist: &Path) -> Result<()>;
     fn launchctl_unload(&self, plist: &Path) -> Result<()>;
@@ -90,6 +110,9 @@ pub trait System {
         args: &str,
         description: &str,
     ) -> Result<()>;
+    /// Windows: give the existing shortcut `lnk` the icon (index 0 of `icon`, when given) and the
+    /// AppUserModel ID `app_id`, so a window with that ID shows the icon in the taskbar.
+    fn shortcut_brand(&self, lnk: &Path, icon: Option<&Path>, app_id: &str) -> Result<()>;
 }
 
 /// The process ids in `listing` (lines of pid, a tab or space, command line) that run one of `exes` as a proxy:
@@ -145,6 +168,16 @@ pub fn select_proxy_pids(listing: &str, exes: &[PathBuf], os: Os, own: u32) -> V
     pids
 }
 
+/// The (name, value) lines of [`System::run_key_list`]'s PowerShell output: name, a tab, value.
+pub fn parse_run_listing(text: &str) -> Vec<(String, String)> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|l| l.trim_end_matches('\r').split_once('\t'))
+        .filter(|(n, _)| !n.is_empty())
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect()
+}
+
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 fn run(cmd: &mut Command) -> Result<()> {
@@ -157,6 +190,20 @@ fn run(cmd: &mut Command) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Last line of defence of portable mode: [`RealSystem`] refuses to write the registry, a
+/// shortcut, a launchd or systemd entry. The callers guard first (`Env::skip_host_write`), so this
+/// only fires for a path that was missed, and says so as an error instead of writing to the PC.
+pub(crate) fn host_write(portable: bool, what: &str) -> Result<()> {
+    if portable {
+        bail!("portable mode does not write to the PC ({what})");
+    }
+    Ok(())
+}
+
+fn host_write_now(what: &str) -> Result<()> {
+    host_write(phoecord_core::portable::current().is_some(), what)
 }
 
 /// The real machine. Never constructed by tests.
@@ -176,33 +223,59 @@ impl System for RealSystem {
     }
 
     fn run_key_set(&self, name: &str, value: &str) -> Result<()> {
+        host_write_now("the Run key")?;
         run(phoecord_proxy::process::command("reg").args([
             "add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", value, "/f",
         ]))
     }
 
     fn run_key_delete(&self, name: &str) -> Result<()> {
+        host_write_now("the Run key")?;
         run(phoecord_proxy::process::command("reg").args(["delete", RUN_KEY, "/v", name, "/f"]))
     }
 
+    fn run_key_list(&self) -> Result<Vec<(String, String)>> {
+        // PowerShell with UTF-8 output: `reg query` prints in the console code page, which would
+        // mangle a user name with non-Latin letters in a path we are going to write back.
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+            $k = Get-Item 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; \
+            foreach ($n in $k.GetValueNames()) { \
+              if ($k.GetValueKind($n) -eq 'String') { \"$n`t$($k.GetValue($n))\" } }";
+        let out = phoecord_proxy::process::command("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .context("reading the Run key")?;
+        if !out.status.success() {
+            bail!(
+                "reading the Run key failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(parse_run_listing(&String::from_utf8_lossy(&out.stdout)))
+    }
+
     fn launchctl_load(&self, plist: &Path) -> Result<()> {
+        host_write_now("launchd")?;
         run(phoecord_proxy::process::command("launchctl")
             .args(["load", "-w"])
             .arg(plist))
     }
 
     fn launchctl_unload(&self, plist: &Path) -> Result<()> {
+        host_write_now("launchd")?;
         run(phoecord_proxy::process::command("launchctl")
             .args(["unload", "-w"])
             .arg(plist))
     }
 
     fn systemd_enable(&self, unit: &str) -> Result<()> {
+        host_write_now("systemd")?;
         run(phoecord_proxy::process::command("systemctl").args(["--user", "daemon-reload"]))?;
         run(phoecord_proxy::process::command("systemctl").args(["--user", "enable", "--now", unit]))
     }
 
     fn systemd_disable(&self, unit: &str) -> Result<()> {
+        host_write_now("systemd")?;
         run(phoecord_proxy::process::command("systemctl")
             .args(["--user", "disable", "--now", unit]))
     }
@@ -214,10 +287,20 @@ impl System for RealSystem {
         args: &str,
         description: &str,
     ) -> Result<()> {
+        host_write_now("a shortcut")?;
         run(phoecord_proxy::process::command("powershell").args([
             "-NoProfile",
             "-Command",
             &crate::shortcut::lnk_script(lnk, target, args, description),
+        ]))
+    }
+
+    fn shortcut_brand(&self, lnk: &Path, icon: Option<&Path>, app_id: &str) -> Result<()> {
+        host_write_now("a shortcut")?;
+        run(phoecord_proxy::process::command("powershell").args([
+            "-NoProfile",
+            "-EncodedCommand",
+            &crate::shortcut::encoded_command(&crate::shortcut::brand_script(lnk, icon, app_id)),
         ]))
     }
 
@@ -269,6 +352,8 @@ pub mod fake {
         pub store: RefCell<Vec<String>>,
         /// When set, `is_trusted` fails.
         pub check_fails: RefCell<bool>,
+        /// The Run key "in the registry": `run_key_set` and `run_key_delete` change it.
+        pub run_values: RefCell<Vec<(String, String)>>,
     }
 
     impl FakeSystem {
@@ -304,10 +389,22 @@ pub mod fake {
             Ok(self.store.borrow().contains(&fp))
         }
         fn run_key_set(&self, name: &str, value: &str) -> Result<()> {
-            self.hit(format!("run_key_set {name} {value}"))
+            self.hit(format!("run_key_set {name} {value}"))?;
+            let mut v = self.run_values.borrow_mut();
+            v.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+            v.push((name.to_string(), value.to_string()));
+            Ok(())
         }
         fn run_key_delete(&self, name: &str) -> Result<()> {
-            self.hit(format!("run_key_delete {name}"))
+            self.hit(format!("run_key_delete {name}"))?;
+            self.run_values
+                .borrow_mut()
+                .retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+            Ok(())
+        }
+        fn run_key_list(&self) -> Result<Vec<(String, String)>> {
+            self.hit("run_key_list".into())?;
+            Ok(self.run_values.borrow().clone())
         }
         fn launchctl_load(&self, plist: &Path) -> Result<()> {
             self.hit(format!("launchctl_load {}", plist.display()))
@@ -337,6 +434,17 @@ pub mod fake {
             std::fs::write(lnk, b"lnk")?;
             Ok(())
         }
+        fn shortcut_brand(&self, lnk: &Path, icon: Option<&Path>, app_id: &str) -> Result<()> {
+            let icon = icon.map(|i| i.display().to_string()).unwrap_or_default();
+            self.hit(format!("shortcut_brand {} {icon} {app_id}", lnk.display()))?;
+            // Stand-in for what the shell writes into the file (UTF-16), so `is_branded` can read it.
+            let mut bytes = std::fs::read(lnk).unwrap_or_default();
+            for s in [icon.as_str(), app_id] {
+                bytes.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+            }
+            std::fs::write(lnk, bytes)?;
+            Ok(())
+        }
         fn stop_proxies(&self, exes: &[PathBuf]) -> Result<Vec<u32>> {
             let list: Vec<_> = exes.iter().map(|e| e.display().to_string()).collect();
             self.hit(format!("stop_proxies {}", list.join(",")))?;
@@ -354,6 +462,7 @@ pub mod fake {
             proxy_exe: root.join("bin/phoecord"),
             start_menu: root.join("appdata/Start Menu/Programs"),
             applications_dir: root.join("home/.local/share/applications"),
+            portable: false,
         }
     }
 

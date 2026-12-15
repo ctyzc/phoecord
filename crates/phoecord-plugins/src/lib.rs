@@ -1,52 +1,75 @@
 //! Built-in plugins, native Rust, on the unified Plugin API.
 //!
 //! Porting the v0 plugins (docs/ROADMAP.md, milestone 1.2): `no_track`, `silent_typing`,
-//! `message_logger`, `fake_nitro` (emoji), `relationship_notifier`, `game_activity_toggle`,
+//! `message_logger`, `fake_nitro` (emoji), `relationship_notifier`,
 //! `unindent` and the new `clear_urls` are done. Once the WASM runtime is stable, each one moves
 //! to its own WASM package and this crate shrinks to the few plugins that must stay native.
 
 use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Verdict};
 
+pub mod add_attachments;
+pub mod always_animate;
+pub mod always_expand_roles;
 pub mod anonymise_file_names;
 pub mod anti_rickroll;
-pub mod auto_dnd_while_playing;
-pub mod better_folders;
-pub mod better_role_context;
+pub mod better_activities;
+pub mod better_gif_alt_text;
+pub mod better_search;
 pub mod better_sessions;
+pub mod better_youtube_embeds;
+pub mod bigger_stream_preview;
 pub mod block_keywords;
-pub mod blur_nsfw;
 mod bounded;
 pub mod call_timer;
+pub mod character_counter;
 pub mod clear_urls;
-pub mod collapse_channels;
+pub mod client_theme;
 pub mod commands;
+pub mod composer_select;
+pub mod copy_emoji_markdown;
+pub mod copy_file_contents;
 pub mod copy_user_urls;
+pub mod ctrl_enter_send;
 pub mod custom_commands;
-pub mod custom_idle;
 pub mod custom_rpc;
 pub mod dearrow;
+pub mod decor;
+pub mod direct_file_download;
+pub mod disable_call_idle;
+pub mod dont_round_my_timestamps;
+pub mod experiment_data;
 pub mod experiments;
+pub mod expression_manager;
 pub mod fake_deafen;
 pub mod fake_nitro;
 pub mod fake_nitro_view;
 pub mod fake_profile_themes;
-pub mod favorite_anything;
+pub mod favorite_emoji_first;
+pub mod fix_codeblock_gap;
 pub mod fix_embeds;
 pub mod fix_images_quality;
+pub mod fix_spotify_embeds;
 pub mod follow_user;
 pub mod force_owner_crown;
 pub mod friend_invites;
-pub mod game_activity_toggle;
+pub mod full_search_context;
+pub mod gif_names;
+pub mod gif_paste;
 pub mod gif_provider_switcher;
 pub mod global_badges;
+pub mod header_marks;
 pub mod hide_composer_buttons;
+pub mod hide_media;
 mod history;
 pub mod i_love_spam;
-pub mod ignore_activities;
+pub mod image_filename;
+pub mod image_link;
+pub mod image_zoom;
 pub mod implicit_relationships;
+pub mod jump_to_top;
 pub mod keyword_notify;
-pub mod local_dev_badges;
 pub mod member_count;
+pub mod menu_gate;
 pub mod message_click_actions;
 pub mod message_latency;
 pub mod message_link_embeds;
@@ -57,30 +80,46 @@ pub mod mutual_group_dms;
 pub mod names;
 pub mod new_guild_settings;
 pub mod no_accidental_calls;
+pub mod no_animations;
 pub mod no_blocked_messages;
+pub mod no_f1;
+pub mod no_mosaic;
+pub mod no_onboarding_delay;
+pub mod no_pending_count;
 pub mod no_profile_themes;
 pub mod no_reply_mention;
 pub mod no_track;
+pub mod no_typing_animation;
+pub mod one_ping_per_dm;
+pub mod oneko;
 pub mod outside;
 pub mod override_forum_defaults;
 pub mod pause_invites_forever;
+pub mod permission_free_will;
 pub mod permissions_viewer;
 pub mod petpet;
+pub mod picture_in_picture;
 pub mod picture_overrides;
 pub mod pin_dms;
+pub mod plain_folder_icon;
 pub mod platform_indicators;
 pub mod presence;
+pub mod preview_message;
 pub mod quest_master;
-pub mod quick_delete;
+pub mod quick_mention;
+pub mod quick_reply;
+pub mod radial_status;
 pub mod read_all_notifications;
 pub mod relationship_notifier;
+pub mod replace_google_search;
 pub mod reply_timestamp;
+pub mod reveal_all_spoilers;
 pub mod reverse_image_search;
 pub mod review_db;
 pub mod rmcord;
 pub mod send_and_forget;
 pub mod send_timestamps;
-pub mod server_info;
+pub mod server_list_indicators;
 pub mod settings;
 pub mod shiki_codeblocks;
 pub mod show_connections;
@@ -90,27 +129,53 @@ pub mod show_timeout_duration;
 pub mod silent_delete;
 pub mod silent_message_toggle;
 pub mod silent_typing;
+pub mod sort_friend_requests;
 pub mod spoiler_mode;
+pub mod spotify_controls;
 pub mod spotify_share_commands;
 pub mod spotify_tweaks;
 pub mod state;
+pub mod streamer_mode_on_stream;
 pub mod text_replace;
 pub mod translate;
 pub mod typing_indicator;
+pub mod typing_tweaks;
 pub mod unindent;
+pub mod unlocked_avatar_zoom;
 pub mod unsuppress_embeds;
 pub mod user_messages_pronouns;
 pub mod user_voice_show;
+pub mod usrbg;
 pub mod valid_reply;
 pub mod valid_user;
-pub mod vc_narrator;
 pub mod view_icons;
 pub mod view_raw;
+pub mod voice_chat_double_click;
 pub mod voice_chat_utilities;
 pub mod voice_download;
 pub mod voice_messages;
 pub mod volume_booster;
 pub mod who_reacted;
+
+#[cfg(test)]
+mod archived_tests {
+    use phoecord_core::archived::ARCHIVED;
+
+    #[test]
+    fn an_archived_plugin_is_not_built_in() {
+        let built: Vec<String> = super::builtin()
+            .iter()
+            .map(|p| p.manifest().id.clone())
+            .collect();
+        for (id, why) in ARCHIVED {
+            assert!(!built.iter().any(|b| b == id), "{id} is listed");
+            assert!(
+                !why.is_empty() && !why.contains(char::is_control),
+                "{id}: one line"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod testutil;
@@ -152,16 +217,6 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/custom_commands.ftl"),
     ),
     (
-        "custom_idle",
-        "en",
-        include_str!("../i18n/en/custom_idle.ftl"),
-    ),
-    (
-        "custom_idle",
-        "ru",
-        include_str!("../i18n/ru/custom_idle.ftl"),
-    ),
-    (
         "custom_rpc",
         "en",
         include_str!("../i18n/en/custom_rpc.ftl"),
@@ -192,14 +247,14 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/friend_invites.ftl"),
     ),
     (
-        "ignore_activities",
+        "pause_invites_forever",
         "en",
-        include_str!("../i18n/en/ignore_activities.ftl"),
+        include_str!("../i18n/en/pause_invites_forever.ftl"),
     ),
     (
-        "ignore_activities",
+        "pause_invites_forever",
         "ru",
-        include_str!("../i18n/ru/ignore_activities.ftl"),
+        include_str!("../i18n/ru/pause_invites_forever.ftl"),
     ),
     ("petpet", "en", include_str!("../i18n/en/petpet.ftl")),
     ("petpet", "ru", include_str!("../i18n/ru/petpet.ftl")),
@@ -227,16 +282,6 @@ pub const I18N: &[(&str, &str, &str)] = &[
     ("review_db", "ru", include_str!("../i18n/ru/review_db.ftl")),
     ("rmcord", "en", include_str!("../i18n/en/rmcord.ftl")),
     ("rmcord", "ru", include_str!("../i18n/ru/rmcord.ftl")),
-    (
-        "server_info",
-        "en",
-        include_str!("../i18n/en/server_info.ftl"),
-    ),
-    (
-        "server_info",
-        "ru",
-        include_str!("../i18n/ru/server_info.ftl"),
-    ),
     (
         "silent_delete",
         "en",
@@ -270,16 +315,6 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/unsuppress_embeds.ftl"),
     ),
     (
-        "vc_narrator",
-        "en",
-        include_str!("../i18n/en/vc_narrator.ftl"),
-    ),
-    (
-        "vc_narrator",
-        "ru",
-        include_str!("../i18n/ru/vc_narrator.ftl"),
-    ),
-    (
         "view_icons",
         "en",
         include_str!("../i18n/en/view_icons.ftl"),
@@ -300,6 +335,174 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/copy_user_urls.ftl"),
     ),
     (
+        "image_zoom",
+        "en",
+        include_str!("../i18n/en/image_zoom.ftl"),
+    ),
+    (
+        "image_zoom",
+        "ru",
+        include_str!("../i18n/ru/image_zoom.ftl"),
+    ),
+    (
+        "picture_in_picture",
+        "en",
+        include_str!("../i18n/en/picture_in_picture.ftl"),
+    ),
+    (
+        "picture_in_picture",
+        "ru",
+        include_str!("../i18n/ru/picture_in_picture.ftl"),
+    ),
+    (
+        "image_filename",
+        "en",
+        include_str!("../i18n/en/image_filename.ftl"),
+    ),
+    (
+        "image_filename",
+        "ru",
+        include_str!("../i18n/ru/image_filename.ftl"),
+    ),
+    (
+        "reveal_all_spoilers",
+        "en",
+        include_str!("../i18n/en/reveal_all_spoilers.ftl"),
+    ),
+    (
+        "reveal_all_spoilers",
+        "ru",
+        include_str!("../i18n/ru/reveal_all_spoilers.ftl"),
+    ),
+    (
+        "copy_emoji_markdown",
+        "en",
+        include_str!("../i18n/en/copy_emoji_markdown.ftl"),
+    ),
+    (
+        "copy_emoji_markdown",
+        "ru",
+        include_str!("../i18n/ru/copy_emoji_markdown.ftl"),
+    ),
+    (
+        "add_attachments",
+        "en",
+        include_str!("../i18n/en/add_attachments.ftl"),
+    ),
+    (
+        "add_attachments",
+        "ru",
+        include_str!("../i18n/ru/add_attachments.ftl"),
+    ),
+    (
+        "copy_file_contents",
+        "en",
+        include_str!("../i18n/en/copy_file_contents.ftl"),
+    ),
+    (
+        "copy_file_contents",
+        "ru",
+        include_str!("../i18n/ru/copy_file_contents.ftl"),
+    ),
+    (
+        "one_ping_per_dm",
+        "en",
+        include_str!("../i18n/en/one_ping_per_dm.ftl"),
+    ),
+    (
+        "one_ping_per_dm",
+        "ru",
+        include_str!("../i18n/ru/one_ping_per_dm.ftl"),
+    ),
+    (
+        "sort_friend_requests",
+        "en",
+        include_str!("../i18n/en/sort_friend_requests.ftl"),
+    ),
+    (
+        "sort_friend_requests",
+        "ru",
+        include_str!("../i18n/ru/sort_friend_requests.ftl"),
+    ),
+    (
+        "preview_message",
+        "en",
+        include_str!("../i18n/en/preview_message.ftl"),
+    ),
+    (
+        "preview_message",
+        "ru",
+        include_str!("../i18n/ru/preview_message.ftl"),
+    ),
+    (
+        "jump_to_top",
+        "en",
+        include_str!("../i18n/en/jump_to_top.ftl"),
+    ),
+    (
+        "jump_to_top",
+        "ru",
+        include_str!("../i18n/ru/jump_to_top.ftl"),
+    ),
+    (
+        "permission_free_will",
+        "en",
+        concat!(
+            include_str!("../i18n/en/permission_free_will.ftl"),
+            "\n",
+            include_str!("../i18n/en/permissions_viewer.ftl"),
+        ),
+    ),
+    (
+        "permission_free_will",
+        "ru",
+        concat!(
+            include_str!("../i18n/ru/permission_free_will.ftl"),
+            "\n",
+            include_str!("../i18n/ru/permissions_viewer.ftl"),
+        ),
+    ),
+    (
+        "full_search_context",
+        "en",
+        include_str!("../i18n/en/full_search_context.ftl"),
+    ),
+    (
+        "full_search_context",
+        "ru",
+        include_str!("../i18n/ru/full_search_context.ftl"),
+    ),
+    (
+        "hide_media",
+        "en",
+        include_str!("../i18n/en/hide_media.ftl"),
+    ),
+    (
+        "hide_media",
+        "ru",
+        include_str!("../i18n/ru/hide_media.ftl"),
+    ),
+    (
+        "replace_google_search",
+        "en",
+        include_str!("../i18n/en/replace_google_search.ftl"),
+    ),
+    (
+        "replace_google_search",
+        "ru",
+        include_str!("../i18n/ru/replace_google_search.ftl"),
+    ),
+    (
+        "direct_file_download",
+        "en",
+        include_str!("../i18n/en/direct_file_download.ftl"),
+    ),
+    (
+        "direct_file_download",
+        "ru",
+        include_str!("../i18n/ru/direct_file_download.ftl"),
+    ),
+    (
         "reverse_image_search",
         "en",
         include_str!("../i18n/en/reverse_image_search.ftl"),
@@ -308,16 +511,6 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "reverse_image_search",
         "ru",
         include_str!("../i18n/ru/reverse_image_search.ftl"),
-    ),
-    (
-        "better_role_context",
-        "en",
-        include_str!("../i18n/en/better_role_context.ftl"),
-    ),
-    (
-        "better_role_context",
-        "ru",
-        include_str!("../i18n/ru/better_role_context.ftl"),
     ),
     ("view_raw", "en", include_str!("../i18n/en/view_raw.ftl")),
     ("view_raw", "ru", include_str!("../i18n/ru/view_raw.ftl")),
@@ -393,8 +586,16 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "ru",
         include_str!("../i18n/ru/call_timer.ftl"),
     ),
-    ("blur_nsfw", "en", include_str!("../i18n/en/blur_nsfw.ftl")),
-    ("blur_nsfw", "ru", include_str!("../i18n/ru/blur_nsfw.ftl")),
+    (
+        "bigger_stream_preview",
+        "en",
+        include_str!("../i18n/en/bigger_stream_preview.ftl"),
+    ),
+    (
+        "bigger_stream_preview",
+        "ru",
+        include_str!("../i18n/ru/bigger_stream_preview.ftl"),
+    ),
     (
         "show_me_your_name",
         "en",
@@ -404,6 +605,16 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "show_me_your_name",
         "ru",
         include_str!("../i18n/ru/show_me_your_name.ftl"),
+    ),
+    (
+        "unlocked_avatar_zoom",
+        "en",
+        include_str!("../i18n/en/unlocked_avatar_zoom.ftl"),
+    ),
+    (
+        "unlocked_avatar_zoom",
+        "ru",
+        include_str!("../i18n/ru/unlocked_avatar_zoom.ftl"),
     ),
     (
         "volume_booster",
@@ -456,14 +667,14 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/anti_rickroll.ftl"),
     ),
     (
-        "auto_dnd_while_playing",
+        "better_activities",
         "en",
-        include_str!("../i18n/en/auto_dnd_while_playing.ftl"),
+        include_str!("../i18n/en/better_activities.ftl"),
     ),
     (
-        "auto_dnd_while_playing",
+        "better_activities",
         "ru",
-        include_str!("../i18n/ru/auto_dnd_while_playing.ftl"),
+        include_str!("../i18n/ru/better_activities.ftl"),
     ),
     (
         "clear_urls",
@@ -474,6 +685,67 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "clear_urls",
         "ru",
         include_str!("../i18n/ru/clear_urls.ftl"),
+    ),
+    (
+        "expression_manager",
+        "en",
+        include_str!("../i18n/en/expression_manager.ftl"),
+    ),
+    (
+        "expression_manager",
+        "ru",
+        include_str!("../i18n/ru/expression_manager.ftl"),
+    ),
+    (
+        "quick_mention",
+        "en",
+        include_str!("../i18n/en/quick_mention.ftl"),
+    ),
+    (
+        "quick_mention",
+        "ru",
+        include_str!("../i18n/ru/quick_mention.ftl"),
+    ),
+    (
+        "quick_reply",
+        "en",
+        include_str!("../i18n/en/quick_reply.ftl"),
+    ),
+    (
+        "quick_reply",
+        "ru",
+        include_str!("../i18n/ru/quick_reply.ftl"),
+    ),
+    (
+        "typing_tweaks",
+        "en",
+        include_str!("../i18n/en/typing_tweaks.ftl"),
+    ),
+    (
+        "typing_tweaks",
+        "ru",
+        include_str!("../i18n/ru/typing_tweaks.ftl"),
+    ),
+    // P.40: NoTypingAnimation's plain typing line says it in TypingTweaks' words.
+    (
+        "no_typing_animation",
+        "en",
+        include_str!("../i18n/en/typing_tweaks.ftl"),
+    ),
+    (
+        "no_typing_animation",
+        "ru",
+        include_str!("../i18n/ru/typing_tweaks.ftl"),
+    ),
+    (
+        "typing_indicator",
+        "en",
+        include_str!("../i18n/en/typing_indicator.ftl"),
+    ),
+    (
+        "typing_indicator",
+        "ru",
+        include_str!("../i18n/ru/typing_indicator.ftl"),
     ),
     ("dearrow", "en", include_str!("../i18n/en/dearrow.ftl")),
     ("dearrow", "ru", include_str!("../i18n/ru/dearrow.ftl")),
@@ -498,14 +770,14 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/fake_deafen.ftl"),
     ),
     (
-        "favorite_anything",
+        "show_hidden_things",
         "en",
-        include_str!("../i18n/en/favorite_anything.ftl"),
+        include_str!("../i18n/en/show_hidden_things.ftl"),
     ),
     (
-        "favorite_anything",
+        "show_hidden_things",
         "ru",
-        include_str!("../i18n/ru/favorite_anything.ftl"),
+        include_str!("../i18n/ru/show_hidden_things.ftl"),
     ),
     (
         "fake_nitro",
@@ -537,6 +809,18 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "ru",
         include_str!("../i18n/ru/fix_images_quality.ftl"),
     ),
+    ("gif_names", "en", include_str!("../i18n/en/gif_names.ftl")),
+    ("gif_names", "ru", include_str!("../i18n/ru/gif_names.ftl")),
+    (
+        "server_list_indicators",
+        "en",
+        include_str!("../i18n/en/server_list_indicators.ftl"),
+    ),
+    (
+        "server_list_indicators",
+        "ru",
+        include_str!("../i18n/ru/server_list_indicators.ftl"),
+    ),
     (
         "gif_provider_switcher",
         "en",
@@ -558,14 +842,14 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/implicit_relationships.ftl"),
     ),
     (
-        "local_dev_badges",
+        "user_voice_show",
         "en",
-        include_str!("../i18n/en/local_dev_badges.ftl"),
+        include_str!("../i18n/en/user_voice_show.ftl"),
     ),
     (
-        "local_dev_badges",
+        "user_voice_show",
         "ru",
-        include_str!("../i18n/ru/local_dev_badges.ftl"),
+        include_str!("../i18n/ru/user_voice_show.ftl"),
     ),
     (
         "message_latency",
@@ -728,16 +1012,6 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/spoiler_mode.ftl"),
     ),
     (
-        "quick_delete",
-        "en",
-        include_str!("../i18n/en/quick_delete.ftl"),
-    ),
-    (
-        "quick_delete",
-        "ru",
-        include_str!("../i18n/ru/quick_delete.ftl"),
-    ),
-    (
         "keyword_notify",
         "en",
         include_str!("../i18n/en/keyword_notify.ftl"),
@@ -747,6 +1021,8 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "ru",
         include_str!("../i18n/ru/keyword_notify.ftl"),
     ),
+    ("usrbg", "en", include_str!("../i18n/en/usrbg.ftl")),
+    ("usrbg", "ru", include_str!("../i18n/ru/usrbg.ftl")),
     (
         "global_badges",
         "en",
@@ -768,6 +1044,66 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/spotify_tweaks.ftl"),
     ),
     (
+        "no_animations",
+        "en",
+        include_str!("../i18n/en/no_animations.ftl"),
+    ),
+    (
+        "no_animations",
+        "ru",
+        include_str!("../i18n/ru/no_animations.ftl"),
+    ),
+    (
+        "fix_spotify_embeds",
+        "en",
+        include_str!("../i18n/en/fix_spotify_embeds.ftl"),
+    ),
+    (
+        "fix_spotify_embeds",
+        "ru",
+        include_str!("../i18n/ru/fix_spotify_embeds.ftl"),
+    ),
+    (
+        "better_youtube_embeds",
+        "en",
+        include_str!("../i18n/en/better_youtube_embeds.ftl"),
+    ),
+    (
+        "better_youtube_embeds",
+        "ru",
+        include_str!("../i18n/ru/better_youtube_embeds.ftl"),
+    ),
+    (
+        "voice_chat_double_click",
+        "en",
+        include_str!("../i18n/en/voice_chat_double_click.ftl"),
+    ),
+    (
+        "voice_chat_double_click",
+        "ru",
+        include_str!("../i18n/ru/voice_chat_double_click.ftl"),
+    ),
+    (
+        "no_pending_count",
+        "en",
+        include_str!("../i18n/en/no_pending_count.ftl"),
+    ),
+    (
+        "no_pending_count",
+        "ru",
+        include_str!("../i18n/ru/no_pending_count.ftl"),
+    ),
+    (
+        "disable_call_idle",
+        "en",
+        include_str!("../i18n/en/disable_call_idle.ftl"),
+    ),
+    (
+        "disable_call_idle",
+        "ru",
+        include_str!("../i18n/ru/disable_call_idle.ftl"),
+    ),
+    (
         "more_quick_reactions",
         "en",
         include_str!("../i18n/en/more_quick_reactions.ftl"),
@@ -778,6 +1114,18 @@ pub const I18N: &[(&str, &str, &str)] = &[
         include_str!("../i18n/ru/more_quick_reactions.ftl"),
     ),
     (
+        "client_theme",
+        "en",
+        include_str!("../i18n/en/client_theme.ftl"),
+    ),
+    (
+        "client_theme",
+        "ru",
+        include_str!("../i18n/ru/client_theme.ftl"),
+    ),
+    ("no_mosaic", "en", include_str!("../i18n/en/no_mosaic.ftl")),
+    ("no_mosaic", "ru", include_str!("../i18n/ru/no_mosaic.ftl")),
+    (
         "hide_composer_buttons",
         "en",
         include_str!("../i18n/en/hide_composer_buttons.ftl"),
@@ -786,6 +1134,26 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "hide_composer_buttons",
         "ru",
         include_str!("../i18n/ru/hide_composer_buttons.ftl"),
+    ),
+    (
+        "character_counter",
+        "en",
+        include_str!("../i18n/en/character_counter.ftl"),
+    ),
+    (
+        "character_counter",
+        "ru",
+        include_str!("../i18n/ru/character_counter.ftl"),
+    ),
+    (
+        "composer_select",
+        "en",
+        include_str!("../i18n/en/composer_select.ftl"),
+    ),
+    (
+        "composer_select",
+        "ru",
+        include_str!("../i18n/ru/composer_select.ftl"),
     ),
 ];
 
@@ -797,11 +1165,106 @@ pub fn register_strings(strings: &phoecord_i18n::PluginStrings) {
 }
 
 /// Every built-in plugin, in default run order.
+/// The built-in plugins the loader may run as an observer (task 2.4.28), by id.
+///
+/// On a proxy launch the proxy owns the wire and runs the whole chain; the loader, inside the
+/// client, only gets a read-only copy of each dispatch the client decodes, to fill the state its
+/// on-screen parts read. That copy is already what the proxy's chain produced, so a plugin may
+/// run in it only if all it does with a dispatch is record state for the loader's UI: no wire
+/// rewrite, nothing sent, nothing written, no network. Each one below was read for that:
+///
+/// - `character_counter`: the account's Nitro tier (the composer's limit).
+/// - `call_timer`: when the user's own voice call began (the timer above the account panel).
+/// - `typing_indicator`: who is typing (the typing line).
+/// - `typing_tweaks`: the typing line's options, and the names model it shares.
+/// - `no_typing_animation`: the plain typing line's words, and the names model when
+///   `typing_tweaks` is off (P.40).
+/// - `platform_indicators`: each user's status and platform (the dots on member rows).
+/// - `radial_status`: each user's status, into the same model when `platform_indicators` is off
+///   (the ring around avatars, P.85).
+/// - `user_voice_show`: who is in which voice channel (the voice rows).
+/// - `server_list_indicators`: the unread and mention counts of the server list.
+/// - `force_owner_crown`: feeds the names model (its crown is drawn by the loader).
+/// - `reply_timestamp`: when a replied-to message was sent (the reply row).
+/// - `shiki_codeblocks`: the code blocks of each message (the highlight).
+/// - `show_timeout_duration`: each member's timeout end (the timeout line).
+/// - `user_messages_pronouns`: pronouns seen in messages (the line above a message).
+/// - `show_me_your_name`: feeds the names model with the real nicknames. Behind the proxy the
+///   client sees the lines the proxy's copy wrote, so the observer's copy (`builtin_observer`)
+///   recovers the real nickname from each such line and rewrites nothing.
+/// - `pin_dms`: the pinned direct messages, read once from `kv.json` on `READY` (the list order).
+/// - `mutual_group_dms`: your group DMs and their members (the profile's mutual groups, P.2).
+/// - `show_hidden_things`: members' timeouts and moderator view fields (the timeout mark in the
+///   member list, the profile's moderator view, P.3).
+///
+/// - `better_activities`: each member's activities (the member list's activity icons and the
+///   profile's activities, P.70); its application icon lookups need the network, which the
+///   observer has not, so there they get the default icon.
+///
+/// Left out on purpose:
+/// - `message_logger`: the proxy rewrites `MESSAGE_DELETE` into a marked `MESSAGE_UPDATE`, so a
+///   second copy in the loader would read that update as an edit and corrupt its history.
+/// - `spotify_controls`: the player card's track, from your sessions in `SESSIONS_REPLACE` (#544).
+///   Its buttons call Spotify, which the observer cannot: on a proxy launch the loader sends the
+///   click to the proxy's copy of the plugin (`ipc::modal_event`), so the observer's copy never
+///   gets a `player_action` and never reaches the network.
+///
+/// Left out on purpose:
+/// - Everything else whose loader UI acts through a click (the in-process transport only):
+///   `quick_reply`, `message_click_actions`, `spoiler_mode`, `silent_message_toggle`,
+///   `permissions_viewer`, `view_icons`, `show_connections`.
+/// - `streamer_mode_on_stream`: it records nothing and acts through `Host::set_streamer_mode`,
+///   which no host offers yet (P.73); it joins here once the loader's host flips the switch.
+/// - Everything that needs the network (`translate`, `usrbg`, `decor`, ...) and every plugin that
+///   rewrites, drops or sends.
+pub const OBSERVER_PLUGINS: &[&str] = &[
+    "call_timer",
+    "character_counter",
+    "typing_indicator",
+    "typing_tweaks",
+    "no_typing_animation",
+    "radial_status",
+    "platform_indicators",
+    "user_voice_show",
+    "server_list_indicators",
+    "force_owner_crown",
+    "show_me_your_name",
+    "reply_timestamp",
+    "shiki_codeblocks",
+    "show_timeout_duration",
+    "user_messages_pronouns",
+    "pin_dms",
+    "mutual_group_dms",
+    "show_hidden_things",
+    "better_activities",
+    "streamer_mode_on_stream",
+    "spotify_controls",
+];
+
+/// Observer plugins that declare fetch hosts but reach them only on a click, which on a proxy
+/// launch goes to the proxy's copy (and the observer's host has no network at all).
+#[cfg(test)]
+const OBSERVER_FETCH_ON_CLICK: &[&str] = &["spotify_controls"];
+
 pub fn builtin() -> Vec<Box<dyn Plugin>> {
-    let silent = silent_message_toggle::SilentMessageToggle::new();
+    build(false)
+}
+
+/// [`builtin`] for the loader's observer behind a proxy (task 2.4.28): the same plugins, but
+/// ShowMeYourName undoes its own nicknames in what the client sees instead of writing them.
+pub fn builtin_observer() -> Vec<Box<dyn Plugin>> {
+    build(true)
+}
+
+fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
+    let silent = silent_message_toggle::SilentMessageToggle::with_armed(
+        silent_message_toggle::shared_armed(),
+    );
     let silent_command = silent.command();
-    let spoiler_mode = spoiler_mode::SpoilerMode::new();
+    let spoiler_mode = spoiler_mode::SpoilerMode::with_armed(spoiler_mode::shared_armed());
     let spoiler_mode_command = spoiler_mode.command();
+    let gif_names = gif_names::GifNames::new();
+    let gif_names_command = gif_names.command();
     // Stage 1.2.16 / 1.2.18 data parts (off by default); the ones with a `/phoecord` command
     // share their state with it.
     let message_link_embeds = message_link_embeds::MessageLinkEmbeds::new();
@@ -816,25 +1279,27 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         platform_indicators::shared_presences(),
     );
     let platform_indicators_command = platform_indicators.command();
-    let typing_indicator = typing_indicator::TypingIndicator::new();
+    let typing_indicator = typing_indicator::TypingIndicator::builtin();
     let typing_indicator_command = typing_indicator.command();
-    let user_voice_show = user_voice_show::UserVoiceShow::new();
+    let user_voice_show = user_voice_show::UserVoiceShow::builtin();
     let user_voice_show_command = user_voice_show.command();
     let keyword_notify = keyword_notify::KeywordNotify::new();
     let keyword_notify_command = keyword_notify.command();
-    let member_count = member_count::MemberCount::new();
+    let member_count = member_count::MemberCount::builtin();
     let member_count_command = member_count.command();
     let better_sessions = better_sessions::BetterSessions::new();
     let better_sessions_command = better_sessions.command();
     let implicit_relationships = implicit_relationships::ImplicitRelationships::new();
     let implicit_relationships_command = implicit_relationships.command();
-    let mutual_group_dms = mutual_group_dms::MutualGroupDms::new();
+    let mutual_group_dms =
+        mutual_group_dms::MutualGroupDms::with_model(mutual_group_dms::shared_groups());
     let mutual_group_dms_command = mutual_group_dms.command();
     let who_reacted = who_reacted::WhoReacted::new();
     let who_reacted_command = who_reacted.command();
-    let message_latency = message_latency::MessageLatency::new();
+    let message_latency = message_latency::MessageLatency::builtin();
     let message_latency_command = message_latency.command();
-    let show_hidden_things = show_hidden_things::ShowHiddenThings::new();
+    let show_hidden_things =
+        show_hidden_things::ShowHiddenThings::with_model(show_hidden_things::shared_hidden());
     let show_hidden_things_command = show_hidden_things.command();
     let experiments = experiments::Experiments::new();
     let experiments_command = experiments.command();
@@ -853,8 +1318,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
     );
     let fake_deafen = fake_deafen::FakeDeafen::new();
     let fake_deafen_command = fake_deafen.command();
-    let favorite_anything = favorite_anything::FavoriteAnything::new();
-    let favorite_anything_command = favorite_anything.command();
     let follow_user = follow_user::FollowUser::new();
     let follow_user_commands = follow_user.commands();
     let anti_rickroll = anti_rickroll::AntiRickroll::new();
@@ -874,8 +1337,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
     let custom_commands_commands = custom_commands.commands();
     let spotify_share_commands = spotify_share_commands::SpotifyShareCommands::new();
     let spotify_share_commands_commands = spotify_share_commands.commands();
-    let server_info = server_info::ServerInfo::new();
-    let server_info_command = server_info.command();
     let view_raw = view_raw::ViewRaw::new();
     let view_raw_command = view_raw.command();
     let unsuppress_embeds = unsuppress_embeds::UnsuppressEmbeds::new();
@@ -885,12 +1346,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
     // Stage 1.2.13 presence plugins (off by default).
     let music_rich_presence = music_rich_presence::MusicRichPresence::new();
     let custom_rpc = custom_rpc::CustomRpc::new();
-    let custom_rpc_command = custom_rpc.command();
-    let custom_idle = custom_idle::CustomIdle::new();
-    let custom_idle_command = custom_idle.command();
-    let ignore_activities = ignore_activities::IgnoreActivities::new();
-    let ignore_activities_commands = ignore_activities.commands();
-    let auto_dnd_while_playing = auto_dnd_while_playing::AutoDndWhilePlaying::new();
     // Stage 1.2.17 plugins (off by default).
     let voice_messages = voice_messages::VoiceMessages::new();
     let voice_messages_command = voice_messages.command();
@@ -907,9 +1362,10 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(clear_urls::ClearUrls::new()),
         Box::new(fix_embeds::FixEmbeds::new()),
         Box::new(unindent::Unindent::new()),
-        Box::new(auto_dnd_while_playing),
-        Box::new(game_activity_toggle::GameActivityToggle::new()),
         Box::new(relationship_notifier::RelationshipNotifier::new()),
+        Box::new(gif_paste::GifPaste::new()),
+        Box::new(ctrl_enter_send::CtrlEnterSend::new()),
+        Box::new(composer_select::ComposerSelect::new()),
         Box::new(fake_nitro::FakeNitro::with_view(
             fake_nitro_view::shared_view(),
         )),
@@ -922,12 +1378,16 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(fake_profile_themes::FakeProfileThemes::new()),
         // After fake_profile_themes: with both on, it removes the fake colours of everyone else too.
         Box::new(no_profile_themes::NoProfileThemes::new()),
+        // Before no_reply_mention, which then sees QuickReply's reply and may still decide.
+        Box::new(quick_reply::QuickReply::new()),
         Box::new(no_reply_mention::NoReplyMention::new()),
         Box::new(text_replace::TextReplace::new()),
         Box::new(send_timestamps::SendTimestamps::new()),
         Box::new(anonymise_file_names::AnonymiseFileNames::new()),
         // After AnonymiseFileNames, so the SPOILER_ prefix stays on the new name.
         Box::new(spoiler_mode),
+        Box::new(gif_names),
+        Box::new(server_list_indicators::ServerListIndicators::new()),
         Box::new(silent),
         Box::new(valid_user::ValidUser::new()),
         Box::new(valid_reply::ValidReply::new()),
@@ -941,13 +1401,32 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         // Task 2.4.14 context-menu plugins (off by default).
         Box::new(copy_user_urls::CopyUserUrls::new()),
         Box::new(reverse_image_search::ReverseImageSearch::new()),
-        Box::new(better_role_context::BetterRoleContext::new()),
+        Box::new(image_zoom::ImageZoom::new()),
+        Box::new(picture_in_picture::PictureInPicture::new()),
+        Box::new(image_filename::ImageFilename::new()),
+        Box::new(hide_media::HideMedia::new()),
+        Box::new(reveal_all_spoilers::RevealAllSpoilers::new()),
+        Box::new(copy_emoji_markdown::CopyEmojiMarkdown::new()),
+        Box::new(copy_file_contents::CopyFileContents::new()),
+        Box::new(quick_mention::QuickMention::new()),
+        Box::new(radial_status::RadialStatus::new()),
+        Box::new(add_attachments::AddAttachments::new()),
+        Box::new(one_ping_per_dm::OnePingPerDm::new()),
+        Box::new(sort_friend_requests::SortFriendRequests::new()),
+        Box::new(preview_message::PreviewMessage::new()),
+        Box::new(better_search::BetterSearch::new()),
+        Box::new(jump_to_top::JumpToTop::new()),
+        Box::new(permission_free_will::PermissionFreeWill::new()),
+        Box::new(full_search_context::FullSearchContext::new()),
+        Box::new(better_gif_alt_text::BetterGifAltText::new()),
+        Box::new(replace_google_search::ReplaceGoogleSearch::new()),
+        Box::new(direct_file_download::DirectFileDownload::new()),
+        Box::new(always_animate::AlwaysAnimate::new()),
         Box::new(permissions_viewer::PermissionsViewer::with_model(
             permissions_viewer::shared_permissions(),
         )),
         Box::new(typing_indicator),
         Box::new(user_voice_show),
-        Box::new(vc_narrator::VcNarrator::new()),
         Box::new(member_count),
         Box::new(keyword_notify),
         Box::new(better_sessions),
@@ -957,27 +1436,47 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(message_latency),
         Box::new(show_hidden_things),
         Box::new(experiments),
+        Box::new(expression_manager::ExpressionManager::new()),
+        Box::new(typing_tweaks::TypingTweaks::new()),
+        Box::new(no_typing_animation::NoTypingAnimation::new()),
         Box::new(fake_deafen),
-        Box::new(favorite_anything),
         Box::new(follow_user),
         Box::new(anti_rickroll),
-        Box::new(local_dev_badges::LocalDevBadges::new()),
         Box::new(global_badges::GlobalBadges::new()),
+        // Task 3.2.7: community pictures through the picture URL hook (2.3.8).
+        Box::new(usrbg::Usrbg::new()),
+        Box::new(decor::Decor::new()),
         Box::new(voice_chat_utilities),
         Box::new(rmcord),
         Box::new(silent_delete),
-        Box::new(quick_delete::QuickDelete::new()),
         Box::new(hide_composer_buttons::HideComposerButtons::new()),
+        Box::new(client_theme::ClientTheme::new()),
+        Box::new(fix_codeblock_gap::FixCodeblockGap::new()),
+        Box::new(image_link::ImageLink::new()),
+        Box::new(no_mosaic::NoMosaic::new()),
+        Box::new(plain_folder_icon::PlainFolderIcon::new()),
         Box::new(no_accidental_calls::NoAccidentalCalls::new()),
-        Box::new(collapse_channels::CollapseChannels::new()),
         Box::new(send_and_forget::SendAndForget::new()),
+        Box::new(no_onboarding_delay::NoOnboardingDelay::new()),
+        Box::new(dont_round_my_timestamps::DontRoundMyTimestamps::new()),
+        Box::new(better_activities::BetterActivities::new()),
+        Box::new(oneko::Oneko::new()),
+        Box::new(always_expand_roles::AlwaysExpandRoles::new()),
+        Box::new(no_f1::NoF1::new()),
+        Box::new(disable_call_idle::DisableCallIdle::new()),
+        Box::new(streamer_mode_on_stream::StreamerModeOnStream::new()),
+        Box::new(no_animations::NoAnimations::new()),
+        Box::new(voice_chat_double_click::VoiceChatDoubleClick::new()),
+        Box::new(fix_spotify_embeds::FixSpotifyEmbeds::new()),
+        Box::new(better_youtube_embeds::BetterYouTubeEmbeds::new()),
+        Box::new(unlocked_avatar_zoom::UnlockedAvatarZoom::new()),
+        Box::new(no_pending_count::NoPendingCount::new()),
         Box::new(more_quick_reactions::MoreQuickReactions::new()),
         Box::new(spotify_tweaks::SpotifyTweaks::new()),
         Box::new(quest_master),
         Box::new(voice_messages),
         Box::new(volume_booster::VolumeBooster::new()),
         Box::new(voice_download::VoiceDownload::new()),
-        Box::new(blur_nsfw::BlurNsfw::with_store(blur_nsfw::shared_blurred())),
         // Task 2.4.13: what a message's row shows (the loader's row hook reads the notes).
         Box::new(message_click_actions::MessageClickActions::new()),
         Box::new(reply_timestamp::ReplyTimestamp::with_store(
@@ -997,29 +1496,40 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         )),
         // 2.3.19: the list plugins; the loader's list hooks read the pins.
         Box::new(pin_dms::PinDms::with_model(pin_dms::shared_pins())),
-        Box::new(better_folders::BetterFolders::new()),
+        Box::new(favorite_emoji_first::FavoriteEmojiFirst::new()),
         // 2.3.13: the name plugins share one model, which the loader's name surfaces read.
-        Box::new(show_me_your_name::ShowMeYourName::new()),
+        Box::new(if observer {
+            show_me_your_name::ShowMeYourName::observer()
+        } else {
+            show_me_your_name::ShowMeYourName::new()
+        }),
         Box::new(force_owner_crown::ForceOwnerCrown::new()),
         Box::new(call_timer::CallTimer::with_call(call_timer::shared_call())),
+        Box::new(character_counter::CharacterCounter::new()),
+        Box::new(spotify_controls::SpotifyControls::with_player(
+            spotify_controls::shared_player(),
+        )),
+        Box::new(bigger_stream_preview::BiggerStreamPreview::new()),
         Box::new(review_db),
         Box::new(translate),
         Box::new(friend_invites),
         Box::new(unsuppress_embeds),
         Box::new(custom_rpc),
         Box::new(music_rich_presence),
-        Box::new(custom_idle),
-        Box::new(ignore_activities),
         // Their `/phoecord` commands answer with what the plugin computed in the chain
         // (`kept_answer`), so they must run there too.
         Box::new(petpet),
-        Box::new(server_info),
         Box::new(view_raw),
         Box::new(spotify_share_commands),
         Box::new(custom_commands),
     ];
     // The settings tab's description of each plugin's settings (2.4.2, item e).
-    let mut plugins: Vec<Box<dyn Plugin>> = plugins.into_iter().map(with_settings).collect();
+    // Archived plugins are left out: not listed, no menu entries, no hooks (`is_enabled`).
+    let mut plugins: Vec<Box<dyn Plugin>> = plugins
+        .into_iter()
+        .filter(|p| phoecord_core::archived::reason(&p.manifest().id).is_none())
+        .map(with_settings)
+        .collect();
     // `/phoecord plugins` lists everything above and the commands plugin itself. Register more
     // `/phoecord` subcommands here with `Commands::with`.
     let commands = commands::Commands::empty();
@@ -1031,6 +1541,7 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
     let mut commands = commands::Commands::new(infos)
         .with(silent_command)
         .with(spoiler_mode_command)
+        .with(gif_names_command)
         .with(message_link_embeds_command)
         .with(new_guild_settings_command)
         .with(pause_invites_forever_command)
@@ -1048,7 +1559,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         .with(show_hidden_things_command)
         .with(experiments_command)
         .with(fake_deafen_command)
-        .with(favorite_anything_command)
         .with(anti_rickroll_command)
         .with(voice_chat_utilities_command)
         .with(rmcord_command)
@@ -1061,7 +1571,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
     }
     commands = commands.with(unsuppress_embeds_command);
     commands = commands.with(view_raw_command);
-    commands = commands.with(server_info_command);
     for c in spotify_share_commands_commands {
         commands = commands.with(c);
     }
@@ -1072,11 +1581,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
     for c in friend_invites_commands {
         commands = commands.with(c);
     }
-    for c in ignore_activities_commands {
-        commands = commands.with(c);
-    }
-    commands = commands.with(custom_idle_command);
-    commands = commands.with(custom_rpc_command);
     for c in translate_commands {
         commands = commands.with(c);
     }
@@ -1123,6 +1627,211 @@ impl Plugin for WithSettings {
 
 #[cfg(test)]
 mod tests {
+    /// Every built-in entry of a context menu names one of the client's icons (issue #497), so
+    /// none shows the icon of the native entry its record is copied from. The names are icons of
+    /// Phoenix 2.0.101321 (`icons/<Name>.svg`); the loader shows none for a name a build lacks.
+    #[test]
+    fn every_context_menu_entry_has_a_client_icon() {
+        use phoecord_core::MenuKind;
+        const CLIENT_ICONS: &[&str] = &[
+            "AngleBrackets",
+            "ArrowLargeUp",
+            "CircleInformation",
+            "Clock",
+            "Copy",
+            "Download",
+            "Embed",
+            "Eye",
+            "EyeSlash",
+            "HeadphonesSlash",
+            "Image",
+            "ImageSparkle",
+            "ImageText",
+            "Language",
+            "Link",
+            "MagnifyingGlass",
+            "MagnifyingGlassPlus",
+            "Pause",
+            "Pin",
+            "PinUprightSlash",
+            "Reaction",
+            "ScreenStream",
+            "Shield",
+            "ShieldLock",
+            "Star",
+            "Tag",
+            "Trash",
+            "UserArrowDiagonalBottomRight",
+            "UserCircle",
+            "UserSquare",
+            "WindowLaunch",
+            "WindowTop",
+            "Wrench",
+        ];
+        let menus = [
+            MenuKind::Message,
+            MenuKind::User,
+            MenuKind::Channel,
+            MenuKind::Server,
+        ];
+        for p in super::builtin() {
+            let m = p.manifest();
+            for e in m.menu.iter().filter(|e| menus.contains(&e.menu)) {
+                let icon = e.icon.as_deref();
+                assert!(
+                    icon.is_some_and(|i| CLIENT_ICONS.contains(&i)),
+                    "{}/{}: icon {icon:?}",
+                    m.id,
+                    e.id
+                );
+            }
+        }
+    }
+
+    /// The buttons that were text pills (the chat bar's and the server list's) are icons of the
+    /// client now: each of these plugins names one that exists in Phoenix 2.0.101321.
+    #[test]
+    fn the_plugin_buttons_that_were_pills_name_a_client_icon() {
+        use phoecord_core::MenuKind;
+        const ICONS: &[(&str, MenuKind, &str)] = &[
+            ("spoiler_mode", MenuKind::ChatBar, "EyeSlash"),
+            ("preview_message", MenuKind::ChatBar, "Eye"),
+            ("jump_to_top", MenuKind::ChatBar, "ArrowLargeUp"),
+            ("sort_friend_requests", MenuKind::ServerList, "UserCircle"),
+        ];
+        let plugins = super::builtin();
+        for (id, kind, icon) in ICONS {
+            let p = plugins
+                .iter()
+                .find(|p| p.manifest().id == *id)
+                .unwrap_or_else(|| panic!("{id}"));
+            let entry = p
+                .manifest()
+                .menu
+                .iter()
+                .find(|e| e.menu == *kind)
+                .unwrap_or_else(|| panic!("{id} has no {kind:?} entry"));
+            assert_eq!(entry.icon.as_deref(), Some(*icon), "{id}");
+        }
+    }
+
+    /// The observer's allowlist names real built-in plugins, leaves MessageLogger out (the proxy
+    /// rewrites its delete), and holds nothing that reaches the network.
+    #[test]
+    fn the_observer_allowlist_is_sound() {
+        let plugins = super::builtin();
+        for id in super::OBSERVER_PLUGINS {
+            if phoecord_core::archived::reason(id).is_some() {
+                continue;
+            }
+            let p = plugins
+                .iter()
+                .find(|p| p.manifest().id == *id)
+                .unwrap_or_else(|| panic!("{id} is not a built-in plugin"));
+            assert!(
+                p.manifest().fetch.is_empty() || super::OBSERVER_FETCH_ON_CLICK.contains(id),
+                "{id} declares fetch hosts"
+            );
+        }
+        let mut ids = super::OBSERVER_PLUGINS.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), super::OBSERVER_PLUGINS.len(), "an id twice");
+        let all: Vec<String> = super::builtin()
+            .iter()
+            .map(|p| p.manifest().id.clone())
+            .collect();
+        let obs: Vec<String> = super::builtin_observer()
+            .iter()
+            .map(|p| p.manifest().id.clone())
+            .collect();
+        assert_eq!(all, obs, "the observer's set is the same plugins");
+        for out in ["message_logger", "translate"] {
+            assert!(!super::OBSERVER_PLUGINS.contains(&out), "{out} is in it");
+        }
+    }
+
+    /// A plugin that wants a gateway dispatch must say it wants the gateway: the proxy decodes
+    /// the gateway only when an enabled plugin does, so otherwise it never sees the dispatch
+    /// whenever it is the only such plugin on (PermissionsViewer on a fresh config had no
+    /// servers at all).
+    #[test]
+    fn plugins_that_want_a_dispatch_want_the_gateway() {
+        const DISPATCHES: &[&str] = &[
+            "READY",
+            "READY_SUPPLEMENTAL",
+            "SESSIONS_REPLACE",
+            "CALL_CREATE",
+            "CALL_DELETE",
+            "CHANNEL_CREATE",
+            "CHANNEL_UPDATE",
+            "CHANNEL_DELETE",
+            "CHANNEL_RECIPIENT_ADD",
+            "CHANNEL_RECIPIENT_REMOVE",
+            "GUILD_CREATE",
+            "GUILD_UPDATE",
+            "GUILD_DELETE",
+            "GUILD_EMOJIS_UPDATE",
+            "GUILD_STICKERS_UPDATE",
+            "GUILD_JOIN_REQUEST_UPDATE",
+            "GUILD_MEMBER_ADD",
+            "GUILD_MEMBER_UPDATE",
+            "GUILD_MEMBER_REMOVE",
+            "GUILD_MEMBER_LIST_UPDATE",
+            "GUILD_MEMBERS_CHUNK",
+            "GUILD_ROLE_CREATE",
+            "GUILD_ROLE_UPDATE",
+            "GUILD_ROLE_DELETE",
+            "MESSAGE_CREATE",
+            "MESSAGE_UPDATE",
+            "MESSAGE_DELETE",
+            "MESSAGE_DELETE_BULK",
+            "MESSAGE_ACK",
+            "MESSAGE_REACTION_ADD",
+            "MESSAGE_REACTION_REMOVE",
+            "MESSAGE_REACTION_REMOVE_ALL",
+            "MESSAGE_REACTION_REMOVE_EMOJI",
+            "PRESENCE_UPDATE",
+            "PRESENCES_REPLACE",
+            "RELATIONSHIP_ADD",
+            "RELATIONSHIP_UPDATE",
+            "RELATIONSHIP_REMOVE",
+            "STREAM_CREATE",
+            "STREAM_UPDATE",
+            "STREAM_DELETE",
+            "THREAD_CREATE",
+            "THREAD_UPDATE",
+            "THREAD_DELETE",
+            "THREAD_LIST_SYNC",
+            "THREAD_MEMBERS_UPDATE",
+            "TYPING_START",
+            "USER_UPDATE",
+            "USER_GUILD_SETTINGS_UPDATE",
+            "USER_SETTINGS_PROTO_UPDATE",
+            "VOICE_STATE_UPDATE",
+            "VOICE_STATE_UPDATE_BATCH",
+        ];
+        let mut deaf = Vec::new();
+        for p in super::builtin() {
+            if p.wants_gateway() {
+                continue;
+            }
+            let wanted: Vec<&str> = DISPATCHES
+                .iter()
+                .copied()
+                .filter(|&name| p.wants(&phoecord_core::EventKind::Dispatch { name }))
+                .collect();
+            if !wanted.is_empty() {
+                deaf.push(format!("{} ({})", p.manifest().id, wanted.join(", ")));
+            }
+        }
+        assert!(
+            deaf.is_empty(),
+            "want dispatches but not the gateway: {}",
+            deaf.join("; ")
+        );
+    }
+
     #[test]
     fn ids_are_unique() {
         let mut ids: Vec<_> = super::builtin()
@@ -1172,7 +1881,12 @@ mod tests {
         for id in &ids {
             let _ = super::settings::specs(id);
         }
-        for known in super::settings::KNOWN {
+        let archived = |id: &str| {
+            phoecord_core::archived::ARCHIVED
+                .iter()
+                .any(|(a, _)| *a == id)
+        };
+        for known in super::settings::KNOWN.iter().filter(|k| !archived(k)) {
             assert!(
                 ids.iter().any(|i| i == known),
                 "{known} is not a built-in plugin"
@@ -1208,6 +1922,12 @@ mod tests {
                 .find_map(|l| l.trim().strip_prefix("const PLUGIN_ID: &str = \""))
                 .and_then(|r| r.strip_suffix("\";"))
                 .unwrap_or_else(|| panic!("{} has no PLUGIN_ID", path.display()));
+            if phoecord_core::archived::ARCHIVED
+                .iter()
+                .any(|(a, _)| *a == id)
+            {
+                continue;
+            }
             assert!(ids.iter().any(|i| i == id), "{id} is not in builtin()");
             checked += 1;
         }

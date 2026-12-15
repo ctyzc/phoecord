@@ -1,6 +1,7 @@
 //! Every desktop locator on real Phoenix executables, offline. Runs only when
-//! `PHOECORD_PHOENIX_EXE` names one or more local `Discord.exe` files (separated like `PATH`):
-//! client binaries never go into the repository, so without it the test passes without reading
+//! `PHOECORD_PHOENIX_EXE` names one or more local `Discord.exe` files (separated like `PATH`), and
+//! the core targets on Linux builds when `PHOECORD_PHOENIX_ELF` names `bin/discord-phoenix` files:
+//! client binaries never go into the repository, so without them the tests pass without reading
 //! anything.
 
 #![cfg(all(feature = "file", desktop_locators))]
@@ -30,5 +31,104 @@ fn every_desktop_locator_finds_its_target_on_the_given_builds() {
             .collect();
         assert!(missed.is_empty(), "{name}: {missed:#?}");
         assert!(targets.http.is_ok() && targets.frames.is_ok(), "{name}");
+    }
+}
+
+/// Linux Phoenix (task 3.4.2): the targets a full start rests on ([`Targets::core_found`]) are
+/// found; some plugin locators still miss there (`docs/research/phoenix-linux.md`).
+#[test]
+fn the_core_targets_are_found_on_the_given_linux_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_ELF") else {
+        eprintln!("PHOECORD_PHOENIX_ELF is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        let isa = parsed.desktop_isa();
+        assert_eq!(isa, Some(Isa::X86_64 { win64: false }), "{name}");
+        let image = parsed.image();
+        let ix = Index::new(image, Isa::X86_64 { win64: false });
+        let targets = phoecord_sigs::targets::Targets::locate(&ix);
+        assert!(targets.core_found(), "{name}: {:#?}", targets.report());
+    }
+}
+
+/// RadialStatus (P.85): the avatar's status byte is found next to its size byte on each given
+/// build (`+0x178` before `+0x179` on 0.1.0.2498).
+#[test]
+fn the_avatars_status_byte_is_found_on_the_given_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_EXE") else {
+        eprintln!("PHOECORD_PHOENIX_EXE is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+        let layout = phoecord_sigs::table::elements::avatar_layout(&ix)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        eprintln!(
+            "{name}: size byte {:#x}, status byte {:x?}",
+            layout.size_at, layout.status_at
+        );
+        assert_eq!(layout.status_at, Some(layout.size_at - 1), "{name}");
+    }
+}
+
+/// PlainFolderIcon (P.67): the server folder grid and what its hook calls are found with the
+/// Win64 arguments the hook takes (ten, or twelve with the badge's name), a mask buffer size it
+/// knows and an image layer kind. 0.1.0.2208's GPUI layouts are not found, so it is skipped there.
+#[test]
+fn the_server_folder_grid_is_found_on_the_given_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_EXE") else {
+        eprintln!("PHOECORD_PHOENIX_EXE is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+        let gpui = phoecord_sigs::locate::gpui::gpui(&ix);
+        if let Err(why) =
+            gpui.and_then(|g| phoecord_sigs::locate::gpui_layout::gpui_layouts(&ix, &g))
+        {
+            eprintln!("{name}: no GPUI layouts ({why}), no folder grid");
+            continue;
+        }
+        let found = phoecord_sigs::locate::folder_icon::checked(&ix)
+            .unwrap_or_else(|why| panic!("{name}: {why}"));
+        eprintln!("{name}: folder grid {found:x?}");
+        let args = if found.takes_name { 12 } else { 10 };
+        assert_eq!(found.args, Some(args), "{name}");
+        assert_eq!(found.layout.source, 0x20, "{name}");
+        assert!(found.layout.image != 0, "{name}");
+    }
+}
+
+/// VoiceChatDoubleClick (P.74): one join function with the channel id at argument 1 on Phoenix
+/// 2.0.x. The RVAs are printed (`--nocapture`) for the live check.
+#[test]
+fn the_voice_join_is_found_on_the_given_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_EXE") else {
+        eprintln!("PHOECORD_PHOENIX_EXE is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+        let found = phoecord_sigs::locate::voice_join::voice_join(&ix)
+            .unwrap_or_else(|why| panic!("{name}: {why}"));
+        eprintln!("{name}: voice join {found:x?}");
+        assert_eq!(found.channel_arg, 1, "{name}");
+        assert!(
+            !found.joins.is_empty() && found.joins.len() <= 4,
+            "{name}: {found:x?}"
+        );
     }
 }

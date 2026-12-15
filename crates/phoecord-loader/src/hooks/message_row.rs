@@ -9,10 +9,6 @@
 //! struck through and every line is always shown. While the hook is on, the `message_logger`
 //! plugin leaves the message's text alone (`Marks::show_in_rows`).
 //!
-//! **BlurNSFW** (2.3.18) has one too, [`VeilHook`], added last: the whole row of a message the
-//! `blur_nsfw` plugin names is veiled until hovered. Without the style functions the row stays
-//! visible. Whether a server channel's row keeps its id at the offset below was not read.
-//!
 //! **Translate** (2.4.9) has a hook of its own on the same render, [`TranslationRowHook`]: for a
 //! message the `translate` plugin keeps something for, [`translation::lines`] go under the row's
 //! element as unstyled text, through [`Builders::append`]. Vencord's "Dismiss" is not drawn:
@@ -32,17 +28,92 @@ use crate::ui::message_logger::{Accessory, MessageState};
 use crate::ui::translation;
 use phoecord_i18n::Localizer;
 use phoecord_plugins::translate::MessageTranslation;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where `RowView` (the view, [`RenderCall::state`]) keeps its message's id, a `u64`:
 /// `re-2-3-10-render-abi-2026-11-29.md`, "Live read" (checked against "Copy Message ID" on
 /// 0.1.0.2208). Not checked on server-channel rows.
 pub const ROW_MESSAGE_ID: usize = 0x88;
 
-/// The id of the message the row at `view` draws; `None` when it cannot be read or does not
-/// look like a snowflake.
+/// The offset [`row_message`] reads, 0 when no row's id is known on this build: what
+/// [`configure`] chose. 0.1.0.x and Linux keep [`ROW_MESSAGE_ID`].
+static ROW_ID: AtomicUsize = AtomicUsize::new(ROW_MESSAGE_ID);
+
+/// The id of the message the row at `view` draws; `None` when it cannot be read, does not look
+/// like a snowflake or no row's id is known on this build.
 pub fn row_message(memory: &impl Memory, view: usize) -> Option<u64> {
-    let id = memory.word(view.checked_add(ROW_MESSAGE_ID)?)? as u64;
+    let offset = ROW_ID.load(Ordering::Acquire);
+    if offset == 0 {
+        return None;
+    }
+    let id = memory.word(view.checked_add(offset)?)? as u64;
     plausible_snowflake(id).then_some(id)
+}
+
+/// Which render the message row hooks wrap on this build, and where they read its message id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowTarget {
+    /// `RowView`'s render, the id at [`ROW_MESSAGE_ID`] (read live on 0.1.0.2208; 0.1.0.2498).
+    RowView,
+    /// Sunbird's `MessageRow::render` found structurally (2.0.x): the id at its row's offset,
+    /// the window and the app at the arguments it names.
+    Sunbird(phoecord_sigs::table::MessageRowLayout),
+    /// No row's id is known: the row hooks draw nothing (MessageLogger writes into the text).
+    Off(String),
+}
+
+/// The builds whose `RowView` id offset was read live.
+const ROW_VIEW_BUILDS: &[&str] = &["0.1.0.2208", "0.1.0.2498"];
+
+/// Chooses the row target for `build` from what the structural locators decoded (`row`), and
+/// makes [`row_message`] read its offset. Windows x64 only: the argument indexes are Win64's.
+pub fn configure(
+    build: Option<&str>,
+    row: Option<Result<phoecord_sigs::table::MessageRowLayout, String>>,
+) -> RowTarget {
+    let target = choose(build, row);
+    ROW_ID.store(
+        match &target {
+            RowTarget::RowView => ROW_MESSAGE_ID,
+            RowTarget::Sunbird(layout) => layout.id,
+            RowTarget::Off(_) => 0,
+        },
+        Ordering::Release,
+    );
+    target
+}
+
+/// [`configure`]'s choice, without making it.
+pub fn choose(
+    build: Option<&str>,
+    row: Option<Result<phoecord_sigs::table::MessageRowLayout, String>>,
+) -> RowTarget {
+    match (build, row) {
+        (Some(b), _) if ROW_VIEW_BUILDS.contains(&b) => RowTarget::RowView,
+        (_, Some(Ok(layout))) if layout.id != 0 => RowTarget::Sunbird(layout),
+        (_, Some(Err(why))) => RowTarget::Off(why),
+        _ => RowTarget::Off("the message row was not decoded on this build".into()),
+    }
+}
+
+/// Where the message's text starts in Sunbird's 2.0.x row, in pixels from its left edge: Discord's
+/// cozy layout, a 40 px avatar 16 px in and the text at 72 px, the same for a message under
+/// another of its author's (live screenshot on 2.0.101321, 2026-12-13: what PhoeCord drew under
+/// the message sat at the row's left edge).
+pub const SUNBIRD_TEXT_COLUMN: f32 = 72.0;
+
+/// Where the message's text starts in the row the hooks wrap on this build: `0.0` where it is
+/// not known or the row is `RowView`'s, whose lines were drawn as they are.
+pub fn text_column() -> f32 {
+    match ROW_ID.load(Ordering::Acquire) {
+        0 | ROW_MESSAGE_ID => 0.0,
+        _ => SUNBIRD_TEXT_COLUMN,
+    }
+}
+
+/// Whether the row hooks can tell which message a row draws on this build.
+pub fn rows_known() -> bool {
+    ROW_ID.load(Ordering::Acquire) != 0
 }
 
 /// What the built-in `message_logger` shows about a message.
@@ -129,56 +200,6 @@ pub unsafe fn add_translations<M, T>(
     hooks.add(View::MessageRow, hook);
 }
 
-/// BlurNSFW (2.3.18) on [`View::MessageRow`]: the row of a message `hidden` names is veiled
-/// until hovered ([`Builders::veil`]).
-pub struct VeilHook<M, H> {
-    memory: M,
-    builders: Builders,
-    hidden: H,
-}
-
-impl<M, H> ViewHook for VeilHook<M, H>
-where
-    M: Memory + Send + Sync + 'static,
-    H: Fn(u64) -> bool + Send + Sync + 'static,
-{
-    fn after(&self, call: &RenderCall) {
-        let Some(id) = row_message(&self.memory, call.state) else {
-            return;
-        };
-        if (self.hidden)(id) {
-            // SAFETY: what `add_veil` requires of the builders and of when this runs. A refusal
-            // leaves the row as it was.
-            let _ = unsafe { self.builders.veil(&self.memory, call.out) };
-        }
-    }
-}
-
-/// What the built-in `blur_nsfw` says to hide.
-pub fn blurred(id: u64) -> bool {
-    phoecord_plugins::blur_nsfw::shared_blurred().contains(id)
-}
-
-/// Registers the veil for every render of the message row. Add it last, so that what the other
-/// hooks put into the row is veiled with it.
-///
-/// # Safety
-/// As [`add`].
-pub unsafe fn add_veil<M, H>(hooks: &mut ViewHooks, memory: M, builders: Builders, hidden: H)
-where
-    M: Memory + Send + Sync + 'static,
-    H: Fn(u64) -> bool + Send + Sync + 'static,
-{
-    hooks.add(
-        View::MessageRow,
-        VeilHook {
-            memory,
-            builders,
-            hidden,
-        },
-    );
-}
-
 /// The [`ViewHook`] of [`View::MessageRow`]. `states` is what is logged about a message.
 pub struct MessageRowHook<M, S> {
     memory: M,
@@ -260,7 +281,7 @@ pub unsafe fn add<M, S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hooks::element::{HOVER_GROUP, VEIL_GROUP, VEILED_OPACITY, stand_in};
+    use crate::hooks::element::{HOVER_GROUP, stand_in};
     use std::collections::HashMap;
 
     const STATE: usize = 0x5000;
@@ -438,64 +459,6 @@ mod tests {
         assert!(calls.is_empty());
     }
 
-    /// Runs the veil over a row of `ID`, hiding the ids `hidden` names.
-    fn run_veil(builders: Builders, hidden: fn(u64) -> bool) -> ([u64; 4], Vec<stand_in::Call>) {
-        let mut out = ORIGINAL;
-        let at = (&raw mut out) as usize;
-        let call = RenderCall {
-            view: View::MessageRow,
-            out: at,
-            window: 0,
-            state: STATE,
-            cx: 0,
-        };
-        stand_in::take();
-        stand_in::take_looks();
-        let mut hooks = ViewHooks::new();
-        // SAFETY: the builders are the stand-ins; the registry is dropped without being run.
-        unsafe { add_veil(&mut hooks, Words::default(), builders, hidden) };
-        assert_eq!(hooks.views(), [View::MessageRow]);
-        let hook = VeilHook {
-            memory: row(ID, at),
-            builders,
-            hidden,
-        };
-        hook.after(&call);
-        (out, stand_in::take())
-    }
-
-    #[test]
-    fn a_hidden_messages_row_is_veiled_until_hovered() {
-        let (out, _) = run_veil(stand_in::BUILDERS, |id| id == ID);
-        assert_ne!(out, ORIGINAL);
-        let looks = stand_in::take_looks();
-        let group = looks.iter().find_map(|look| look.group.clone());
-        assert_eq!(group.as_deref(), Some(VEIL_GROUP));
-        let veiled: Vec<_> = looks.iter().filter(|look| look.opacity.is_some()).collect();
-        let [veiled] = &veiled[..] else {
-            panic!("one veiled div: {looks:?}");
-        };
-        assert_eq!(veiled.opacity, Some(VEILED_OPACITY));
-        assert_eq!(
-            veiled.group_hover,
-            Some((VEIL_GROUP.to_string(), Some(1.0)))
-        );
-    }
-
-    #[test]
-    fn other_rows_and_a_client_without_styling_are_left_alone() {
-        let (out, calls) = run_veil(stand_in::BUILDERS, |_| false);
-        assert_eq!(out, ORIGINAL);
-        assert!(calls.is_empty());
-        let unstyled = Builders {
-            styling: None,
-            ..stand_in::BUILDERS
-        };
-        let (out, calls) = run_veil(unstyled, |_| true);
-        assert_eq!(out, ORIGINAL);
-        assert!(calls.is_empty());
-    }
-
     #[test]
     fn a_row_without_a_marked_message_is_left_alone() {
         let cases: [fn(usize) -> Words; 3] = [
@@ -508,5 +471,29 @@ mod tests {
             assert_eq!(out, ORIGINAL);
             assert!(stand_in::take().is_empty(), "no client function is called");
         }
+    }
+
+    #[test]
+    fn the_row_target_is_rowview_on_the_old_builds_and_sunbirds_row_on_2_0() {
+        use phoecord_sigs::table::MessageRowLayout;
+        let stable = MessageRowLayout {
+            render: 0x0e46_4865,
+            id: 0x7d0,
+            window: 9,
+            app: 10,
+        };
+        assert_eq!(
+            choose(Some("0.1.0.2208"), Some(Ok(stable))),
+            RowTarget::RowView
+        );
+        assert_eq!(
+            choose(Some("2.0.101321"), Some(Ok(stable))),
+            RowTarget::Sunbird(stable)
+        );
+        assert!(matches!(
+            choose(Some("2.0.101321"), Some(Err("no helper".into()))),
+            RowTarget::Off(why) if why == "no helper"
+        ));
+        assert!(matches!(choose(Some("2.0.1"), None), RowTarget::Off(_)));
     }
 }

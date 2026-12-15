@@ -733,6 +733,58 @@ Was task 1.4.10. On a real Mac (Apple Silicon, macOS 13+), with the `.dmg` of th
 
 **Done when:** every step above passes, written in the ledger with the macOS version and the build.
 
+### 2.4.27. Ported plugins and parts (Nanda, a Claude session; ruling 2026-12-07)
+
+Plugins and on-screen parts ported from existing code under EUPL-1.2 (its licence text in `LICENSES/`, no other credit, per `docs/phase-2/AGENTS.md`); nothing is written from scratch: what has no code to port is in `docs/phase-2-plugins/`. One PR per plugin or small group; commits as it goes.
+
+**Scope:** the rail's plugin buttons under Home (from 2.4.24); the on-screen parts of ReadAllNotificationsButton (the button), MessageLatency (the marker on slow messages), TypingIndicator (the icon in the channel list), UserVoiceShow (the voice icon by names and in the DM list), MemberCount (the counts in the server tooltip); NoPendingCount and ServerListIndicators (from 3.2.3), NotificationVolume (from 3.2.5), NoF1 (from 3.2.6); NoAnimations (the message fade), FontChanger and GifNames (not on the list before). Landed the same way before the task had its number: SpotifyControls (#331), AlwaysExpandRoles (#333), DisableCallIdle (#334).
+
+**Done when:** each item works in an in-process launch on Phoenix (tests on stand-ins, its locators found on 0.1.0.2498 with `phoecord check` / `phoecord sigs`), its row in `docs/PLUGINS.md` is updated, strings in English and Russian; the live runs are 2.5.1.
+
+### 2.4.28. Gateway dispatches to the loader on the proxy transport (ken; ruling 2026-12-08)
+
+On Phoenix 0.1.0.2498 the in-process transport cannot start: it is all or nothing per launch (`Plan::all_in_process`, `crates/phoecord-loader/src/plan.rs`), and REST answers are streamed on that build, so `http_poll` stays off and `InProcessTransport::new` logs `this build lacks an entry point in memory; nothing hooked`. The launch then runs on the proxy transport, where the gateway dispatches reach the proxy's plugin chain only. Nothing in `Discord.exe` sees a dispatch, so every on-screen part fed by them has no data on 2498: BlurNSFW, MessageLogger's rows, the media probe of `phoecord-recon` #10, and the rest of what `docs/PLUGINS.md` marks "in an in-process launch on Phoenix". Found by buslan's two runs of jinjer's media probe (`phoecord-recon` #10, 2026-12-08).
+
+**Scope:** on the proxy transport, install the gateway inflate hook (`hooks::gateway_recv`, located by `gateway_inflate`) read-only, so the loader's own engine (the UI side of the plugins that are on) is handed each dispatch the client decodes, without changing, dropping or sending anything: the network stays on the proxy, which keeps running the chain on the wire. Plugins that act on the wire must not act twice (the loader's copy only feeds the UI state). The same for 0.1.0.2208. Log lines in `docs/RUNBOOK.md`.
+
+**Done when:** on a proxy launch the loader's plugins see `MESSAGE_CREATE` and the other dispatches they want (tests on stand-ins; a `loader.log` line that says the read-only gateway hook is in), nothing is sent or changed twice, the media probe's `messages-with-media-known` rises on 0.1.0.2498 (live run, 2.5.1 if it cannot be run before), and `docs/PLUGINS.md`'s "in-process only" notes are updated where the parts now work on the proxy transport too.
+
+### 2.4.29. Taskbar pins of Phoenix start through PhoeCord (ken; ruling 2026-12-09)
+
+Desktop Phoenix gets the loader only when `phoecord launch --channel phoenix` starts it. If a user pins the running Phoenix window to the taskbar, Windows pins plain `Discord.exe`, and every start from that pin comes without the loader: the access gate's bypass (2.4.26) is lost and the new process shows Phoenix's access screen again (issue #416). Item 6 of 2.4 stays: Discord's own shortcuts are not touched and there is no IFEO.
+
+**Scope:** once the client's main window exists, the loader sets that window's AppUserModel properties (`RelaunchCommand`, `RelaunchDisplayNameResource`, `RelaunchIconResource`, then `ID`) through `SHGetPropertyStoreForWindow`, so a pin made from the running window runs `phoecord launch --channel phoenix` and shows the client's own icon (`crates/phoecord-loader/src/taskbar.rs`). Only in a client a `phoecord launch` started (`PHOECORD_LAUNCHER`). It runs on a thread of its own, polls up to 60 s for the window, and never unwinds into the client. Only pins made after the change are affected. Known gap: the properties are not cleared before the window is destroyed, because the loader does not subclass the client's window. Log lines in `docs/RUNBOOK.md`.
+
+**Done when:** the command and icon builders are tested on stand-ins, `loader.log` says `taskbar: pins of this window start through <phoecord.exe>`, and a live check on Windows confirms that a pin made from the running window starts Phoenix with the loader (2.5.1 if it cannot be run before).
+
+### 2.4.31. Full support of the latest Phoenix Stable and Canary (Nanda, ken, ctyzc, buslan; ruling 2026-12-10; done 2026-12-10, release 0.10.0, PRs #477, #480, #481, #482, #496, #498, #501)
+
+Discord now ships Phoenix on Stable (2.0.101321 on 2026-12-10), PTB and Canary (2.0.101329), all newer than Development (2.0.101081); 0.1.0.2498 expires. The goal is full support of the latest **Stable** and **Canary**; Development is dropped. On Stable, `phoecord sigs` finds 70 structural locators and misses 43, and `phoecord check` finds 1 of the 5 table targets (the allocator).
+
+**Scope:**
+1. Every locator, struct layout and hook found on Stable and Canary, structurally where a byte mask breaks between builds. Sunbird's `crates/sigs` (EUPL-1.2, works on 2.0.100825) may be taken and adapted directly. The loader picks layouts per build, so `--full` installs every hook there.
+2. The 43 misses, split by area (each in its own files under `crates/phoecord-loader/src/locators/`):
+   - **Nanda**, first: the foundation everything else waits on: http transport and responses, `http_send`, `http_poll`, the request and response layouts, the host allocator, `rust_alloc`, `rust_dealloc`, `gateway_send`, `frame_schedule`, `app_notify`, `access enforced`, `build expiry`. Then the table targets `colour_builder`, `gateway_registry`, `settings_page`, the Canary run with its differences from Stable, and media: `favorite media`, `favorite poster`, `stream quality`.
+   - **ken**: home and friends (`pending counts`, `home count`, `home badge`, `relationship counts`, `server folder grid`, `channel row`) and messages (`message context menu`, `message to_value`, `message body`, `selectable text`, `mosaic`, `composer gift`, `pane commands`, `commands`).
+   - **ctyzc**: settings (`settings label`, `settings visibility`, `settings section`, `settings sidebar rows`, `settings sidebar group`, `settings title`, `settings page changed`, `user panel`); five of them miss on one cause, `account-loading load matched 0 times`.
+   - **buslan**: profile (`profile roles`, `member row`, `avatar viewer`).
+3. The launcher (Nanda): Stable by default and Canary as an option, Phoenix installed from scratch for a user who never had it (GUI card and CLI), updates to the newest build of the chosen release, the daily build watch on Stable and Canary, Development marked unsupported.
+4. Sunbird's working plugins ported to Stable (Nanda): ViewIcons, the voice indicator (UserVoiceShow back from the archive), NoF1, NotificationVolume, ServerListIndicators, GifPaste, MessageLatency, BiggerStreamPreview, Questify.
+
+**How:** each developer checks his places without starting Discord: `phoecord sigs %LOCALAPPDATA%\DiscordPhoenix\phoecord-builds\2.0.101321\Discord.exe` (the build is downloaded by the PhoeCord app: Install → Discord build → Stable → Update to Stable, or by `phoecord phoenix-update --release stable`). A PR names the places that became `found`; PRs are merged as they open (rebase, commits kept). The 2.5.1 checks go on in parallel.
+
+**Done when:** `phoecord sigs` and `phoecord check` find every target on Stable and Canary (each remaining miss documented with why), a `--full` launch on Stable installs every hook (`loader.log`), the plugins run live on Stable (main session on the owner's PC), and the next release ships with Stable as the default. Target: the night of 2026-12-10.
+
+### 2.4.32. Surviving new Phoenix builds (ken, from Nanda; ruling 2026-12-10)
+
+Hand-over notes: [`notes-2.4.32-canary-101349.md`](notes-2.4.32-canary-101349.md).
+
+Canary 2.0.101349 finds 66 of 111 targets: the structural locators of 2.4.31 hold on Stable 2.0.101321 and Canary 2.0.101329 but drift on a newer build, and the build then opens gate-only. **Scope:** make the structural locators robust to drift: a second route for each locator, no single offsets. **Done when:** `phoecord sigs` and `phoecord check` find 111 of 111 on the newest Stable and Canary (each remaining miss documented with why).
+
+### 2.4.33. Server menu on 2.x (ken, from Nanda; ruling 2026-12-10)
+
+On 2.x PhoeCord's entries in the server right-click menu were drawn twice, with the hover offset, so 0.10.0 ships without them there. **Scope:** fix the double drawing and the offset; group PhoeCord's entries in one submenu like Notification Settings; give menu entries their own icons (issue #497). **Done when:** the server menu on Stable and Canary shows PhoeCord's entries once, in one submenu, with icons, and the live check is written in the ledger. **Start from:** branch `nanda/server-menu-copy-pass`, commit afc81b0c (a menu's anchor matched by its push's return address where known), a fix for the double-drawn entries that is not verified live.
+
 ## Stage 2.5. Checks after the release
 
 ### 2.5.1. Every check, after the release (Nanda, ken, buslan, matvee, jinjer)

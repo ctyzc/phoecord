@@ -3,9 +3,11 @@
 
 use crate::account::Account;
 use crate::config::Config;
+use crate::message_command::{MessageCommandSink, NoMessageCommands};
 use crate::modal::{ModalSink, NoModals};
+use crate::streamer_mode::{NoStreamerMode, StreamerModeSink};
 use crate::timers::Timers;
-use phoecord_core::{ChainHost, FilePart, Host, HostResponse, Modal, Val};
+use phoecord_core::{ChainHost, FilePart, Host, HostResponse, MessageCommand, Modal, Val};
 use phoecord_i18n::PluginStrings;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -52,6 +54,23 @@ pub trait Network: Send + Sync {
         upstream: Option<&str>,
     ) -> Result<HostResponse, String>;
 
+    /// [`Network::fetch_with`] plus an `Authorization: Bearer` the host adds itself. Only
+    /// [`ProxyHost`]'s grant ([`BEARER_GRANT`]) calls it. The default refuses.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_bearer(
+        &self,
+        allowed: &[String],
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        bearer: &str,
+        body: Option<&Val>,
+        upstream: Option<&str>,
+    ) -> Result<HostResponse, String> {
+        let _ = (allowed, method, url, headers, bearer, body, upstream);
+        Err("this transport cannot send a bearer token".into())
+    }
+
     /// [`Network::fetch`] with the caller's extra request headers.
     fn fetch_with(
         &self,
@@ -63,6 +82,10 @@ pub trait Network: Send + Sync {
         upstream: Option<&str>,
     ) -> Result<HostResponse, String>;
 }
+
+/// The only plugin and host a request may carry `Authorization: Bearer` to (task 2.3.17: the
+/// Spotify player's buttons call Spotify's API with the token Discord holds for the user).
+pub const BEARER_GRANT: (&str, &str) = ("spotify_controls", "api.spotify.com");
 
 /// A transport without network access: every call fails with a clear error.
 pub struct NoNetwork;
@@ -160,6 +183,8 @@ impl RateLimiter {
 pub struct KvStore {
     dir: PathBuf,
     cache: HashMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// `false` for a read-only host: [`KvStore::set`] then changes the memory copy only.
+    persist: bool,
 }
 
 impl KvStore {
@@ -167,6 +192,15 @@ impl KvStore {
         KvStore {
             dir: plugins_dir,
             cache: HashMap::new(),
+            persist: true,
+        }
+    }
+
+    /// A store that reads `kv.json` files but never writes one (see [`Shared::read_only`]).
+    pub fn memory_only(plugins_dir: PathBuf) -> KvStore {
+        KvStore {
+            persist: false,
+            ..KvStore::new(plugins_dir)
         }
     }
 
@@ -196,6 +230,9 @@ impl KvStore {
 
     pub fn set(&mut self, id: &str, key: &str, value: &Val) -> std::io::Result<()> {
         self.map(id).insert(key.to_string(), value.to_json());
+        if !self.persist {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec_pretty(self.map(id))?;
         let path = self.file(id);
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -259,9 +296,24 @@ pub struct Shared {
     /// Where `Host::open_modal` shows a modal (task 2.3.12): [`NoModals`] until a host that
     /// draws the client's UI puts its own here.
     pub modals: Arc<dyn ModalSink>,
+    /// Where `Host::message_command` sends the client's own reply and edit commands (task
+    /// 2.4.18): [`NoMessageCommands`] until a host that drives the client's UI puts its own here.
+    pub message_commands: Arc<dyn MessageCommandSink>,
+    /// Where `Host::set_streamer_mode` switches the client's streamer mode (P.73):
+    /// [`NoStreamerMode`] until a host inside the client puts its own here. The observer behind
+    /// the proxy may have one too: the switch is the client's own state, not the wire's.
+    pub streamer_mode: Arc<dyn StreamerModeSink>,
+    /// A host that only lets plugins learn (task 2.4.28): nothing is written to disk, nothing is
+    /// scheduled and no plugin is switched. Set by [`Shared::read_only`] alone.
+    read_only: bool,
 }
 
 impl Shared {
+    /// Whether this host is read-only (see [`Shared::read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Set the `--lang` value. `language` in the config and the OS language follow it.
     pub fn set_language_flag(&self, flag: Option<String>) {
         *self.lang_flag.write().unwrap() = flag;
@@ -300,6 +352,9 @@ impl Shared {
         &self,
         edit: impl FnOnce(&mut Config) -> Result<(), String>,
     ) -> Result<Config, String> {
+        if self.read_only {
+            return Err("this host is read-only".into());
+        }
         let path = &self.config_path;
         if path.as_os_str().is_empty() {
             return Err("no config file".into());
@@ -351,6 +406,23 @@ impl Shared {
         Shared::with_parts(plugins_dir, notifier, net)
     }
 
+    /// State for an observer that only lets plugins learn UI state from what the client decodes
+    /// (task 2.4.28): no network ([`NoNetwork`]), a silent notifier, and read-only.
+    /// `Host::kv_set` and `Host::append_data` succeed without touching the disk (the key/value
+    /// store keeps the value in memory), `Host::schedule` and `Host::set_plugin_enabled` fail,
+    /// and [`Shared::persist`] refuses, so the transport that owns the wire stays the only one
+    /// that writes, sends or tells the user anything.
+    pub fn read_only(plugins_dir: PathBuf) -> Shared {
+        let mut shared = Shared::with_parts(
+            plugins_dir.clone(),
+            Box::new(|_, _| {}),
+            Arc::new(NoNetwork),
+        );
+        shared.kv = Mutex::new(KvStore::memory_only(plugins_dir));
+        shared.read_only = true;
+        shared
+    }
+
     fn with_parts(plugins_dir: PathBuf, notifier: Notifier, net: Arc<dyn Network>) -> Shared {
         Shared {
             account: Mutex::new(Account::default()),
@@ -371,6 +443,9 @@ impl Shared {
             lang_flag: RwLock::new(None),
             os_lang: OnceLock::new(),
             modals: Arc::new(NoModals),
+            message_commands: Arc::new(NoMessageCommands),
+            streamer_mode: Arc::new(NoStreamerMode),
+            read_only: false,
         }
     }
 }
@@ -388,6 +463,9 @@ pub struct ProxyHost<'a> {
     pub locals: Vec<Val>,
     /// Query string of the REST call being handled ([`Host::request_query`]).
     query: Option<String>,
+    /// The account of the connection the event arrived on (a gateway session, a REST token),
+    /// when the transport knows it; `Host::self_id` answers it before the newest READY's account.
+    session: Option<u64>,
 }
 
 impl<'a> ProxyHost<'a> {
@@ -400,7 +478,14 @@ impl<'a> ProxyHost<'a> {
             sends: Vec::new(),
             locals: Vec::new(),
             query: None,
+            session: None,
         }
+    }
+
+    /// The same host for an event of the connection that belongs to this account.
+    pub fn with_session(mut self, account: Option<u64>) -> ProxyHost<'a> {
+        self.session = account;
+        self
     }
 
     /// The same host for one REST call with this query string (no leading `?`).
@@ -482,11 +567,25 @@ impl Host for ProxyHost<'_> {
     }
 
     fn self_id(&self) -> Option<u64> {
-        self.shared.account.lock().unwrap().user_id
+        self.session
+            .or_else(|| self.shared.account.lock().unwrap().user_id)
+    }
+
+    fn self_ids(&self) -> Vec<u64> {
+        let account = self.shared.account.lock().unwrap();
+        let mut ids: Vec<u64> = account.known_ids.iter().copied().collect();
+        ids.extend(account.user_id.into_iter().chain(self.session));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     fn request_query(&self) -> Option<String> {
         self.query.clone()
+    }
+
+    fn phoenix_message(&self, channel_id: u64, message_id: u64) -> Option<Val> {
+        crate::phoenix_store::message(channel_id, message_id).map(Val::from_json)
     }
 
     fn open_modal(&mut self, modal: Modal) -> Result<(), String> {
@@ -496,6 +595,16 @@ impl Host for ProxyHost<'_> {
 
     fn close_modal(&mut self, id: &str) {
         self.shared.modals.close(&self.plugin, id);
+    }
+
+    fn message_command(&mut self, command: MessageCommand, message_id: u64) -> Result<(), String> {
+        self.shared
+            .message_commands
+            .run(&self.plugin, command, message_id)
+    }
+
+    fn set_streamer_mode(&mut self, on: bool) -> Result<(), String> {
+        self.shared.streamer_mode.set(&self.plugin, on)
     }
 
     fn notify(&mut self, title: &str, body: &str) {
@@ -531,6 +640,9 @@ impl Host for ProxyHost<'_> {
     }
 
     fn schedule(&mut self, after_ms: u64, tag: &str) -> Result<(), String> {
+        if self.shared.read_only {
+            return Err("this host is read-only: nothing can be scheduled".into());
+        }
         self.shared
             .timers
             .schedule(&self.plugin, after_ms, tag, Instant::now())
@@ -545,7 +657,25 @@ impl Host for ProxyHost<'_> {
     }
 
     fn set_plugin_enabled(&mut self, id: &str, on: bool) -> Result<(), String> {
+        if self.shared.read_only {
+            return Err("this host is read-only: no plugin can be switched".into());
+        }
         self.shared.persist_enabled(id, on)
+    }
+
+    fn set_setting(&mut self, key: &str, value: Val) -> Result<(), String> {
+        if self.shared.read_only {
+            return Err("this host is read-only: no setting can be written".into());
+        }
+        let value = crate::config::toml_of(&value)
+            .ok_or_else(|| format!("{key}: not a value a setting can hold"))?;
+        let plugin = self.plugin.clone();
+        self.shared
+            .persist(|cfg| {
+                cfg.set_plugin_setting(&plugin, key, value)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .map(drop)
     }
 
     fn guild_emojis(&self, guild_id: u64) -> Vec<u64> {
@@ -573,6 +703,9 @@ impl Host for ProxyHost<'_> {
         use std::io::Write;
         if self.plugin.is_empty() || file.is_empty() || file.contains(['/', '\\']) || file == ".." {
             return Err(format!("invalid data file name {file:?}"));
+        }
+        if self.shared.read_only {
+            return Ok(());
         }
         let path = self.shared.plugins_dir.join(&self.plugin).join(file);
         let write = || -> std::io::Result<()> {
@@ -627,6 +760,37 @@ impl Host for ProxyHost<'_> {
         headers: &[(&str, &str)],
         body: Option<&Val>,
     ) -> Result<HostResponse, String> {
+        // The one credential a plugin may send: a bearer token for Spotify's API, from the
+        // Spotify player plugin only. Everything else with an `Authorization` falls through to
+        // the refusal in `net_rules::fetch_headers`.
+        let (grant_plugin, grant_host) = BEARER_GRANT;
+        let is_auth = |n: &str| n.trim().eq_ignore_ascii_case("authorization");
+        if self.plugin == grant_plugin
+            && headers.iter().any(|(n, _)| is_auth(n))
+            && crate::net_rules::parse_fetch_url(url)
+                .is_ok_and(|u| u.host.eq_ignore_ascii_case(grant_host))
+        {
+            let mut bearers = headers.iter().filter(|(n, _)| is_auth(n));
+            let token = bearers
+                .next()
+                .and_then(|(_, v)| v.strip_prefix("Bearer "))
+                .filter(|_| bearers.next().is_none())
+                .ok_or("only one `Authorization: Bearer <token>` header is allowed")?;
+            let rest: Vec<(&str, &str)> = headers
+                .iter()
+                .copied()
+                .filter(|(n, _)| !is_auth(n))
+                .collect();
+            return self.shared.net.fetch_bearer(
+                &self.fetch_hosts,
+                method,
+                url,
+                &rest,
+                token,
+                body,
+                self.upstream(),
+            );
+        }
         self.shared.net.fetch_with(
             &self.fetch_hosts,
             method,
@@ -690,6 +854,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_plugin_writes_its_own_setting_and_nothing_else() {
+        let dir = temp("set-setting");
+        let mut shared = Shared::new(dir.join("plugins"));
+        shared.config_path = dir.join("config.toml");
+        let cfg = Config::default();
+        let mut h = ProxyHost::new(&shared, &cfg);
+        h.begin_plugin("permissions_viewer");
+        h.set_setting("permissionsSortOrder", Val::Int(1)).unwrap();
+        let saved = Config::load(&shared.config_path).unwrap();
+        assert_eq!(
+            saved.plugins["permissions_viewer"].get("permissionsSortOrder"),
+            Some(&toml::Value::Integer(1))
+        );
+        // Only its own table: the others are as they were.
+        let mut others = saved.plugins.clone();
+        others.remove("permissions_viewer");
+        let mut defaults = Config::default().plugins;
+        defaults.remove("permissions_viewer");
+        assert_eq!(others, defaults);
+        // Not a setting, or not a setting's shape: refused, the file stays.
+        assert!(h.set_setting("enabled", Val::Bool(false)).is_err());
+        assert!(h.set_setting("bad key", Val::Int(1)).is_err());
+        assert!(h.set_setting("x", Val::Null).is_err());
+        let again = Config::load(&shared.config_path).unwrap();
+        assert_eq!(again.plugins, saved.plugins);
+        // A read-only host (the loader's observer) writes nothing.
+        let observer = Shared::read_only(dir.join("plugins"));
+        let mut h = ProxyHost::new(&observer, &cfg);
+        h.begin_plugin("permissions_viewer");
+        assert!(h.set_setting("permissionsSortOrder", Val::Int(0)).is_err());
     }
 
     #[test]
@@ -761,6 +958,37 @@ fetch_hosts = [\"LB.example.org \", \"*.evil.com\",              \"https://x.org
         assert_eq!(h2.kv_get("n"), Some(Val::Int(7)));
         assert!(dir.join("a").join("kv.json").exists());
         assert!(!dir.join("a").join("kv.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_read_only_host_writes_nothing_and_schedules_nothing() {
+        let dir = temp("read-only");
+        let cfg_path = dir.join("config.toml");
+        let mut shared = Shared::read_only(dir.join("plugins"));
+        shared.config_path = cfg_path.clone();
+        assert!(shared.is_read_only());
+        let cfg = Config::default();
+        let mut h = ProxyHost::new(&shared, &cfg);
+        h.begin_plugin("p");
+        // The value is remembered for the session, so a plugin still reads back what it set.
+        h.kv_set("n", Val::Int(7));
+        assert_eq!(h.kv_get("n"), Some(Val::Int(7)));
+        h.append_data("log.jsonl", "{\"a\":1}").unwrap();
+        assert!(
+            h.append_data("../x", "l").is_err(),
+            "names are still checked"
+        );
+        assert!(h.schedule(10, "tag").is_err());
+        assert!(h.set_plugin_enabled("message_logger", true).is_err());
+        assert!(shared.persist_enabled("message_logger", true).is_err());
+        // Silent: no toast.
+        h.notify("title", "body");
+        assert!(h.rest("GET", "/users/@me", None).is_err());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "nothing was written under the data dir"
+        );
+        assert!(!cfg_path.exists());
     }
 
     #[test]
@@ -843,6 +1071,114 @@ fetch_hosts = [\"LB.example.org \", \"*.evil.com\",              \"https://x.org
         assert!(!r.allow("a", t));
         assert!(r.allow("b", t), "keys are independent");
         assert!(r.allow("a", t + Duration::from_secs(61)));
+    }
+
+    /// A network that records what reached it.
+    #[derive(Default)]
+    struct Spy(std::sync::Mutex<Vec<String>>);
+
+    impl Network for Spy {
+        fn signed_in(&self) -> bool {
+            true
+        }
+        fn rest(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Val>,
+            _: Option<&str>,
+        ) -> Result<HostResponse, String> {
+            Err("no".into())
+        }
+        fn rest_files(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Val>,
+            _: &[FilePart],
+            _: Option<&str>,
+        ) -> Result<HostResponse, String> {
+            Err("no".into())
+        }
+        fn fetch(
+            &self,
+            _: &[String],
+            _: &str,
+            _: &str,
+            _: Option<&Val>,
+            _: Option<&str>,
+        ) -> Result<HostResponse, String> {
+            Err("no".into())
+        }
+        fn fetch_with(
+            &self,
+            _: &[String],
+            _: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            _: Option<&Val>,
+            _: Option<&str>,
+        ) -> Result<HostResponse, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("plain {url} {}", headers.len()));
+            Ok(HostResponse::new(200))
+        }
+        fn fetch_bearer(
+            &self,
+            _: &[String],
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            bearer: &str,
+            _: Option<&Val>,
+            _: Option<&str>,
+        ) -> Result<HostResponse, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("bearer {method} {url} {bearer} {}", headers.len()));
+            Ok(HostResponse::new(200))
+        }
+    }
+
+    fn fetch_as(
+        plugin: &str,
+        url: &str,
+        auth: &str,
+    ) -> (Result<HostResponse, String>, Vec<String>) {
+        let spy = Arc::new(Spy::default());
+        let shared = Shared::with_network(temp("bearer"), spy.clone());
+        let cfg = Config::default();
+        let mut h = ProxyHost::new(&shared, &cfg);
+        h.begin_plugin(plugin);
+        h.set_fetch_hosts(&["api.spotify.com".into(), "example.org".into()]);
+        let got = h.fetch_with(
+            "GET",
+            url,
+            &[("Authorization", auth), ("Accept", "x")],
+            None,
+        );
+        let seen = spy.0.lock().unwrap().clone();
+        (got, seen)
+    }
+
+    #[test]
+    fn only_the_spotify_player_may_send_a_bearer_and_only_to_spotifys_api() {
+        let url = "https://api.spotify.com/v1/me/player";
+        let (got, seen) = fetch_as("spotify_controls", url, "Bearer abc.def-1_2");
+        assert!(got.is_ok());
+        assert_eq!(seen, [format!("bearer GET {url} abc.def-1_2 1")]);
+        // Another plugin: its Authorization reaches the plain path, which refuses it.
+        let (_, seen) = fetch_as("other", url, "Bearer abc");
+        assert_eq!(seen, [format!("plain {url} 2")]);
+        // Another host, even for the Spotify plugin.
+        let (_, seen) = fetch_as("spotify_controls", "https://example.org/x", "Bearer abc");
+        assert_eq!(seen, ["plain https://example.org/x 2"]);
+        // Not a bearer, or two of them.
+        let (got, seen) = fetch_as("spotify_controls", url, "Basic abc");
+        assert!(got.is_err() && seen.is_empty());
     }
 
     #[test]
@@ -959,6 +1295,31 @@ fetch_hosts = [\"LB.example.org \", \"*.evil.com\",              \"https://x.org
         assert_eq!(h.setting("missing"), None);
         h.begin_plugin("unknown_plugin");
         assert_eq!(h.setting("emoji_size"), None);
+    }
+
+    #[test]
+    fn two_accounts_each_connection_reads_its_own_self_id() {
+        let shared = Shared::new(temp("two-accounts"));
+        let cfg = Config::default();
+        for id in ["1", "2"] {
+            shared.account.lock().unwrap().track(
+                "READY",
+                &Val::from_json(
+                    serde_json::from_str(&format!(r#"{{"user":{{"id":"{id}"}}}}"#)).unwrap(),
+                ),
+            );
+        }
+        // The newest READY (account 2) is only the fallback for an unknown connection.
+        let unknown = ProxyHost::new(&shared, &cfg);
+        assert_eq!(unknown.self_id(), Some(2));
+        let first = ProxyHost::new(&shared, &cfg).with_session(Some(1));
+        assert_eq!(first.self_id(), Some(1));
+        let second = ProxyHost::new(&shared, &cfg).with_session(Some(2));
+        assert_eq!(second.self_id(), Some(2));
+        // Every host knows both accounts.
+        for h in [&unknown, &first, &second] {
+            assert_eq!(h.self_ids(), vec![1, 2]);
+        }
     }
 
     #[test]

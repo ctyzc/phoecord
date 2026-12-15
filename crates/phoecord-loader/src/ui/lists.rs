@@ -1,66 +1,103 @@
-//! The channel and server lists (task 2.3.19), as plain data: the order the list plugins give the
-//! rail (the server list) and the DM list, and the mark a DM row gets. `hooks::lists` hands the
-//! client these orders at the two places it reads them (found live on 0.1.0.2208, private recon
+//! The DM list (task 2.3.19), as plain data: the order PinDMs gives it, and the mark a DM row
+//! gets. `hooks::lists` hands the client this order at the place it reads it (found live on 0.1.0.2208, private recon
 //! note `re-2-3-19-list-ids-2026-12-05.md`):
 //!
-//! * the rail: the rail's sync copies the shared rail items (`to_vec`, 0x48-byte items) before
-//!   it builds its rows from them. The hook gives that copy a reordered byte copy of the items
-//!   ([`rail_order`]); the client then clones each item as usual (an `Arc` bump for a server, a
-//!   copy for a folder), so nothing it owns is written. An item whose first word is all ones is a
-//!   server (an `Arc` follows); any other is a folder, inline;
-//! * the DM list: one function returns the DM channel ids the list shows, in order; every row
+//! The DM list: one function returns the DM channel ids the list shows, in order; every row
 //!   reads its id from it by index. The hook returns a reordered copy ([`dm_order`]).
 //!
-//! What can be done there: reorder, in both lists. Adding is not: a DM row for a channel the
-//! client dropped (a closed DM) is drawn empty and opens nothing, and a second rail entry for a
-//! server flickers and opens nothing (live runs 9 and 12). Decorations: a pin after the name of a
-//! pinned DM ([`dm_mark`]); the DM row holds its channel id at [`DM_ROW_CHANNEL`].
+//! What can be done there: reorder. Adding is not: a DM row for a channel the
+//! client dropped (a closed DM) is drawn empty and opens nothing (live runs 9 and 12). Decorations: a pin after the name of a
+//! pinned DM ([`dm_mark`]), or with PinDMs' categories drawn, each category's header above its
+//! first DM ([`dm_header`]) and the DMs of a collapsed one left out; the DM row's state holds its
+//! channel id ([`DM_ROW_STATE`]). Since a row cannot be added, a header is part of its first DM's
+//! row, and it sits under the client's own "Direct Messages" header, not above it as Vencord's.
 //!
-//! A plugin counts when it was on at start ([`On`]); PinDMs' pins are read live.
+//! The plugin counts when it was on at start ([`On`]); PinDMs' pins are read live.
 
-/// The size of one rail item, as the clone is passed it.
-pub const RAIL_ITEM: usize = 0x48;
-/// The most rail items or DMs reordered; a longer list is left as it is.
+use crate::ui::kit::{Node, Press, Size, Surface, Tone};
+use phoecord_plugins::pin_dms::Header;
+
+/// The most DMs reordered; a longer list is left as it is.
 pub const MAX_ENTRIES: usize = 4096;
-/// In a `DmRowView`: the row's DM channel id (live runs 9 and 12: every value read there is one
-/// of the list's ids, but for the ids the probe itself added).
+/// Where 0.1.0.2208's `DmRowView` holds its channel id (live runs 9 and 12). Only UserVoiceShow's
+/// icon (archived) still reads it.
 pub const DM_ROW_CHANNEL: usize = 0x60;
+/// How much of a `DmRowView` is searched for a pinned channel id. Where the id sits differs
+/// between builds (`+0x60` on 0.1.0.2208, not read there by 0.1.0.2498's render), and a channel
+/// id is no other value a row holds. 0.1.0.2498's render reads the row up to here.
+pub const DM_ROW_STATE: usize = 0x1b0;
 
 /// Which list plugins were on at start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct On {
     pub pin_dms: bool,
-    pub better_folders: bool,
 }
 
-/// What one rail item is: a server (first word all ones) or a folder.
-pub fn rail_entry(item: &[u8]) -> phoecord_plugins::better_folders::Entry {
-    use phoecord_plugins::better_folders::Entry;
-    if item.len() >= 8 && item[..8] == [0xff; 8] {
-        Entry::Server
+/// What a click on a category's header does, as its key less the headers' base: the category's
+/// index times [`HEADER_KEYS`], plus one of these.
+pub const KEY_TOGGLE: usize = 0;
+/// Opens the category's dialog.
+pub const KEY_EDIT: usize = 1;
+/// How many keys each header takes.
+pub const HEADER_KEYS: usize = 2;
+
+/// The header of the category at `index`, Vencord's section header: its name in its colour with
+/// the chevron (a click collapses or opens it), then an edit mark (a click opens the category's
+/// dialog, Vencord's "Edit Category").
+pub fn dm_header(index: usize, header: &Header) -> Node {
+    header_node(index, header, &header.name).fill()
+}
+
+/// The longest category name the chip over a DM row shows, in characters.
+pub const CHIP_NAME: usize = 14;
+
+/// The same header as a small chip drawn over the right of the category's first DM row: a DM
+/// row has a fixed height, so a line above it would push the row's content onto the next row.
+pub fn dm_chip(index: usize, header: &Header) -> Node {
+    let name: String = if header.name.chars().count() > CHIP_NAME {
+        let cut: String = header.name.chars().take(CHIP_NAME - 1).collect();
+        format!("{cut}\u{2026}")
     } else {
-        Entry::Folder
-    }
+        header.name.clone()
+    };
+    header_node(index, header, &name)
 }
 
-/// The rail items `items` (whole [`RAIL_ITEM`]-byte items) in BetterFolders' order, as a byte
-/// copy; `None` when it is off, the bytes are not whole items, or nothing moves.
-pub fn rail_order(items: &[u8], on: On) -> Option<Vec<u8>> {
-    if !on.better_folders || items.is_empty() || !items.len().is_multiple_of(RAIL_ITEM) {
-        return None;
-    }
-    if items.len() / RAIL_ITEM > MAX_ENTRIES {
-        return None;
-    }
-    let chunks: Vec<&[u8]> = items
-        .as_chunks::<RAIL_ITEM>()
-        .0
-        .iter()
-        .map(|c| &c[..])
-        .collect();
-    let entries: Vec<_> = chunks.iter().map(|c| rail_entry(c)).collect();
-    let order = phoecord_plugins::better_folders::order(&entries)?;
-    Some(order.iter().flat_map(|&i| chunks[i]).copied().collect())
+fn header_node(index: usize, header: &Header, name: &str) -> Node {
+    let chevron = if header.collapsed {
+        "\u{25b8}"
+    } else {
+        "\u{25be}"
+    };
+    let toggle = Press {
+        id: format!("phoecord-dm-head-{index}"),
+        key: index * HEADER_KEYS + KEY_TOGGLE,
+    };
+    let edit = Press {
+        id: format!("phoecord-dm-head-{index}-edit"),
+        key: index * HEADER_KEYS + KEY_EDIT,
+    };
+    Node::row(
+        6.0,
+        vec![
+            Node::stack(
+                crate::ui::kit::Axis::Row,
+                4.0,
+                vec![
+                    Node::text(name, Tone::Rgb(header.color), Size::Caption),
+                    Node::text(chevron, Tone::Muted, Size::Caption),
+                ],
+            )
+            .press(toggle),
+            Node::text("\u{270e}", Tone::Muted, Size::Caption).press(edit),
+        ],
+    )
+    .surface(Surface::Inset)
+}
+
+/// The category index and action of a header click's key (less the headers' base).
+pub fn header_click(key: usize) -> (usize, usize) {
+    (key / HEADER_KEYS, key % HEADER_KEYS)
 }
 
 /// The DM list's ids in PinDMs' order; `None` when it is off or nothing moves.
@@ -103,15 +140,20 @@ impl DmCache {
         if !same {
             self.input = ids.to_vec();
             self.version = version;
-            match reorder(ids) {
-                Some(new) => {
-                    self.out.push(new.into_boxed_slice());
-                    if self.out.len() > KEEP {
-                        self.out.remove(0);
-                    }
-                }
-                // Nothing to change: no copy is current, the old ones stay alive.
+            // The client indexes the slice with its own row count, so a copy of another length
+            // is never handed out.
+            let new = reorder(ids);
+            debug_assert!(new.as_ref().is_none_or(|n| n.len() == ids.len()));
+            match new.filter(|n| n.len() == ids.len()) {
+                Some(new) => self.out.push(new.into_boxed_slice()),
+                // Nothing to change: no copy is current (an empty one marks that, once), the old
+                // ones stay alive.
+                None if self.out.last().is_some_and(|b| b.is_empty()) => {}
                 None => self.out.push(Box::default()),
+            }
+            // Trimmed after every push, so the list stays bounded whatever the changes are.
+            if self.out.len() > KEEP {
+                self.out.drain(..self.out.len() - KEEP);
             }
         }
         self.out.last().filter(|b| !b.is_empty()).map(|b| &b[..])
@@ -122,38 +164,83 @@ impl DmCache {
 mod tests {
     use super::*;
 
-    const BOTH: On = On {
-        pin_dms: true,
-        better_folders: true,
-    };
+    const BOTH: On = On { pin_dms: true };
 
-    fn server(n: u8) -> Vec<u8> {
-        let mut item = vec![0xff; 8];
-        item.extend(std::iter::repeat_n(n, RAIL_ITEM - 8));
-        item
-    }
-
-    fn folder(n: u8) -> Vec<u8> {
-        let mut item = vec![n; RAIL_ITEM];
-        item[0] = 0x10;
-        item
+    #[test]
+    fn unpinning_with_an_empty_cache_or_list_hands_back_the_clients_own() {
+        let mut cache = DmCache::default();
+        assert_eq!(cache.answer(&[], 1, |ids| dm_order(ids, &[], BOTH)), None);
+        assert_eq!(
+            cache.answer(&[1, 2], 2, |ids| dm_order(ids, &[], BOTH)),
+            None
+        );
+        let mut fresh = DmCache::default();
+        assert_eq!(fresh.answer(&[], 0, |ids| dm_order(ids, &[], BOTH)), None);
     }
 
     #[test]
-    fn the_rail_shows_folders_first_and_moves_whole_items() {
-        let items: Vec<u8> = [server(1), folder(2), server(3), folder(4)].concat();
-        let out = rail_order(&items, BOTH).unwrap();
-        assert_eq!(out, [folder(2), folder(4), server(1), server(3)].concat());
-        assert_eq!(out.len(), items.len());
+    fn unpinning_hands_back_the_clients_list_and_keeps_the_old_copy_alive() {
+        let ids = [1, 2, 3];
+        let mut cache = DmCache::default();
+        let pinned = [3];
+        let old = cache
+            .answer(&ids, 1, |ids| dm_order(ids, &pinned, BOTH))
+            .unwrap()
+            .as_ptr();
+        assert_eq!(cache.answer(&ids, 2, |ids| dm_order(ids, &[], BOTH)), None);
+        assert!(
+            cache.out.iter().any(|b| b.as_ptr() == old),
+            "a caller may still be reading it"
+        );
+        let again = cache.answer(&ids, 3, |ids| dm_order(ids, &pinned, BOTH));
+        assert_eq!(again, Some(&[3, 1, 2][..]));
     }
 
     #[test]
-    fn the_rail_is_left_alone_when_off_odd_sized_or_already_in_order() {
-        let items: Vec<u8> = [server(1), folder(2)].concat();
-        assert_eq!(rail_order(&items, On::default()), None);
-        assert_eq!(rail_order(&items[..RAIL_ITEM + 1], BOTH), None);
-        assert_eq!(rail_order(&[folder(2), server(1)].concat(), BOTH), None);
-        assert_eq!(rail_order(&[], BOTH), None);
+    fn a_category_header_names_it_in_its_colour_with_two_clicks() {
+        let header = Header {
+            name: "Work".into(),
+            color: 0x5865F2,
+            collapsed: false,
+        };
+        let node = dm_header(3, &header);
+        assert_eq!(node.texts(), ["Work", "\u{25be}", "\u{270e}"]);
+        let keys: Vec<usize> = node.presses().iter().map(|p| p.key).collect();
+        assert_eq!(
+            keys,
+            [3 * HEADER_KEYS + KEY_TOGGLE, 3 * HEADER_KEYS + KEY_EDIT]
+        );
+        assert_eq!(header_click(keys[0]), (3, KEY_TOGGLE));
+        assert_eq!(header_click(keys[1]), (3, KEY_EDIT));
+        let ids: Vec<&str> = node.presses().iter().map(|p| p.id.as_str()).collect();
+        assert_ne!(ids[0], ids[1], "every clickable box has an id of its own");
+        let closed = dm_header(
+            0,
+            &Header {
+                collapsed: true,
+                ..header
+            },
+        );
+        assert_eq!(closed.texts()[1], "\u{25b8}");
+    }
+
+    #[test]
+    fn the_chip_has_the_headers_clicks_and_a_short_name() {
+        let header = Header {
+            name: "A very long category name".into(),
+            color: 0x5865F2,
+            collapsed: false,
+        };
+        let chip = dm_chip(1, &header);
+        assert_eq!(chip.texts()[0].chars().count(), CHIP_NAME);
+        assert!(chip.texts()[0].ends_with('\u{2026}'));
+        let keys: Vec<usize> = chip.presses().iter().map(|p| p.key).collect();
+        let full: Vec<usize> = dm_header(1, &header)
+            .presses()
+            .iter()
+            .map(|p| p.key)
+            .collect();
+        assert_eq!(keys, full);
     }
 
     #[test]
@@ -183,7 +270,6 @@ mod tests {
         assert_eq!(ask(&mut cache, &[1, 2, 3], 1), Some(vec![2, 1, 3]));
         assert_eq!(ask(&mut cache, &[2, 3], 1), None, "nothing to move");
         assert_eq!(ask(&mut cache, &[2, 3], 2), None);
-        drop(ask);
         assert_eq!(calls, 4);
     }
 
@@ -198,6 +284,23 @@ mod tests {
             cache.answer(&[1, 2], v, |_| Some(vec![2, 1]));
         }
         assert!(cache.out.iter().any(|b| b.as_ptr() == first));
+        assert!(cache.out.len() <= KEEP);
+    }
+
+    #[test]
+    fn the_dm_cache_stays_bounded_when_nothing_is_to_move() {
+        // PinDMs on, no pin out of place: every list or pin change answers `None`.
+        let mut cache = DmCache::default();
+        for v in 0..100 {
+            assert_eq!(cache.answer(&[1, 2, v], v, |_| None), None);
+        }
+        assert!(cache.out.len() <= 1, "one empty marker, not one per change");
+        for v in 100..200 {
+            let moved = v % 2 == 0;
+            cache.answer(&[1, 2, v], v, |ids| {
+                moved.then(|| ids.iter().rev().copied().collect())
+            });
+        }
         assert!(cache.out.len() <= KEEP);
     }
 }

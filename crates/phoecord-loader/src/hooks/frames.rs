@@ -21,10 +21,16 @@
 //! A render's last argument is its `&mut Context<T>`: the app at [`CX_APP`] and the entity's id,
 //! two `u32` halves, at [`CX_ENTITY`] (read from the client's own inlined `cx.notify()`s).
 //!
+//! [`Frames::request_in`] (2.3.16, the call timer) asks for the view to be rendered again only
+//! at a given time: its box has a vtable ([`DELAY_VTABLE`]) whose callback lets the frames pass,
+//! putting itself on the list again until the time has come (the box's `u32` holds it), and only
+//! then notifies. Each frame in between costs one small callback and no render.
+//!
 //! **Not run on Phoenix** (2.5.1).
 
 use crate::hooks::abi::Memory;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 // In a `Window`: the next-frame callbacks, an `Rc<RefCell<Vec<Box<dyn FnOnce(&mut Window, &mut
 // App)>>>>`, at an offset that moves between builds (`0x3070` on 0.1.0.2208, `0x3558` on
@@ -68,9 +74,34 @@ static VTABLE: VTable = VTable {
 };
 
 static NOTIFY: std::sync::OnceLock<Notify> = std::sync::OnceLock::new();
+/// The client's `frame_schedule`, for a callback that has to wait one more frame.
+#[cfg_attr(not(native_hooks), allow(dead_code))]
+static SCHEDULE: std::sync::OnceLock<Frames> = std::sync::OnceLock::new();
+
+/// The same box with [`on_delayed`] as its `call_once` (2.3.16): waits for a time, a frame at a
+/// time, and then notifies.
+#[cfg(native_hooks)]
+static DELAY_VTABLE: VTable = VTable {
+    drop_in_place: AtomicUsize::new(0),
+    size: CLOSURE_SIZE,
+    align: 8,
+    call_once: on_delayed,
+};
+
+/// Milliseconds since the first call, wrapping every 49 days: what [`Frames::request_in`] counts
+/// its delay in. Compare two with [`has_come`].
+pub fn now_ms() -> u32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
+/// Whether `deadline` (a [`now_ms`] value) is `now` or has passed, across the wrap.
+pub fn has_come(now: u32, deadline: u32) -> bool {
+    now.wrapping_sub(deadline) as i32 >= 0
+}
 
 /// The same box with [`on_poll`] as its `call_once` (2.4.10): a frame-by-frame poll.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 static POLL_VTABLE: VTable = VTable {
     drop_in_place: AtomicUsize::new(0),
     size: CLOSURE_SIZE,
@@ -78,8 +109,204 @@ static POLL_VTABLE: VTable = VTable {
     call_once: on_poll,
 };
 
+/// The same box with [`on_tick`] as its `call_once` (P.80): a chain that goes on for as long as
+/// the window runs frame callbacks.
+#[cfg(native_hooks)]
+static TICK_VTABLE: VTable = VTable {
+    drop_in_place: AtomicUsize::new(0),
+    size: CLOSURE_SIZE,
+    align: 8,
+    call_once: on_tick,
+};
+
+/// What [`start_ticker`]'s chain runs, and how often.
+#[cfg_attr(not(native_hooks), allow(dead_code))]
+struct Ticker {
+    frames: Frames,
+    every: Duration,
+    /// Told the client's `&mut App` outside a draw.
+    run: fn(usize),
+}
+
+static TICKER: std::sync::OnceLock<Ticker> = std::sync::OnceLock::new();
+
+/// Puts the ticker's box on `window`'s list, due at `due` ([`now_ms`]).
+///
+/// # Safety
+/// As [`Frames::push`].
+#[cfg(native_hooks)]
+unsafe fn push_tick(ticker: &Ticker, window: usize, due: u32) -> bool {
+    // SAFETY: the caller's contract.
+    let pushed = unsafe {
+        ticker
+            .frames
+            .push(&crate::hooks::ProcessMemory, window, 0, &TICK_VTABLE)
+    };
+    if let Ok(data) = pushed {
+        // SAFETY: the box the client has just made: 16 bytes, the word then our `u32`.
+        unsafe { ((data + 8) as *mut u32).write(due) };
+    }
+    pushed.is_ok()
+}
+
+/// The ticker's callback: runs [`Ticker::run`] once the box's time has come, and goes on the
+/// list again either way.
+#[cfg(native_hooks)]
+unsafe extern "C-unwind" fn on_tick(data: usize, window: usize, app: usize) {
+    // SAFETY: as `on_next_frame`: the box `push_tick` gave the client, a `u32` of ours after its
+    // first word.
+    let mut due = unsafe { ((data + 8) as *const u32).read() };
+    let Some(ticker) = TICKER.get() else { return };
+    if has_come(now_ms(), due) {
+        (ticker.run)(app);
+        due = now_ms().wrapping_add(ticker.every.as_millis() as u32);
+    }
+    // SAFETY: the client's UI thread, after its draw, with its own window; the list is checked
+    // for a borrow before the push.
+    unsafe { push_tick(ticker, window, due) };
+}
+
+/// Sets what [`start_ticker`] runs. The first one set stays.
+pub fn set_ticker(frames: Frames, every: Duration, run: fn(usize)) {
+    let _ = TICKER.set(Ticker { frames, every, run });
+}
+
+/// Starts a chain on `window`'s frames that runs [`set_ticker`]'s function. The chain ends when
+/// the window goes or a push is refused, so whoever needs it starts it again once it stops being
+/// run. `false` when no ticker is set or nothing was pushed.
+///
+/// # Safety
+/// On the client's UI thread with its own window.
+pub unsafe fn start_ticker(window: usize) -> bool {
+    let Some(ticker) = TICKER.get() else {
+        return false;
+    };
+    // The process memory reader exists on Windows x64 only, where the client runs.
+    #[cfg(native_hooks)]
+    {
+        // SAFETY: the caller's contract.
+        unsafe { push_tick(ticker, window, now_ms()) }
+    }
+    #[cfg(not(native_hooks))]
+    {
+        let _ = (ticker, window);
+        false
+    }
+}
+
+/// The same box with [`on_watch`] as its `call_once` (2.3.21 on 2.0.x): the overlay's look at
+/// each frame.
+#[cfg(native_hooks)]
+static WATCH_VTABLE: VTable = VTable {
+    drop_in_place: AtomicUsize::new(0),
+    size: CLOSURE_SIZE,
+    align: 8,
+    call_once: on_watch,
+};
+
+/// What [`start_watch`]'s chain runs after each frame.
+#[cfg_attr(not(native_hooks), allow(dead_code))]
+struct Watch {
+    frames: Frames,
+    /// Told the client's `&mut App` outside a draw.
+    run: fn(usize),
+}
+
+static WATCH: std::sync::OnceLock<Watch> = std::sync::OnceLock::new();
+/// The one chain that goes on: each box holds the number of its chain, and a box of an older
+/// chain ends it at its next call, so a chain started again never runs twice per frame.
+static WATCH_CHAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the chain last ran ([`now_ms`], never 0); 0 before it ever ran.
+static WATCH_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A chain not run for this long has ended (the window went, or a push was refused).
+pub const WATCH_STALE_MS: u32 = 1000;
+
+/// A task of the watch chain: told the client's `&mut App` and `&mut Window` after a frame.
+type Task = Box<dyn Fn(usize, usize) + Send + Sync>;
+
+static TASKS: std::sync::Mutex<Vec<Task>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds a task the watch chain runs after every frame, on the client's UI thread, outside a draw
+/// (no entity is being updated): where PhoeCord calls client code that updates entities. It runs
+/// only while a chain runs ([`watching`]).
+pub fn add_task(task: impl Fn(usize, usize) + Send + Sync + 'static) {
+    if let Ok(mut tasks) = TASKS.lock() {
+        tasks.push(Box::new(task));
+    }
+}
+
+/// Sets what [`start_watch`] runs. The first one set stays.
+pub fn set_watch(frames: Frames, run: fn(usize)) {
+    let _ = WATCH.set(Watch { frames, run });
+}
+
+/// Whether the watch chain ran within [`WATCH_STALE_MS`] of `now` ([`now_ms`]).
+pub fn watching(now: u32) -> bool {
+    let seen = WATCH_SEEN.load(Ordering::Acquire);
+    seen != 0 && !has_come(now, seen.wrapping_add(WATCH_STALE_MS))
+}
+
+/// Starts a chain on `window`'s frames that runs [`set_watch`]'s function after every frame,
+/// whether or not anything is drawn: how something a thread of PhoeCord's changes reaches the
+/// screen without input (the overlay's toasts on 2.0.x, whose root view renders only when it is
+/// notified). An older chain ends at its next call. `false` when no watch is set or nothing was
+/// pushed.
+///
+/// # Safety
+/// On the client's UI thread with its own window.
+pub unsafe fn start_watch(window: usize) -> bool {
+    let Some(watch) = WATCH.get() else {
+        return false;
+    };
+    let chain = WATCH_CHAIN.fetch_add(1, Ordering::AcqRel) + 1;
+    // The process memory reader exists on Windows x64 only, where the client runs.
+    #[cfg(native_hooks)]
+    {
+        // SAFETY: the caller's contract.
+        unsafe {
+            watch
+                .frames
+                .push(&crate::hooks::ProcessMemory, window, chain, &WATCH_VTABLE)
+        }
+        .is_ok()
+    }
+    #[cfg(not(native_hooks))]
+    {
+        let _ = (watch, window, chain);
+        false
+    }
+}
+
+/// The watch's callback: ends an older chain, else runs [`Watch::run`] and goes on the list
+/// again.
+#[cfg(native_hooks)]
+unsafe extern "C-unwind" fn on_watch(data: usize, window: usize, app: usize) {
+    // SAFETY: as `on_next_frame`: the box `start_watch` or this callback gave the client, its
+    // first word the chain's number.
+    let chain = unsafe { (data as *const u64).read() };
+    let Some(watch) = WATCH.get() else { return };
+    if chain != WATCH_CHAIN.load(Ordering::Acquire) {
+        return;
+    }
+    WATCH_SEEN.store(now_ms().max(1), Ordering::Release);
+    // Called from a client callback: a panic must not leave it.
+    let _ = std::panic::catch_unwind(|| (watch.run)(app));
+    if let Ok(tasks) = TASKS.try_lock() {
+        for task in tasks.iter() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(app, window)));
+        }
+    }
+    // SAFETY: the client's UI thread, after its draw, with its own window; the list is checked
+    // for a borrow before the push.
+    let _ = unsafe {
+        watch
+            .frames
+            .push(&crate::hooks::ProcessMemory, window, chain, &WATCH_VTABLE)
+    };
+}
+
 /// What [`poll`] asks each frame, and the frames it asks with.
-#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(native_hooks), allow(dead_code))]
 struct Poller {
     frames: Frames,
     /// Told the client's `&mut App` outside a draw; `true` when the poll is over.
@@ -99,9 +326,41 @@ unsafe extern "C-unwind" fn on_next_frame(data: usize, _window: usize, app: usiz
     }
 }
 
+/// The delayed callback (Windows x64 only, where the process memory reader is): the view is
+/// notified once the box's time has come, and the box goes on the list again until then.
+#[cfg(native_hooks)]
+unsafe extern "C-unwind" fn on_delayed(data: usize, window: usize, app: usize) {
+    // SAFETY: as `on_next_frame`: the box `Frames::request_in` gave the client, its first word
+    // ours and a `u32` of ours after it.
+    let (id, deadline) = unsafe {
+        (
+            (data as *const u64).read(),
+            ((data + 8) as *const u32).read(),
+        )
+    };
+    if !has_come(now_ms(), deadline)
+        && let Some(frames) = SCHEDULE.get()
+    {
+        // SAFETY: the client's UI thread, after its draw, with its own window; the list is
+        // checked for a borrow before the push.
+        let waiting =
+            unsafe { frames.push(&crate::hooks::ProcessMemory, window, id, &DELAY_VTABLE) };
+        if let Ok(next) = waiting {
+            // SAFETY: the box the client has just made, the same size as this one.
+            unsafe { ((next + 8) as *mut u32).write(deadline) };
+            return;
+        }
+    }
+    // Due, or no way to wait one more frame: the view is rendered again now.
+    if let Some(notify) = NOTIFY.get() {
+        // SAFETY: the client's own `App::notify`, with its own app and an id it gave PhoeCord.
+        unsafe { notify(app, id as u32, (id >> 32) as u32) };
+    }
+}
+
 /// The poll's callback (Windows x64 only, where the process memory reader is): asks [`Poller::done`], and for one more frame while it says no and frames
 /// are left (the box's word).
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 unsafe extern "C-unwind" fn on_poll(data: usize, window: usize, app: usize) {
     // SAFETY: as `on_next_frame`: the box `Frames::push` gave the client, its first word ours.
     let left = unsafe { (data as *const u64).read() };
@@ -112,13 +371,60 @@ unsafe extern "C-unwind" fn on_poll(data: usize, window: usize, app: usize) {
     // SAFETY: the client's UI thread, after its draw, with its own window; the list is checked
     // for a borrow before the push.
     let _ = unsafe {
-        poller.frames.push(
-            &crate::hooks::detour::ProcessMemory,
-            window,
-            left - 1,
-            &POLL_VTABLE,
-        )
+        poller
+            .frames
+            .push(&crate::hooks::ProcessMemory, window, left - 1, &POLL_VTABLE)
     };
+}
+
+/// The same box with [`on_run`] as its `call_once` (P.73): a function of PhoeCord's run once,
+/// after the frame, with the client's `&mut App`.
+#[cfg(native_hooks)]
+static RUN_VTABLE: VTable = VTable {
+    drop_in_place: AtomicUsize::new(0),
+    size: CLOSURE_SIZE,
+    align: 8,
+    call_once: on_run,
+};
+
+/// The run's callback: the box's word is the `fn(usize)` [`run_after_draw`] was given.
+#[cfg(native_hooks)]
+unsafe extern "C-unwind" fn on_run(data: usize, _window: usize, app: usize) {
+    // SAFETY: the box `run_after_draw` gave the client, whose first word is a `fn(usize)` of
+    // PhoeCord's.
+    let run = unsafe { std::mem::transmute::<usize, fn(usize)>((data as *const usize).read()) };
+    // Called from a client callback: a panic must not leave it.
+    let _ = std::panic::catch_unwind(|| run(app));
+}
+
+/// Runs `run` once with the client's `&mut App`, after `window`'s current frame is drawn: how a
+/// wish from a plugin's thread reaches a client function that wants the app (P.73, streamer
+/// mode). `false` when the frame requests were not located or nothing was pushed.
+///
+/// # Safety
+/// On the client's UI thread with its own window (a render of it is running, or none is).
+pub unsafe fn run_after_draw(window: usize, run: fn(usize)) -> bool {
+    #[cfg(native_hooks)]
+    {
+        let Some(frames) = SCHEDULE.get() else {
+            return false;
+        };
+        // SAFETY: the caller's contract.
+        unsafe {
+            frames.push(
+                &crate::hooks::ProcessMemory,
+                window,
+                run as usize as u64,
+                &RUN_VTABLE,
+            )
+        }
+        .is_ok()
+    }
+    #[cfg(not(native_hooks))]
+    {
+        let _ = (window, run);
+        false
+    }
 }
 
 /// Sets what [`poll`] asks each frame. The first one set stays.
@@ -137,12 +443,12 @@ pub unsafe fn poll(window: usize, frames: u64) -> bool {
         return false;
     };
     // The process memory reader exists on Windows x64 only, where the client runs.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(native_hooks)]
     {
         // SAFETY: the caller's contract.
         unsafe {
             poller.frames.push(
-                &crate::hooks::detour::ProcessMemory,
+                &crate::hooks::ProcessMemory,
                 window,
                 frames.max(1),
                 &POLL_VTABLE,
@@ -150,7 +456,7 @@ pub unsafe fn poll(window: usize, frames: u64) -> bool {
         }
         .is_ok()
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(native_hooks))]
     {
         let _ = (poller, window, frames);
         false
@@ -212,10 +518,13 @@ impl Frames {
         unsafe {
             let notify = std::mem::transmute::<usize, Notify>(notify);
             let _ = NOTIFY.set(notify);
-            Frames {
-                schedule: std::mem::transmute::<usize, Schedule>(schedule),
+            let schedule = std::mem::transmute::<usize, Schedule>(schedule);
+            let frames = Frames {
+                schedule,
                 callbacks,
-            }
+            };
+            let _ = SCHEDULE.set(frames);
+            frames
         }
     }
 
@@ -238,10 +547,67 @@ impl Frames {
             return Err(FrameError::NoEntity);
         }
         // SAFETY: forwarded from the caller's contract.
-        unsafe { self.push(mem, window, entity, &VTABLE) }
+        unsafe { self.push(mem, window, entity, &VTABLE) }.map(drop)
     }
 
-    /// Puts a box holding `word` on `window`'s next-frame list, called through `with`.
+    /// Asks the client to draw `window` again after this frame and render the view of `entity`
+    /// again, outside a render (a click): `entity` is one recorded from a render's context
+    /// ([`entity_of`]), so no context is needed.
+    ///
+    /// # Safety
+    /// The functions must be the client's own; `window` a live window, on the client's UI thread.
+    pub unsafe fn request_entity(
+        &self,
+        mem: &dyn Memory,
+        window: usize,
+        entity: u64,
+    ) -> Result<(), FrameError> {
+        if entity >> 32 == 0 {
+            return Err(FrameError::NoEntity);
+        }
+        // SAFETY: forwarded from the caller's contract.
+        unsafe { self.push(mem, window, entity, &VTABLE) }.map(drop)
+    }
+
+    /// As [`Frames::request`], but the view is rendered again only about `delay` from now. In
+    /// between the window is not made to render it: a request for the next second costs a
+    /// callback per frame, not a render per frame. Where the process memory reader is not (not
+    /// Windows x64) it asks for the next frame, as `request` does.
+    ///
+    /// # Safety
+    /// As [`Frames::request`].
+    pub unsafe fn request_in(
+        &self,
+        mem: &dyn Memory,
+        window: usize,
+        cx: usize,
+        delay: Duration,
+    ) -> Result<(), FrameError> {
+        #[cfg(native_hooks)]
+        {
+            let entity = mem.word(cx + CX_ENTITY).ok_or(FrameError::Unreadable)? as u64;
+            if entity >> 32 == 0 {
+                return Err(FrameError::NoEntity);
+            }
+            // SAFETY: forwarded from the caller's contract.
+            let data = unsafe { self.push(mem, window, entity, &DELAY_VTABLE) }?;
+            let due =
+                now_ms().wrapping_add(delay.as_millis().min(u128::from(u32::MAX >> 1)) as u32);
+            // SAFETY: the box the client has just made: 16 bytes, the word then a `u32` that
+            // nothing but PhoeCord's vtable reads.
+            unsafe { ((data + 8) as *mut u32).write(due) };
+            Ok(())
+        }
+        #[cfg(not(native_hooks))]
+        {
+            let _ = delay;
+            // SAFETY: forwarded from the caller's contract.
+            unsafe { self.request(mem, window, cx) }
+        }
+    }
+
+    /// Puts a box holding `word` on `window`'s next-frame list, called through `with`; returns
+    /// the box's address.
     ///
     /// # Safety
     /// As [`Frames::request`]; `window` may also be used outside a draw, on the UI thread.
@@ -251,7 +617,7 @@ impl Frames {
         window: usize,
         word: u64,
         with: &'static VTable,
-    ) -> Result<(), FrameError> {
+    ) -> Result<usize, FrameError> {
         let entity = word;
         let list = mem
             .word(window + self.callbacks)
@@ -285,7 +651,7 @@ impl Frames {
         // own list, which nothing borrows; the new vtable has the same drop glue, size and
         // alignment.
         unsafe { ((last + 8) as *mut usize).write(std::ptr::from_ref(with) as usize) };
-        Ok(())
+        Ok(data)
     }
 }
 
@@ -406,6 +772,91 @@ mod tests {
         let drop = VTABLE.drop_in_place.load(Ordering::Relaxed);
         assert_ne!(drop, 0);
         assert_eq!(drop, THEIRS.lock().unwrap()[0]);
+    }
+
+    #[test]
+    fn a_time_has_come_across_the_wrap() {
+        assert!(has_come(5, 5));
+        assert!(has_come(6, 5));
+        assert!(!has_come(4, 5));
+        assert!(has_come(3, u32::MAX - 2));
+        assert!(!has_come(u32::MAX - 2, 3));
+    }
+
+    #[cfg(native_hooks)]
+    #[test]
+    fn a_delayed_request_waits_frame_by_frame_and_notifies_once_the_time_has_come() {
+        let (window, list, items) = setup();
+        let w = window.0.as_ptr() as usize;
+        let cx: [u32; 4] = [0, 0, 77, 4];
+        // SAFETY: stand-ins and buffers of this test.
+        unsafe {
+            frames()
+                .request_in(&Direct, w, cx.as_ptr() as usize, Duration::from_secs(3600))
+                .unwrap();
+        }
+        assert_eq!(list.len, 1);
+        let [data, vtable] = items[0];
+        assert_eq!(vtable, (&raw const DELAY_VTABLE) as usize);
+        let due = unsafe { ((data + 8) as *const u32).read() };
+        assert!(!has_come(now_ms(), due));
+        // A frame passes: nothing is rendered, the box is on the list again with the same time.
+        // (Other tests notify in parallel: look for this test's own entry, not at the count.)
+        // SAFETY: the vtable PhoeCord wrote, with the box the stand-in made.
+        unsafe { (DELAY_VTABLE.call_once)(data, w, 0xA77) };
+        assert!(!NOTIFIED.lock().unwrap().contains(&(0xA77, 77, 4)));
+        assert_eq!(list.len, 2);
+        let [again, vtable] = items[1];
+        assert_eq!(vtable, (&raw const DELAY_VTABLE) as usize);
+        assert_eq!(unsafe { ((again + 8) as *const u32).read() }, due);
+        // The time comes: the view is notified, and nothing is put on the list.
+        // SAFETY: as above.
+        unsafe {
+            ((again + 8) as *mut u32).write(now_ms().wrapping_sub(5));
+            (DELAY_VTABLE.call_once)(again, w, 0xA77);
+        }
+        assert!(NOTIFIED.lock().unwrap().contains(&(0xA77, 77, 4)));
+        assert_eq!(list.len, 2);
+    }
+
+    #[cfg(native_hooks)]
+    static WATCHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    #[cfg(native_hooks)]
+    fn watched(app: usize) {
+        WATCHED.lock().unwrap().push(app);
+    }
+
+    #[cfg(native_hooks)]
+    #[test]
+    fn the_watch_runs_after_every_frame_and_a_new_chain_ends_the_old_one() {
+        let (window, list, items) = setup();
+        let w = window.0.as_ptr() as usize;
+        set_watch(frames(), watched);
+        // SAFETY: stand-ins and buffers of this test.
+        assert!(unsafe { start_watch(w) });
+        assert_eq!(list.len, 1);
+        let [first, vtable] = items[0];
+        assert_eq!(vtable, (&raw const WATCH_VTABLE) as usize);
+        // A frame: the function runs with the app, and the box is on the list again.
+        // SAFETY: the vtable PhoeCord wrote, with the box the stand-in made.
+        unsafe { (WATCH_VTABLE.call_once)(first, w, 0xB01) };
+        assert!(WATCHED.lock().unwrap().contains(&0xB01));
+        assert!(watching(now_ms()));
+        assert!(!watching(now_ms().wrapping_add(WATCH_STALE_MS + 1)));
+        assert_eq!(list.len, 2);
+        let [second, vtable] = items[1];
+        assert_eq!(vtable, (&raw const WATCH_VTABLE) as usize);
+        // Started again: the old chain's box ends it without running or pushing.
+        // SAFETY: as above.
+        assert!(unsafe { start_watch(w) });
+        assert_eq!(list.len, 3);
+        unsafe { (WATCH_VTABLE.call_once)(second, w, 0xB02) };
+        assert!(!WATCHED.lock().unwrap().contains(&0xB02));
+        assert_eq!(list.len, 3);
+        let [third, _] = items[2];
+        unsafe { (WATCH_VTABLE.call_once)(third, w, 0xB03) };
+        assert!(WATCHED.lock().unwrap().contains(&0xB03));
+        assert_eq!(list.len, 4);
     }
 
     #[test]

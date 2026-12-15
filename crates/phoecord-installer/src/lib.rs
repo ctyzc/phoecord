@@ -29,18 +29,26 @@ impl Channel {
 
 pub mod autostart;
 pub mod ca;
+pub mod discord_autostart;
 pub mod discord_build;
 pub mod discover;
+pub mod early_access;
 pub mod install;
 pub mod launch;
 pub mod loader;
 pub mod log;
+/// The re-signed copy of Phoenix that `launch` starts on macOS (P.89).
+pub mod mac_copy;
 pub mod pe_version;
 pub mod phoenix;
+pub mod phoenix_release;
+pub mod portable_ca;
+pub mod portable_phoenix_dir;
 pub mod shortcut;
 pub mod signatures;
 pub mod system;
 pub mod terms;
 pub mod uninstall;
 pub mod update;
+pub mod update_splash;
 pub mod vencord;

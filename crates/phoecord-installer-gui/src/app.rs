@@ -1,7 +1,7 @@
 //! The window: header with tabs, the tab content with its transition, dialogs, toasts, the terms
 //! gate, and the messages coming back from background jobs.
 
-use crate::backend::{Backend, Msg, Proxy, Status};
+use crate::backend::{Backend, Msg, Pick, Proxy, Status};
 use crate::motion::{self, dur};
 use crate::packages::{self, Candidate, Installed, Store};
 use crate::text::Tr;
@@ -11,11 +11,13 @@ use eframe::egui::{self, Align2, Id, Rect, Sense, StrokeKind, pos2, vec2};
 use egui_phosphor::regular as icon;
 use phoecord_core::Manifest;
 use phoecord_installer::Channel;
+use phoecord_installer::discover::Client;
 use phoecord_installer::install::{Phase, PhaseState};
+use phoecord_installer::shortcut::Target;
 use phoecord_installer::uninstall::UninstallReport;
 use phoecord_proxy::config::Config;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,7 +76,7 @@ pub enum Flow {
     Installing {
         channel: Option<Channel>,
         repair: bool,
-        phases: [PState; 3],
+        phases: [PState; Phase::ALL.len()],
     },
     Ready {
         channel: Option<Channel>,
@@ -82,7 +84,7 @@ pub enum Flow {
     },
     Failed {
         channel: Option<Channel>,
-        phases: [PState; 3],
+        phases: [PState; Phase::ALL.len()],
         error: String,
         failed: Option<Phase>,
     },
@@ -109,6 +111,10 @@ pub enum Dialog {
     StartFailed(Box<crate::backend::LaunchFailure>),
     /// Reset the theme project to PDSTheme's defaults.
     ResetTheme,
+    /// The result of "Import plugins from Vencord" (the text shown).
+    VencordDone(String),
+    /// No Vencord settings found: offer a file picker.
+    VencordNone,
 }
 
 pub struct Toast {
@@ -136,7 +142,10 @@ pub struct App {
     pub terms_viewing: bool,
     pub terms_at_end: bool,
     pub flow: Flow,
-    pub selected: Option<Channel>,
+    /// The card picked on the Install tab: one exact install (channel and folder).
+    pub selected: Option<Pick>,
+    /// What the running (or last) install makes a shortcut for, kept for "Try again" and "Open".
+    pub install_target: Option<Target>,
     // Plugins tab.
     pub store: Store,
     pub packages: Vec<Installed>,
@@ -162,7 +171,11 @@ pub struct App {
     /// PhoeCord's own updates: the latest note and the last error (`crate::update`).
     pub update_note: Option<crate::update::Note>,
     pub update_error: Option<String>,
-    /// The supported Discord build and its download (`crate::discord_build`).
+    /// The "Check for updates" button's state (`crate::update::check_now`).
+    pub update_check: crate::update::CheckState,
+    /// What the window offers (portable mode hides what would write to the PC).
+    pub actions: crate::portable_ui::Actions,
+    /// Phoenix Stable and Canary and their downloads (`crate::discord_build`).
     pub discord: crate::discord_build::State,
     pub dialog: Option<Dialog>,
     closing: Option<Dialog>,
@@ -206,20 +219,17 @@ impl App {
         let onboarding =
             crate::onboarding::needed(&paths.data).then_some(crate::onboarding::WELCOME);
         let store = Store::new(&paths.data, &paths.config);
-        // Built-in plugins are managed inside Discord (owner, PR #66 review); the window shows
-        // them only in `--demo`, for screenshots, until that in-client tab exists.
-        let chain = phoecord_plugin_runtime::Chain::new(if mode.demo {
-            phoecord_plugins::builtin()
-        } else {
-            Vec::new()
-        });
+        // Built-in plugins are listed here too, with their switches (owner, 2026-12-08): the
+        // in-client settings page is not on every Phoenix build, and a switch only writes
+        // `config.toml`, which the proxy and the loader pick up live.
+        let chain = phoecord_plugin_runtime::Chain::new(phoecord_plugins::builtin());
         let builtin = chain.manifests();
         let gateway = builtin
             .iter()
             .filter(|m| chain.uses_gateway(&m.id))
             .map(|m| m.id.clone())
             .collect();
-        let mode_dry = mode.is_dry();
+        let actions = crate::portable_ui::Actions::new(mode.portable());
         let (backend, rx) = Backend::start(mode, cc.egui_ctx.clone());
         let mut app = App {
             backend,
@@ -235,6 +245,7 @@ impl App {
             terms_at_end: false,
             flow: Flow::Idle,
             selected: None,
+            install_target: None,
             store,
             packages: Vec::new(),
             builtin,
@@ -256,7 +267,9 @@ impl App {
             ),
             update_note: None,
             update_error: None,
-            discord: crate::discord_build::State::new(mode_dry),
+            update_check: crate::update::CheckState::Idle,
+            actions,
+            discord: crate::discord_build::State::default(),
             dialog: None,
             closing: None,
             toasts: Vec::new(),
@@ -343,10 +356,10 @@ impl App {
     }
 
     /// Start `c` through PhoeCord, once at a time; the answer comes as [`Msg::Launched`].
-    pub fn open_discord(&mut self, c: Channel) {
+    pub fn open_discord(&mut self, c: Channel, client: Option<PathBuf>) {
         if !self.launching {
             self.launching = true;
-            self.backend.launch(c);
+            self.backend.launch(c, client);
         }
     }
 
@@ -422,27 +435,34 @@ impl App {
     fn handle(&mut self, ctx: &egui::Context, m: Msg) {
         match m {
             Msg::Update(n) => self.update_noted(ctx, n),
+            Msg::UpdateChecked(st) => {
+                // No toast: the answer is on the button's line in Settings.
+                match &st {
+                    crate::update::CheckState::Available(v) => {
+                        self.update_note = Some(crate::update::Note::Ready(v.clone()));
+                        self.update_error = None;
+                    }
+                    crate::update::CheckState::Manual { version, page } => {
+                        self.update_note = Some(crate::update::Note::Manual {
+                            version: version.clone(),
+                            page: page.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+                self.update_check = st;
+            }
             Msg::DiscordBuild(e) => {
                 let now = ctx.input(|i| i.time);
                 if let Some(v) = self.discord.handle(e, now) {
-                    let t = self.tr.f("gui-dbuild-installed", &[("version", &v)]);
+                    let t = self.tr.f("gui-dbuild-downloaded", &[("version", &v)]);
                     self.toast(ctx, t, Tone::Ok);
                     self.backend.refresh();
                 }
             }
             Msg::Status(s) => {
                 let s = *s;
-                if self.selected.is_none_or(|c| s.client(c).is_none()) {
-                    self.selected = s
-                        .clients
-                        .iter()
-                        .find(|c| s.is_on(c.client.channel))
-                        .or(s.clients.first())
-                        .map(|c| c.client.channel);
-                }
-                if s.client(Channel::Phoenix).is_some() {
-                    self.discord.check(&self.backend, false);
-                }
+                self.selected = keep_pick(self.selected.take(), &s);
                 self.status = Some(s);
                 self.reload_plugins();
             }
@@ -464,7 +484,7 @@ impl App {
                         repair,
                         phases,
                     } => (*channel, *repair, *phases),
-                    _ => (None, false, [PState::Waiting; 3]),
+                    _ => (None, false, [PState::Waiting; Phase::ALL.len()]),
                 };
                 self.flow = match r {
                     Ok(()) => Flow::Ready { channel, repair },
@@ -484,6 +504,12 @@ impl App {
                         error,
                     },
                 };
+            }
+            Msg::DiscordAutostart(r) => {
+                if let Err(e) = r {
+                    let t = self.tr.f("gui-pkg-err-io", &[("why", &e)]);
+                    self.toast(ctx, t, Tone::Danger);
+                }
             }
             Msg::UninstallDone(r) => {
                 self.flow = match r {
@@ -551,6 +577,16 @@ impl App {
             .find(|p| p.id == id)
             .and_then(|p| p.manifest.as_ref().map(|m| m.manifest.name.clone()))
             .unwrap_or_else(|| id.to_string())
+    }
+
+    /// The name of one client: Phoenix that lives anywhere but Discord's own early-access folder
+    /// (PhoeCord's `DiscordPhoenix\app`, a folder the user chose) says so.
+    pub fn client_name(&self, c: &Client) -> String {
+        if c.channel == Channel::Phoenix && !is_early_access_phoenix(c) {
+            self.tr.t("gui-client-phoenix-elsewhere")
+        } else {
+            self.channel_name(c.channel)
+        }
     }
 
     pub fn channel_name(&self, c: Channel) -> String {
@@ -1205,4 +1241,65 @@ pub fn button_row(ui: &mut egui::Ui, buttons: Vec<Button<'_>>) -> Option<usize> 
         }
     });
     hit
+}
+
+/// The pick after a refresh: the same card when it is still listed, else the first card with
+/// PhoeCord on, else the first card.
+pub fn keep_pick(current: Option<Pick>, s: &Status) -> Option<Pick> {
+    if let Some(p) = current
+        && s.client_of(&p).is_some()
+    {
+        return Some(p);
+    }
+    s.clients
+        .iter()
+        .find(|c| s.is_client_on(c))
+        .or(s.clients.first())
+        .map(|c| Pick::of(&c.client))
+}
+
+/// Whether this client is the Phoenix that Discord installs itself (Settings, Phoenix, Switch to
+/// Phoenix): `%LOCALAPPDATA%\Discord\phoenix-<version>`. Derived from the discovered path only.
+pub fn is_early_access_phoenix(c: &Client) -> bool {
+    // On Linux: `~/.config/discord*/phoenix-<version>`, whichever channel's folder.
+    c.channel == Channel::Phoenix
+        && c.root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .is_some_and(phoecord_loader::version::is_early_access_dir)
+}
+
+#[cfg(test)]
+mod early_access_tests {
+    use super::*;
+
+    fn phoenix(root: &str) -> Client {
+        Client {
+            channel: Channel::Phoenix,
+            source: phoecord_installer::discover::Source::Native,
+            root: root.into(),
+            exe: format!("{root}\\Discord.exe").into(),
+            version: None,
+        }
+    }
+
+    #[test]
+    fn early_access_is_the_discord_phoenix_folder() {
+        assert!(is_early_access_phoenix(&phoenix(
+            r"C:\Users\a\AppData\Local\Discord\phoenix-1.0.12"
+        )));
+        assert!(!is_early_access_phoenix(&phoenix(
+            r"C:\Users\a\AppData\Local\DiscordPhoenix\app"
+        )));
+        assert!(!is_early_access_phoenix(&phoenix(r"D:\Games\Phoenix")));
+        // Linux: any channel's config folder; PhoeCord's own install is "elsewhere".
+        assert!(is_early_access_phoenix(&phoenix(
+            "/home/a/.config/discordptb/phoenix-2.0.101321"
+        )));
+        assert!(!is_early_access_phoenix(&phoenix(
+            "/home/a/.local/share/phoecord-phoenix/app"
+        )));
+    }
 }

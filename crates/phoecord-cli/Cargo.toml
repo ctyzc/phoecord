@@ -21,8 +21,9 @@ phoecord-plugin-runtime.workspace = true
 phoecord-plugins.workspace = true
 serde_json.workspace = true
 phoecord-installer = { path = "../phoecord-installer" }
-# The launcher-injection module only (2.1.7); without the DLL itself.
-phoecord-loader = { path = "../phoecord-loader", default-features = false }
+# The launcher-injection module (2.1.7) and what menu entries do outside the client; without the DLL
+# itself.
+phoecord-loader = { path = "../phoecord-loader", default-features = false, features = ["player"] }
 # The structural locators, reading exes from disk (`phoecord sigs`, 2.4.22).
 phoecord-sigs = { path = "../phoecord-sigs", features = ["file"] }
 anyhow.workspace = true
@@ -40,6 +41,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

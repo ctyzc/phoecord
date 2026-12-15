@@ -130,6 +130,7 @@ The user clicked one of **your** entries in a message's context menu on Phoenix 
 - Declare the entries in `plugin.toml` with `[[menu]]` (`id`, `label`) and list `"ui:menu_action"` in `events`, otherwise you do not get the clicks. The label is a key of your own `i18n/<lang>.ftl` (see [Localization](localization.md)).
 - Payload: `{"entry": "<your menu id>", "channel_id": "<id>", "message_id": "<id>"}`, all strings (ids as strings, as in Discord's JSON). `id_at(&["channel_id"])` parses them to `u64`.
 - **Delivered only to the plugin that declared the entry**, never broadcast: no other plugin sees your clicks, and you see no one else's.
+- **Where the entry is drawn.** By default on every message. Add `when = "..."` to the `[[menu]]` table to draw it only on messages that fit: `own_message`, `has_attachments`, `has_images`, `has_videos`, `has_text_files`, `has_custom_emoji` or `has_media` (`MenuEntry::when(MenuWhen::...)` in Rust). PhoeCord decides it from the messages it saw (the gateway and the history the client loads); a message it never saw fails every condition, so the entry is left out there. Only the message menu has conditions.
 
 ```rust
 if let Event::Ui(u) = event
@@ -151,6 +152,30 @@ The same as `menu_action`, for entries you put in another menu with `kind` in `[
 - `server_menu_action`: `{"entry", "guild_id"}`.
 
 List `"ui:user_menu_action"` (and so on) in `events`. Rust: `Event::Ui(UiEvent::UserMenuAction { entry, user_id, guild_id, channel_id })`, `ChannelMenuAction`, `ServerMenuAction`.
+
+### `chat_bar_action`
+
+A click on a button your plugin put over the chat input (task 2.3.15): a `[[menu]]` entry with `kind = "chat_bar"` (`MenuEntry::in_menu(MenuKind::ChatBar)` in Rust). Its label is the button's text; add `icon = "<client icon name>"` (as the context-menu entries use) and since 1.0.3 the button is drawn as that icon instead, with the label as its tooltip. Phoenix shows at most four plugin buttons, in run order, left of the client's own; delivered only to the plugin that declared the button. Payload: `{"entry"}`. List `"ui:chat_bar_action"` in `events`. Rust: `Event::Ui(UiEvent::ChatBarAction { entry })`.
+
+
+
+### `server_list_action`
+
+A click on a button your plugin put under Home in the server list (task 2.4.24): a `[[menu]]` entry with `kind = "server_list"` (`MenuEntry::in_menu(MenuKind::ServerList)` in Rust). Its label is the button's text; with `icon = "<client icon name>"` (1.0.3) it is a round icon button and the label is its tooltip. Phoenix shows at most four plugin buttons, in run order; delivered only to the plugin that declared the button. Payload: `{"entry"}`. List `"ui:server_list_action"` in `events`. Rust: `Event::Ui(UiEvent::ServerListAction { entry })`. Built-in plugins only switch the wrap on for now.
+
+### `title_bar_action`
+
+A click on a button your plugin put in the window's title bar (#541): a `[[menu]]` entry with `kind = "title_bar"` (`MenuEntry::in_menu(MenuKind::TitleBar)` in Rust). Its label is the button's text. Phoenix shows at most four plugin buttons, in run order, right of the PhoeCord toolbox; delivered only to the plugin that declared the button. Payload: `{"entry", "channel_id"?}` (the channel shown, when the loader knows it). List `"ui:title_bar_action"` in `events`. Rust: `Event::Ui(UiEvent::TitleBarAction { entry, channel_id })`. Only built-in plugins (rmcord) switch the title bar surface on for now.
+
+### settings_page_action
+
+The user opened your plugin's page in PhoeCord's settings section: a `[[menu]]` entry with `kind = "settings_page"` (`MenuEntry::in_menu(MenuKind::SettingsPage)` in Rust). What you give `open_modal` is the page's content, and its buttons answer as a modal's. Payload: `{"entry"}`. Rust: `Event::Ui(UiEvent::SettingsPageAction { entry })`. Only Experiments and BetterSessions have a page for now.
+
+### `shortcut_action`
+
+A key your plugin answers in Phoenix's chat (task 2.3.15): a `[[menu]]` entry with `kind = "shortcut"` (`MenuEntry::in_menu(MenuKind::Shortcut)` in Rust) whose `id` is the key: the modifiers `ctrl`, `shift`, `alt` that are held, in that order, then `up` or `down`, joined by `_` (`ctrl_up`, `ctrl_shift_down`). Only arrows with at least one modifier can be taken; the label says what the key does. While a channel is shown the key is taken from the client and delivered only to the plugin that declared it, with the channel shown. Payload: `{"entry", "channel_id"?}`. List `"ui:shortcut_action"` in `events`. Rust: `Event::Ui(UiEvent::ShortcutAction { entry, channel_id })`.
+
+To change the message that is sent next, keep a state the click sets and change the body of `POST /channels/{id}/messages` in a `rest:request` handler (SilentMessageToggle does so). The draft in the chat input itself is not reachable yet.
 
 ### `modal_field`, `modal_action`, `modal_closed`
 

@@ -13,7 +13,8 @@
 # Needs gh (signed in) and minisign. minisign asks for the key's password.
 param(
     [Parameter(Mandatory = $true)][string]$Tag,
-    [string]$SecretKey = (Join-Path $env:USERPROFILE '.minisign\phoecord-update.key')
+    [string]$SecretKey = (Join-Path $env:USERPROFILE '.minisign\phoecord-update.key'),
+    [string]$PublicKey = 'crates/phoecord-installer/update-key.pub'
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -30,7 +31,7 @@ function Find-Minisign {
 $minisign = Find-Minisign
 if ($Tag -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$') { throw "not a release tag: $Tag" }
 $version = $Matches[1]
-$pub = 'crates/phoecord-installer/update-key.pub'
+$pub = $PublicKey
 if ((Get-Content $pub | Where-Object { $_.Trim() }).Count -lt 2) {
     throw "$pub holds no key yet: run scripts/new-update-key.ps1 first"
 }
@@ -82,3 +83,8 @@ gh release edit $Tag --draft=false
 if ($LASTEXITCODE -ne 0) { throw 'publishing failed; the signature is uploaded, publish the draft by hand' }
 Remove-Item -Recurse -Force $dir
 Write-Host "$Tag signed and published"
+# The site's download buttons come from the latest release at build time (pages.yml); rebuild it
+# now instead of waiting for the daily run. A failure here leaves the release published.
+gh workflow run pages.yml --ref main
+if ($LASTEXITCODE -ne 0) { Write-Warning 'could not start the site rebuild: run the Website workflow by hand' }
+else { Write-Host 'site rebuild started (Website workflow)' }

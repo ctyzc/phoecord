@@ -2,8 +2,11 @@
 
 use crate::{
     Found,
-    index::{Func, Index, Isa, Op, Reg, Value, flow},
-    locate::{entry_hookable, stack_arity},
+    index::{
+        Func, Index, Isa, Op, Reg, Step, Value,
+        flow::{self, Val},
+    },
+    locate::{CodePatch, entry_hookable, regs_of, stack_arity},
     one,
 };
 
@@ -15,6 +18,12 @@ pub const MESSAGE_REQUESTS_BADGE: &[u8] = b"dm-message-requests-badge";
 const PENDING_TAB: &[u8] = b"FRIENDS_SECTION_PENDING";
 /// How far past the load of its id the call drawing a badge is.
 const BADGE_REACH: usize = 0x40;
+/// The id 2.0.x gives the DM list's Friends row, whose function draws its badge.
+const FRIENDS_ROW: &[u8] = b"dm-friends-row";
+/// The id 2.0.x gives the DM list's Message Requests row link.
+const MESSAGE_REQUESTS_LINK: &[u8] = b"dm-message-requests-link";
+/// The largest badge builder 2.0.x calls with a count, `fn(out, count, flag) -> out`.
+const ROW_BADGE: usize = 0x100;
 
 /// What draws the DM list's pending counts.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -31,10 +40,141 @@ pub struct PendingCounts {
     pub message_requests: usize,
 }
 
+/// `xor eax, eax; ret; nop`: a `u32` count that answers 0. Four bytes, so the writer stores them
+/// in one go.
+#[cfg(desktop_locators)]
+const ZERO_X86: [u8; 4] = [0x31, 0xC0, 0xC3, 0x90];
+
+/// The patches that make the friend requests count answer 0 (NoPendingCount).
+///
+/// The DM list's Friends row and badge, the inbox's Friends tab and, on the builds where the Home
+/// button's count and badge call it (2498: both do), the Home button's count all read this one
+/// function; the badge's count argument is its result. On x86-64 the patch is the function's
+/// entry, and builds where the Home count does not call it are refused: patching only the function
+/// would leave the Home count.
+///
+/// The macOS arm64 build copies the count into the Home count and badge instead of calling it
+/// (each calls the relationship tally and runs the same loop), so there every copy gets its own
+/// patch: the saturating sum that ends the count, `csel xD, xA, xK, lo` with `xK` = `u32::MAX`,
+/// becomes `mov xD, #0` ([`saturation_arm64`]). The counter first, then the Home count and badge
+/// that do not call it.
+pub fn friend_requests_patches(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+    let found = pending_counts(ix)?;
+    let homes = [
+        ("Home count", home_count(ix, &found)?),
+        ("Home badge", home_badge(ix, &found)?),
+    ];
+    match ix.isa {
+        #[cfg(desktop_locators)]
+        Isa::X86_64 { .. } => {
+            for (what, home) in homes {
+                if home.friend_requests != FriendRequests::Called {
+                    return Err(format!(
+                        "the {what} does not call the friend requests count; patching it would \
+                         leave it"
+                    ));
+                }
+            }
+            Ok(vec![CodePatch::at(ix, found.friend_requests, &ZERO_X86)?])
+        }
+        Isa::Aarch64 => {
+            let mut copies = vec![("friend requests count", found.friend_requests)];
+            copies.extend(
+                homes
+                    .into_iter()
+                    .filter(|(_, home)| home.friend_requests != FriendRequests::Called)
+                    .map(|(what, home)| (what, home.func)),
+            );
+            copies
+                .into_iter()
+                .map(|(what, func)| {
+                    let func = ix.func(func)?;
+                    let (site, dest) = saturation_arm64(ix, &func).ok_or_else(|| {
+                        format!(
+                            "the {what} at {:#x} ends in no single saturating sum of a stack \
+                             word",
+                            func.start
+                        )
+                    })?;
+                    CodePatch::at(ix, site, &mov_zero_arm64(dest).to_le_bytes())
+                })
+                .collect()
+        }
+        Isa::Thumb2 => Err("Desktop Phoenix has no Thumb-2 build".into()),
+    }
+}
+
+/// `movz xD, #0`.
+fn mov_zero_arm64(dest: u32) -> u32 {
+    0xD280_0000 | dest
+}
+
+/// The friend requests count's last step in an arm64 copy of it: the incoming tally word read
+/// back from the stack, plus the loop's count, kept under `u32::MAX`:
+///
+/// ```text
+/// ldr  xT, [sp, #word]
+/// mov  wK, #-1
+/// add  xA, xT, xL        (either order)
+/// cmp  xA, xK
+/// csel xD, xA, xK, lo
+/// ```
+///
+/// `(site of the csel, D)` when `func` holds exactly one.
+fn saturation_arm64(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, u32)> {
+    let bytes = ix.image.read(func.start, func.size())?;
+    let (words, _) = bytes.as_chunks::<4>();
+    let words = words
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect::<Vec<_>>();
+    let mut found = words.windows(5).enumerate().filter_map(|(i, w)| {
+        let site = func.start + (i + 4) * 4;
+        saturation_at(w).map(|dest| (site, dest))
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// [`saturation_arm64`]'s five instructions, by their words: `D` when they match.
+fn saturation_at(w: &[u32]) -> Option<u32> {
+    let reg = |word: u32, shift: u32| word >> shift & 0x1F;
+    // ldr xT, [sp, #imm] (64-bit, unsigned offset)
+    let [ldr, movn, add, cmp, csel] = *w else {
+        return None;
+    };
+    if ldr & 0xFFC0_03E0 != 0xF940_03E0 {
+        return None;
+    }
+    let loaded = reg(ldr, 0);
+    // mov wK, #-1 (movn wK, #0)
+    if movn & 0xFFFF_FFE0 != 0x1280_0000 {
+        return None;
+    }
+    let max = reg(movn, 0);
+    // add xA, xN, xM (shifted register, no shift)
+    if add & 0xFFE0_FC00 != 0x8B00_0000 || (reg(add, 5) != loaded && reg(add, 16) != loaded) {
+        return None;
+    }
+    let sum = reg(add, 0);
+    // cmp xA, xK (subs xzr, xA, xK)
+    if cmp != 0xEB00_001F | max << 16 | sum << 5 {
+        return None;
+    }
+    // csel xD, xA, xK, lo
+    if csel & 0xFFFF_FC00 != 0x9A80_3000 | max << 16 || reg(csel, 5) != sum {
+        return None;
+    }
+    Some(reg(csel, 0))
+}
+
 /// The DM list draws both badges through one builder, each call just after the
 /// load of its id. The friends count comes from the call whose result the count
 /// argument was copied from.
 pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
+    if ix.text(FRIENDS_BADGE).is_empty() {
+        return row_pending_counts(ix);
+    }
     let (list, friends_call, badge) = badge_call(ix, FRIENDS_BADGE)?;
     let (requests_list, requests_call, requests_badge) = badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
     let badges = if badge == requests_badge {
@@ -46,9 +186,10 @@ pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
             "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
         ));
     };
-    let friend_requests = count_source(ix, &list, friends_call)?;
-    let message_requests = count_source(ix, &requests_list, requests_call)?;
-    if !counts_incoming(&ix.func(friend_requests)?) {
+    let count_arg = ix.isa.slot_arg(2).ok_or("no count argument register")?;
+    let friend_requests = count_source(ix, &list, friends_call, count_arg)?;
+    let message_requests = count_source(ix, &requests_list, requests_call, count_arg)?;
+    if !is_friend_counter(ix, friend_requests) {
         return Err(format!(
             "friend requests count at {friend_requests:#x} compares no type with 3"
         ));
@@ -60,6 +201,72 @@ pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
     })
 }
 
+/// Whether `func` counts the incoming friend requests: it compares a type with 3, or adds up
+/// relationship tallies (Windows since 2.0.3).
+fn is_friend_counter(ix: &Index<'_>, func: usize) -> bool {
+    ix.func(func)
+        .is_ok_and(|counter| counts_incoming(&counter) || !called_tallies(ix, &counter).is_empty())
+}
+
+/// [`pending_counts`] on 2.0.x, whose DM rows give their badges no id: each row's function
+/// passes its count straight to a small `fn(out, count: u32, flag) -> out` badge builder, a copy
+/// per row. The Friends row is the function loading [`FRIENDS_ROW`], the Message Requests row
+/// the one loading [`MESSAGE_REQUESTS_LINK`]; in each, the badge is the one small callee whose
+/// count argument is a call's result (the friend requests counter for the Friends row), and the
+/// two badges are copies of one generic.
+fn row_pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
+    let row = |id: &[u8]| {
+        let name = String::from_utf8_lossy(id).into_owned();
+        let loads = ix
+            .text(id)
+            .into_iter()
+            .flat_map(|at| ix.loads_of(at..at + 1))
+            .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
+            .collect::<Vec<_>>();
+        crate::only(loads, &format!("{name} load")).and_then(|start| ix.func(start))
+    };
+    let friends = row(FRIENDS_ROW)?;
+    let requests = row(MESSAGE_REQUESTS_LINK)?;
+    let friend_badges = row_badges(ix, &friends)
+        .into_iter()
+        .filter(|&(_, source)| is_friend_counter(ix, source))
+        .collect::<Vec<_>>();
+    let (badge, friend_requests) = one("the Friends row badge", &friend_badges)?;
+    let request_badges = row_badges(ix, &requests)
+        .into_iter()
+        .filter(|&(other, _)| other == badge || same_code(ix, badge, other, false))
+        .collect::<Vec<_>>();
+    let (requests_badge, message_requests) =
+        one("the Message Requests row badge", &request_badges)?;
+    let mut badges = vec![badge, requests_badge];
+    badges.dedup();
+    Ok(PendingCounts {
+        badges,
+        friend_requests,
+        message_requests,
+    })
+}
+
+/// `(badge, count source)` for each small callee of `row` whose first argument after the return
+/// slot is the result of an earlier call.
+fn row_badges(ix: &Index<'_>, row: &Func<'_>) -> Vec<(usize, usize)> {
+    let Some(count_arg) = ix.isa.slot_arg(0) else {
+        return Vec::new();
+    };
+    let mut found = row
+        .calls_at()
+        .into_iter()
+        .filter(|&(_, callee)| ix.func(callee).is_ok_and(|func| func.size() <= ROW_BADGE))
+        .filter_map(|(site, callee)| {
+            let source = count_source(ix, row, site, count_arg).ok()?;
+            (source != callee).then_some((callee, source))
+        })
+        .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// How a Home count or badge gets the friend requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FriendRequests {
@@ -67,6 +274,10 @@ pub enum FriendRequests {
     Inlined,
     /// Through [`PendingCounts::friend_requests`], whose hook already applies.
     Called,
+    /// From the relationship tallies [`PendingCounts::friend_requests`] also
+    /// adds up. Their hook moves only the incoming requests, so the count's
+    /// original still answers what it leaves, the game friend requests.
+    Tallied,
 }
 
 /// A Home count or badge and how it gets the friend requests.
@@ -81,8 +292,10 @@ pub struct Home {
 /// It adds other counts to the friend requests `friend_requests` counts,
 /// inlined but for its one call, which counts the game friend requests. The
 /// Home button is the other caller of that which counts incoming requests and
-/// returns a plain count. Newer builds call `friend_requests` itself instead.
-pub fn home_count(ix: &Index<'_>, friend_requests: usize) -> Found<Home> {
+/// returns a plain count. Newer builds call `friend_requests` itself instead,
+/// and Windows calls the tallies `friend_requests` adds up and the message
+/// requests count.
+pub fn home_count(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
     // Build 2383 adds a memoized `(out, cell, &Store, _)` caller, later builds
     // an `(out, &Store)` one.
     let plain = |func: &Func<'_>| {
@@ -90,27 +303,45 @@ pub fn home_count(ix: &Index<'_>, friend_requests: usize) -> Found<Home> {
     };
     home(
         ix,
-        friend_requests,
+        found.friend_requests,
         "Home count",
         |func| counts_incoming(func) && plain(func),
         plain,
+        |func| plain(func) && func.calls().contains(&found.message_requests),
     )
 }
 
 /// The one Home count or badge among the callers of the game friend requests
 /// count that `inlined` accepts, or else among the callers of
-/// `friend_requests` that `called` accepts.
+/// `friend_requests` that `called` accepts. Where `friend_requests` adds up
+/// relationship tallies, it is the one caller of everything `friend_requests`
+/// calls that `tallied` accepts.
 fn home(
     ix: &Index<'_>,
     friend_requests: usize,
     what: &str,
     inlined: impl Fn(&Func<'_>) -> bool,
     called: impl Fn(&Func<'_>) -> bool,
+    tallied: impl Fn(&Func<'_>) -> bool,
 ) -> Found<Home> {
     let home = |func: Func<'_>, how| Home {
         func: func.start,
         friend_requests: how,
     };
+    let counter = ix.func(friend_requests)?;
+    if let Some(first) = called_tallies(ix, &counter).first() {
+        let sources = counter.calls();
+        return first
+            .callers()
+            .filter(|func| {
+                let calls = func.calls();
+                func.start != friend_requests
+                    && sources.iter().all(|source| calls.contains(source))
+                    && tallied(func)
+            })
+            .one(what)
+            .map(|func| home(func, FriendRequests::Tallied));
+    }
     game_requests(ix, friend_requests)
         .and_then(|game| {
             game.callers()
@@ -174,13 +405,14 @@ fn reads_arg(ix: &Index<'_>, func: &Func<'_>, index: usize) -> bool {
 /// State 2 is a count, state 1 an unread dot. The badge is the caller of the
 /// game friend requests count which returns a count beside its state. It shares
 /// [`home_count`]'s friend requests but not its message requests.
-pub fn home_badge(ix: &Index<'_>, friend_requests: usize) -> Found<Home> {
+pub fn home_badge(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
     home(
         ix,
-        friend_requests,
+        found.friend_requests,
         "Home badge",
         |func| returns_badge(ix, func),
         |func| returns_badge(ix, func) && !reads_arg(ix, func, 2),
+        |func| returns_badge(ix, func),
     )
 }
 
@@ -205,30 +437,38 @@ pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
         .iter()
         .flat_map(Func::calls)
         .collect::<Vec<_>>();
-    let mut sorting = near
+    let reached = near
         .iter()
         .filter_map(|&callee| ix.func(callee).ok())
         .flat_map(|func| func.calls())
         .chain(near.iter().copied())
-        .filter_map(|callee| {
-            let func = ix.func(callee).ok()?;
-            sorts_relationships(&func).then(|| (callee, filled_words(ix, &func)))
-        })
+        .filter_map(|callee| ix.func(callee).ok())
         .collect::<Vec<_>>();
-    sorting.sort_unstable();
-    sorting.dedup();
-    // arm64 builds keep a 5-word tally beside the 8-word one, so the 5 words
-    // the page reads only qualify where no 8-word tally is left.
-    let widest = if sorting.iter().any(|&(_, words)| words == u8::MAX) {
-        u8::MAX
-    } else {
-        TAB_WORDS
+    let tallies_by = |sorts: fn(&Func<'_>) -> bool| {
+        let mut sorting = reached
+            .iter()
+            .filter(|func| sorts(func))
+            .map(|func| (func.start, filled_words(ix, func)))
+            .collect::<Vec<_>>();
+        sorting.sort_unstable();
+        sorting.dedup();
+        // arm64 builds keep a 5-word tally beside the 8-word one, so the 5
+        // words the page reads only qualify where no 8-word tally is left.
+        let widest = if sorting.iter().any(|&(_, words)| words == u8::MAX) {
+            u8::MAX
+        } else {
+            TAB_WORDS
+        };
+        sorting
+            .into_iter()
+            .filter(|&(_, words)| words & widest == widest)
+            .map(|(callee, _)| callee)
+            .collect::<Vec<_>>()
     };
-    let tallies = sorting
-        .into_iter()
-        .filter(|&(_, words)| words & widest == widest)
-        .map(|(callee, _)| callee)
-        .collect::<Vec<_>>();
+    let mut tallies = tallies_by(sorts_relationships);
+    if tallies.is_empty() {
+        tallies = tallies_by(switches_relationships);
+    }
     if tallies.len() > TALLIES {
         return Err(format!(
             "relationship counts matched {} times",
@@ -246,6 +486,22 @@ pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
     Ok(hookable)
 }
 
+/// The relationship tallies `counter` calls and adds the incoming words of,
+/// which Windows does since 2.0.3.
+fn called_tallies<'ix>(ix: &'ix Index<'ix>, counter: &Func<'_>) -> Vec<Func<'ix>> {
+    let mut calls = counter.calls();
+    calls.sort_unstable();
+    calls.dedup();
+    calls
+        .into_iter()
+        .filter_map(|callee| ix.func(callee).ok())
+        .filter(|tally| {
+            (sorts_relationships(tally) || switches_relationships(tally))
+                && filled_words(ix, tally) & TAB_WORDS == TAB_WORDS
+        })
+        .collect()
+}
+
 /// Whether `func` compares one register with 3 and with 4, the last two
 /// relationship types.
 fn sorts_relationships(func: &Func<'_>) -> bool {
@@ -257,6 +513,23 @@ fn sorts_relationships(func: &Func<'_>) -> bool {
         })
     };
     compared(3) & compared(4) != 0
+}
+
+/// Whether `func` switches on relationship types 1 to 4 through a jump table,
+/// indexed by the type less 1 after a bound check against 3, which Windows
+/// compiles its tally to since 2.0.3. Linux 2.0.100825 loads the table's
+/// address between the check and the load.
+fn switches_relationships(func: &Func<'_>) -> bool {
+    let steps = func.steps();
+    steps.iter().enumerate().any(|(at, step)| {
+        let Op::Cmp { reg, value: 3 } = step.op else {
+            return false;
+        };
+        matches!(steps.get(at + 1).map(|step| step.op), Some(Op::Branch(_)))
+            && steps.iter().skip(at + 2).take(2).any(
+                |step| matches!(step.op, Op::LoadIndexed { index, scale: 4, .. } if index == reg),
+            )
+    })
 }
 
 /// The words of the counts `func` returns through a slot that it writes, as a
@@ -319,14 +592,45 @@ fn badge_call<'ix>(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize, u
 }
 
 /// Follows the count argument of the call at `site` in `list` back through
-/// register copies to the call that returned it.
-fn count_source(ix: &Index<'_>, list: &Func<'_>, site: usize) -> Found<usize> {
-    let mut reg = ix.isa.slot_arg(2).ok_or("no count argument register")?;
+/// register copies and stack spills to the call that returned it.
+fn count_source(ix: &Index<'_>, list: &Func<'_>, site: usize, mut reg: Reg) -> Found<usize> {
     let steps = list.steps();
+    let regs = regs_of(ix, &steps);
+    let frame = |index: usize, base: Reg, offset: isize| match regs[index][usize::from(base)] {
+        Val::Stack(at) => Some(at + offset),
+        _ => None,
+    };
+    // The frame slot the count was reloaded from, while looking for its store.
+    let mut spilled = None;
     let before = steps.partition_point(|step| step.at < site);
-    for step in steps[..before].iter().rev() {
+    for (index, step) in steps[..before].iter().enumerate().rev() {
+        if let Some(slot) = spilled {
+            if let Op::Store {
+                value,
+                base,
+                offset,
+                ..
+            } = step.op
+                && frame(index, base, offset) == Some(slot)
+            {
+                let Value::Reg(value) = value else {
+                    return Err(format!("the count at {:#x} is a constant", step.at));
+                };
+                reg = value;
+                spilled = None;
+            }
+            continue;
+        }
         match step.op {
             Op::Move { dst, src } if dst == reg => reg = src,
+            Op::Load {
+                reg: dst,
+                base,
+                offset,
+                ..
+            } if dst == reg && frame(index, base, offset).is_some() => {
+                spilled = frame(index, base, offset);
+            }
             Op::Call(target) if reg == ix.isa.ret() => {
                 if let Some(callee) = list.through_outlined(target) {
                     return Ok(callee);
@@ -373,25 +677,39 @@ fn counts_incoming(func: &Func<'_>) -> bool {
     })
 }
 
-/// Whether `func` can answer state 2 and sets the second return register after
-/// its last call.
+/// Whether `func` can answer state 2, directly or through a register it moves
+/// to the return register, and sets the second return register after its
+/// last call or on the way to a return.
 fn returns_badge(ix: &Index<'_>, func: &Func<'_>) -> bool {
     let second: Reg = match ix.isa {
         Isa::X86_64 { .. } => 2,
         Isa::Aarch64 => 1,
         Isa::Thumb2 => return false,
     };
+    let ret = ix.isa.ret();
     let steps = func.steps();
     let tail = steps
         .iter()
         .rposition(|step| matches!(step.op, Op::Call(_)))
         .map_or(&steps[..], |last| &steps[last + 1..]);
-    let state = Op::Imm {
-        reg: ix.isa.ret(),
-        value: 2,
-    };
-    steps.iter().any(|step| step.op == state)
-        && tail.iter().any(|step| step.writes & 1 << second != 0)
+    let returned = steps.iter().fold(1_u32 << ret, |regs, step| match step.op {
+        Op::Move { dst, src } if dst == ret => regs | 1 << src,
+        _ => regs,
+    });
+    let state = steps
+        .iter()
+        .any(|step| matches!(step.op, Op::Imm { reg, value: 2 } if returned & 1 << reg != 0));
+    let sets_second = |run: &[Step]| run.iter().any(|step| step.writes & 1 << second != 0);
+    let before_ret = steps.iter().enumerate().any(|(at, step)| {
+        step.op == Op::Ret && {
+            let start = steps[..at]
+                .iter()
+                .rposition(|step| matches!(step.op, Op::Call(_) | Op::Branch(_) | Op::Jump(_)))
+                .map_or(0, |last| last + 1);
+            sets_second(&steps[start..at])
+        }
+    });
+    state && (sets_second(tail) || before_ret)
 }
 
 /// Whether two copies of the badge builder read the same stack arguments:
@@ -406,6 +724,12 @@ fn same_arity(ix: &Index<'_>, first: usize, second: usize) -> bool {
 /// branch to or call, but for a few in 32. Each copy of a generic calls its
 /// own copies of others, and macOS outlines different runs of each.
 fn same_shape(ix: &Index<'_>, first: usize, second: usize) -> bool {
+    same_code(ix, first, second, true)
+}
+
+/// [`same_shape`], comparing the constants too when `constants`; without, two copies of a
+/// generic that differ only in the strings and hashes they pass (2.0.x's row badges) match.
+fn same_code(ix: &Index<'_>, first: usize, second: usize, constants: bool) -> bool {
     let shape = |func: usize| {
         ix.func(func).map(|func| {
             func.flat_steps()
@@ -417,6 +741,18 @@ fn same_shape(ix: &Index<'_>, first: usize, second: usize) -> bool {
                         Op::Branch(_) => Op::Branch(0),
                         Op::Addr { reg, .. } => Op::Addr { reg, target: 0 },
                         Op::Global { store, .. } => Op::Global { target: 0, store },
+                        Op::Imm { reg, .. } if !constants => Op::Imm { reg, value: 0 },
+                        Op::Store {
+                            value: Value::Imm(_),
+                            base,
+                            offset,
+                            size,
+                        } if !constants => Op::Store {
+                            value: Value::Imm(0),
+                            base,
+                            offset,
+                            size,
+                        },
                         op => op,
                     };
                     (step.len, op)
@@ -443,4 +779,37 @@ fn same_shape(ix: &Index<'_>, first: usize, second: usize) -> bool {
     }
     let common = row[second.len()];
     first.len().max(second.len()) <= common + common / 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Home count's end on macOS 2.0.101321, at 0x109535328.
+    const HOME_END: [u32; 5] = [
+        0xF940_0BE8, // ldr x8, [sp, #0x10]
+        0x1280_0009, // mov w9, #-1
+        0x8B14_0108, // add x8, x8, x20
+        0xEB09_011F, // cmp x8, x9
+        0x9A89_3113, // csel x19, x8, x9, lo
+    ];
+
+    #[test]
+    fn the_saturating_sum_of_the_count_is_found() {
+        assert_eq!(saturation_at(&HOME_END), Some(19));
+        assert_eq!(mov_zero_arm64(19), 0xD280_0013);
+    }
+
+    #[test]
+    fn a_sum_not_of_the_loaded_word_or_not_capped_is_not_the_count() {
+        let mut other = HOME_END;
+        other[2] = 0x8B15_0268; // add x8, x19, x21
+        assert_eq!(saturation_at(&other), None);
+        let mut higher = HOME_END;
+        higher[4] = 0x9A89_2113; // csel x19, x8, x9, hs
+        assert_eq!(saturation_at(&higher), None);
+        let mut uncapped = HOME_END;
+        uncapped[1] = 0x5280_0009; // mov w9, #0
+        assert_eq!(saturation_at(&uncapped), None);
+    }
 }

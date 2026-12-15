@@ -4,12 +4,19 @@
 //! it, and a button pinned over it that shows while the row is hovered. `hooks::row_ui` draws it.
 //!
 //! What it shows follows Vencord's MessageLogger and Translate (GPL-3.0-or-later, by Vendicated
-//! and contributors): `deleteStyle` (red text, or a red overlay), `inlineEdits` (earlier versions
-//! always shown, with their times; otherwise behind a "History" button), `collapseDeleted` (a
-//! deleted message folded into one line until shown), attachments an edit removed, the
+//! and contributors): `deleteStyle` (a red overlay over the whole message, Vencord's
+//! `hsl(0 85% 61% / 15%)`, the default here; or red text), with no line of its own under a
+//! deleted message; `inlineEdits` (earlier versions above the message's text, muted, each with
+//! "(edited)" as Vencord's `messagelogger-edited`; otherwise behind a "History" button),
+//! `collapseDeleted` (a deleted message folded into one line until shown), attachments an edit
+//! removed, the
 //! translation under the message with "Dismiss", and a "Translate" button on hover. Motion: what
 //! appears fades in and slides up into place, a pill pops in, the overlay's tint eases in, and
 //! "Translating…" pulses until the answer is drawn.
+//!
+//! AntiRickroll (task P.8): a message with a rickroll link gets the script's red line under it
+//! ("⚠️ This link is a known rickroll."), and, where clicks reach PhoeCord, a "Details" link
+//! that opens the plugin's Rickroll Check window.
 //!
 //! FakeNitro (task 2.4.11): a message whose links stand for emoji or stickers
 //! ([`phoecord_plugins::fake_nitro_view`]) gets a line under it naming them, with Vencord's notice
@@ -23,8 +30,9 @@ use super::labels::{FAKE_EMOJI_NOTICE, FAKE_STICKER_NOTICE};
 use super::motion::{Ease, Key, Motions, POP, TINT, mix};
 use super::translation;
 use phoecord_i18n::{Args, Localizer};
+use phoecord_plugins::anti_rickroll::Rickroll;
 use phoecord_plugins::fake_nitro_view::Transformed;
-use phoecord_plugins::message_logger::Mark;
+use phoecord_plugins::message_logger::{Mark, rfc3339};
 use phoecord_plugins::translate::MessageTranslation;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -38,52 +46,65 @@ pub const KEYS: &[&str] = &[
     "phoenix-message-edited",
     "phoenix-row-history",
     "phoenix-row-hide-history",
-    "phoenix-row-unlogged",
-    "phoenix-row-removed",
+    "phoenix-row-deleted-at",
+    "phoenix-row-edited-mark",
+    "phoenix-row-removed-files",
+    "phoenix-row-empty",
     "phoenix-row-hidden",
     "phoenix-row-show",
     "phoenix-row-hide",
-    "phoenix-row-sent",
     "phoenix-translate-dismiss",
     "phoenix-translate-button",
+    "phoenix-row-rickroll-known",
+    "phoenix-row-rickroll-custom",
+    "phoenix-row-rickroll-details",
 ];
 
-/// Vencord's `deleteStyle`.
+/// Vencord's `deleteStyle`. The overlay is the default here (the owner's ruling, 2026-12-13);
+/// Vencord's own default is `text`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeleteStyle {
     /// The message's text in red.
-    #[default]
     Text,
-    /// A red tint over the whole message.
+    /// A red tint over the whole message, its text in its own colour.
+    #[default]
     Overlay,
 }
 
 impl DeleteStyle {
     pub fn parse(value: &str) -> DeleteStyle {
         match value {
-            "overlay" => DeleteStyle::Overlay,
-            _ => DeleteStyle::Text,
+            "text" => DeleteStyle::Text,
+            _ => DeleteStyle::Overlay,
         }
     }
 }
 
+/// The overlay's opacity: Vencord's `deleteStyleOverlay.css` tints with 15%.
+pub const WASH: f32 = 0.15;
+
 /// The row's settings, read from `[plugins.message_logger]` and `[plugins.translate]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowSettings {
     pub delete_style: DeleteStyle,
     pub inline_edits: bool,
     pub collapse_deleted: bool,
     /// The "Translate" button on hover (Translate is on).
     pub translate_button: bool,
+    /// Where the message's text starts, in pixels from the row's left edge: what is drawn
+    /// under the message starts there too ([`RowPlan::indent`]). `0.0` on the builds whose row
+    /// element is the text column itself.
+    pub text_column: f32,
 }
 
 impl Default for RowSettings {
     fn default() -> Self {
         RowSettings {
-            delete_style: DeleteStyle::Text,
+            delete_style: DeleteStyle::Overlay,
             inline_edits: true,
             collapse_deleted: false,
             translate_button: true,
+            text_column: 0.0,
         }
     }
 }
@@ -100,6 +121,11 @@ pub enum RowAction {
     History(u64),
     /// Show or fold a collapsed deleted message.
     Reveal(u64),
+    /// Open AntiRickroll's window for a message.
+    Rickroll {
+        message: u64,
+        channel: u64,
+    },
 }
 
 /// What the user opened, by message.
@@ -137,6 +163,8 @@ pub struct Row<'a> {
     pub channel: Option<u64>,
     /// Its links FakeNitro draws as emoji or stickers.
     pub fake: Option<&'a Transformed>,
+    /// Its rickroll link, as AntiRickroll found it.
+    pub rickroll: Option<&'a Rickroll>,
 }
 
 /// What a plan is made with, for one draw.
@@ -166,7 +194,15 @@ pub struct RowPlan {
     pub around: Option<Around>,
     /// Leave the client's element out.
     pub hide: bool,
+    /// MessageLogger's earlier versions (or its "History" controls): above the message's text,
+    /// as Vencord puts them, where that text ([`RowPlan::content`]) is found in the row;
+    /// otherwise first under the message.
+    pub edits: Option<Node>,
+    /// The message's text as the client draws it, to put [`RowPlan::edits`] above.
+    pub content: Option<String>,
     pub below: Vec<Node>,
+    /// Pixels what is under the message is moved right: the message text's column.
+    pub indent: f32,
     /// Shown over the row's top right while it is hovered.
     pub pinned: Option<Node>,
     /// Something below is shown only while the row is hovered: the row is the hover group.
@@ -175,7 +211,11 @@ pub struct RowPlan {
 
 impl RowPlan {
     pub fn is_empty(&self) -> bool {
-        self.around.is_none() && !self.hide && self.below.is_empty() && self.pinned.is_none()
+        self.around.is_none()
+            && !self.hide
+            && self.edits.is_none()
+            && self.below.is_empty()
+            && self.pinned.is_none()
     }
 }
 
@@ -228,7 +268,10 @@ impl Ctx<'_> {
 
 /// The plan for `row`; empty when neither plugin has something to show.
 pub fn plan(row: &Row<'_>, s: &RowSettings, state: &RowState, ctx: &mut Ctx<'_>) -> RowPlan {
-    let mut out = RowPlan::default();
+    let mut out = RowPlan {
+        indent: s.text_column,
+        ..RowPlan::default()
+    };
     if let Some(mark) = row.mark {
         logged(row.id, mark, s, state, ctx, &mut out);
     }
@@ -237,6 +280,11 @@ pub fn plan(row: &Row<'_>, s: &RowSettings, state: &RowState, ctx: &mut Ctx<'_>)
     {
         out.below.push(fake_nitro(row.id, fake, ctx));
         out.reveals = true;
+    }
+    if let Some(hit) = row.rickroll
+        && !out.hide
+    {
+        out.below.push(rickroll(row.id, hit, ctx));
     }
     match row.translation {
         Some(shown) => out.below.push(translated(row.id, shown, ctx)),
@@ -260,6 +308,30 @@ pub fn plan(row: &Row<'_>, s: &RowSettings, state: &RowState, ctx: &mut Ctx<'_>)
         }
     }
     out
+}
+
+/// AntiRickroll's line: the script's warning in red, and a "Details" link to its window when
+/// clicks reach PhoeCord.
+fn rickroll(id: u64, hit: &Rickroll, ctx: &mut Ctx<'_>) -> Node {
+    let key = if hit.custom {
+        "phoenix-row-rickroll-custom"
+    } else {
+        "phoenix-row-rickroll-known"
+    };
+    let warning = Node::text(ctx.t(key), Tone::Danger, Size::Small);
+    if !ctx.clickable {
+        return warning;
+    }
+    let press = ctx.press(
+        "rickroll",
+        id,
+        RowAction::Rickroll {
+            message: id,
+            channel: hit.channel,
+        },
+    );
+    let details = Node::link(ctx.t("phoenix-row-rickroll-details"), Tone::Accent, press);
+    Node::row(6.0, vec![warning, details]).wrap_children()
 }
 
 /// FakeNitro's pictures (2.4.10): the emoji, then the stickers, over its line. Where the client's
@@ -325,6 +397,13 @@ fn fake_line(id: u64, fake: &Transformed, ctx: &mut Ctx<'_>) -> Node {
     .wrap_children()
 }
 
+/// Sunbird's red (`#F23F43`) for a deleted message's text and lines.
+pub const DELETED_RED: Tone = Tone::Rgb(phoecord_plugins::message_logger::RED & 0x00FF_FFFF);
+
+/// MessageLogger's row as Vencord draws it: a deleted message keeps its avatar, name and text
+/// in place, under a red overlay (or with its text in red), and gets no line of its own; the
+/// earlier versions go above its text, muted (red once deleted in the text style), each with
+/// "(edited)". A collapsed deleted message is one line, "Deleted · 12:34", until shown.
 fn logged(
     id: u64,
     mark: &Mark,
@@ -333,63 +412,36 @@ fn logged(
     ctx: &mut Ctx<'_>,
     out: &mut RowPlan,
 ) {
+    let collapsed = mark.deleted && s.collapse_deleted && !state.revealed.contains(&id);
     if mark.deleted {
-        let collapsed = s.collapse_deleted && !state.revealed.contains(&id);
-        let pill = Node::pill(
-            format!("🗑 {}", ctx.t("phoenix-message-deleted")),
-            Tone::Danger,
-        );
-        let pill = ctx.pop(pill, Key::new("ml-deleted", id, 0));
-        let mut line = vec![pill];
         if collapsed {
             out.hide = true;
-            line.push(Node::text(
-                ctx.t("phoenix-row-hidden"),
-                Tone::Muted,
-                Size::Small,
-            ));
         } else {
             let tint = ctx
                 .motions
                 .progress(Key::new("ml-tint", id, 0), TINT, ctx.now);
             out.around = Some(match s.delete_style {
                 DeleteStyle::Text => Around {
-                    text: Some(Tone::Danger),
+                    text: Some(DELETED_RED),
                     wash: None,
                 },
                 DeleteStyle::Overlay => Around {
                     text: None,
-                    wash: Some((Tone::Danger, mix(0.0, 0.12, tint))),
+                    wash: Some((DELETED_RED, mix(0.0, WASH, tint))),
                 },
             });
-            if let Some(at) = mark.posted_at.as_deref().and_then(|t| (ctx.time)(t)) {
-                line.push(Node::text(
-                    ctx.t1("phoenix-row-sent", "time", &at),
-                    Tone::Muted,
-                    Size::Caption,
-                ));
-            }
-        }
-        if s.collapse_deleted && ctx.clickable {
-            let label = if collapsed {
-                "phoenix-row-show"
-            } else {
-                "phoenix-row-hide"
-            };
-            let press = ctx.press("reveal", id, RowAction::Reveal(id));
-            line.push(Node::link(ctx.t(label), Tone::Accent, press));
-        }
-        out.below.push(Node::row(6.0, line));
-        if collapsed {
-            return;
         }
     }
-    if !mark.history.is_empty() {
+    if !collapsed && !mark.changes.is_empty() {
         let open = s.inline_edits || state.open_history.contains(&id);
-        if open {
-            let history = history_quote(id, mark, ctx);
-            let key = Key::new("ml-history", id, mark.history.len() as u64);
-            let mut parts = vec![ctx.enter(history, key)];
+        let edits = if open {
+            let tone = if mark.deleted && s.delete_style == DeleteStyle::Text {
+                DELETED_RED
+            } else {
+                Tone::Muted
+            };
+            // Shown at once on a click: an entrance here read as a lag (owner, live 2026-12-13).
+            let mut parts = vec![history_lines(mark, tone, ctx)];
             if !s.inline_edits && ctx.clickable {
                 let press = ctx.press("history", id, RowAction::History(id));
                 parts.push(Node::link(
@@ -398,60 +450,71 @@ fn logged(
                     press,
                 ));
             }
-            out.below.push(Node::column(4.0, parts));
+            Node::column(4.0, parts)
         } else {
-            let pill = Node::pill(ctx.t("phoenix-message-edited"), Tone::Muted);
-            let mut line = vec![ctx.pop(pill, Key::new("ml-edited", id, 0))];
+            // No "Edited" pill: the client already shows "(edited)" after the text (Vencord
+            // adds nothing there). Only the muted, small "History (n)" link.
             if ctx.clickable {
-                let count = mark.history.len().to_string();
+                let count = mark.changes.len().to_string();
                 let label = ctx.t1("phoenix-row-history", "count", &count);
                 let press = ctx.press("history", id, RowAction::History(id));
-                line.push(Node::link(label, Tone::Accent, press));
+                Node::row(6.0, vec![Node::link(label, Tone::Muted, press)])
+            } else {
+                Node::row(6.0, vec![])
             }
-            out.below.push(Node::row(6.0, line));
-        }
+        };
+        out.edits = Some(edits);
+        out.content = Some(mark.current.content.clone()).filter(|c| !c.trim().is_empty());
     }
-    for (i, gone) in mark.removed_attachments.iter().enumerate() {
-        let line = Node::row(
-            6.0,
-            vec![
-                Node::text(format!("📎 {}", gone.filename), Tone::Muted, Size::Small),
-                Node::pill(ctx.t("phoenix-row-removed"), Tone::Muted),
-            ],
-        )
-        .dim(0.7);
-        let key = Key::new("ml-removed", id, i as u64);
-        let line = ctx.enter(line, key);
-        out.below.push(line);
+    if collapsed {
+        let at = mark
+            .deleted_at
+            .and_then(|ms| (ctx.time)(&rfc3339(ms / 1000)));
+        let text = match at {
+            Some(at) => ctx.t1("phoenix-row-deleted-at", "time", &at),
+            None => ctx.t("phoenix-message-deleted"),
+        };
+        let deleted = Node::text(text, DELETED_RED, Size::Small);
+        let mut line = vec![
+            ctx.pop(deleted, Key::new("ml-deleted", id, 0)),
+            Node::text(ctx.t("phoenix-row-hidden"), Tone::Muted, Size::Small),
+        ];
+        if ctx.clickable {
+            let press = ctx.press("reveal", id, RowAction::Reveal(id));
+            line.push(Node::link(ctx.t("phoenix-row-show"), Tone::Accent, press));
+        }
+        out.below.push(Node::row(6.0, line));
+    } else if mark.deleted && s.collapse_deleted && ctx.clickable {
+        // Shown again: a link folds it back.
+        let press = ctx.press("reveal", id, RowAction::Reveal(id));
+        out.below
+            .push(Node::link(ctx.t("phoenix-row-hide"), Tone::Accent, press));
     }
 }
 
-/// The earlier versions, oldest first, each with its time, in a muted quote.
-fn history_quote(id: u64, mark: &Mark, ctx: &mut Ctx<'_>) -> Node {
+/// The earlier versions, oldest first, one line each as Vencord's `messagelogger-edited`: the
+/// old text then "(edited)"; "Removed a.png" for attachments an edit removed; "(empty)" for an
+/// empty version.
+fn history_lines(mark: &Mark, tone: Tone, ctx: &mut Ctx<'_>) -> Node {
     let mut lines = Vec::new();
-    if mark.has_unlogged_versions() {
-        lines.push(Node::text(
-            ctx.t("phoenix-row-unlogged"),
-            Tone::Muted,
-            Size::Caption,
-        ));
-    }
-    for version in &mark.history {
-        let mut text: String = version.content.chars().take(VERSION_CHARS).collect();
-        if version.content.chars().count() > VERSION_CHARS {
-            text.push('…');
-        }
-        let mut line = Vec::new();
-        if let Some(at) = version.at.as_deref().and_then(|t| (ctx.time)(t)) {
-            line.push(Node::text(at, Tone::Muted, Size::Caption));
-        }
+    for change in &mark.changes {
+        let text = if change.removed {
+            ctx.t1("phoenix-row-removed-files", "files", &change.text)
+        } else {
+            let mut body: String = change.text.chars().take(VERSION_CHARS).collect();
+            if change.text.chars().count() > VERSION_CHARS {
+                body.push('…');
+            }
+            if body.trim().is_empty() {
+                body = ctx.t("phoenix-row-empty");
+            }
+            format!("{body} {}", ctx.t("phoenix-row-edited-mark"))
+        };
         for part in translation::wrapped(&text) {
-            line.push(Node::text(part, Tone::Muted, Size::Small));
+            lines.push(Node::text(part, tone, Size::Small));
         }
-        lines.push(Node::row(8.0, line));
     }
-    let _ = id;
-    Node::column(2.0, lines).surface(Surface::Quote(Tone::Muted))
+    Node::column(2.0, lines)
 }
 
 /// What goes under a message Translate keeps something for.
@@ -530,7 +593,7 @@ fn translated(id: u64, shown: &MessageTranslation, ctx: &mut Ctx<'_>) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phoecord_plugins::message_logger::{Attachment, Version};
+    use phoecord_plugins::message_logger::{Change, Version};
 
     const ID: u64 = 1_576_002_719_922_262_037;
 
@@ -582,6 +645,7 @@ mod tests {
             translation: tr,
             channel: None,
             fake: None,
+            rickroll: None,
         }
     }
 
@@ -618,6 +682,7 @@ mod tests {
         let fake = fake(&["wave", "cat"], &[]);
         let r = Row {
             fake: Some(&fake),
+            rickroll: None,
             ..row(None, None)
         };
         let out = f.plan(&r, &RowSettings::default(), &RowState::default());
@@ -662,6 +727,7 @@ mod tests {
         let stickers = fake(&[], &["Wumpus"]);
         let r = Row {
             fake: Some(&stickers),
+            rickroll: None,
             ..row(None, None)
         };
         let out = f.plan(&r, &RowSettings::default(), &RowState::default());
@@ -674,6 +740,7 @@ mod tests {
         let many = fake(&["a", "b", "c", "d", "e", "f", "g", "h"], &[]);
         let r = Row {
             fake: Some(&many),
+            rickroll: None,
             ..row(None, None)
         };
         let out = f.plan(&r, &RowSettings::default(), &RowState::default());
@@ -682,6 +749,7 @@ mod tests {
         let none = fake(&[], &[]);
         let r = Row {
             fake: Some(&none),
+            rickroll: None,
             ..row(None, None)
         };
         assert!(
@@ -697,6 +765,7 @@ mod tests {
         let fake = fake(&["wave"], &[]);
         let r = Row {
             fake: Some(&fake),
+            rickroll: None,
             ..row(Some(&mark), None)
         };
         let s = RowSettings {
@@ -712,9 +781,14 @@ mod tests {
         );
     }
 
+    /// 2026-12-02 10:31:00 and 10:00:00 / 10:01:00 UTC, in milliseconds.
+    const DELETED_AT: u64 = 1_796_207_460_000;
+    const EDITED_AT: u64 = 1_796_205_600_000;
+
     fn deleted() -> Mark {
         Mark {
             deleted: true,
+            deleted_at: Some(DELETED_AT),
             channel_id: 9,
             posted_at: Some("2026-12-02T10:31:00+00:00".into()),
             ..Mark::default()
@@ -725,9 +799,14 @@ mod tests {
         Mark {
             channel_id: 9,
             posted_at: Some("2026-12-02T10:00:00+00:00".into()),
+            changes: vec![Change {
+                text: "helo".into(),
+                removed: false,
+                at: EDITED_AT,
+            }],
             history: vec![Version {
                 content: "helo".into(),
-                at: Some("2026-12-02T10:00:00+00:00".into()),
+                at: Some("2026-12-02T10:00:00Z".into()),
             }],
             current: Version {
                 content: "hello".into(),
@@ -737,9 +816,11 @@ mod tests {
         }
     }
 
+    /// The earlier versions, then what is under the message.
     fn texts(plan: &RowPlan) -> Vec<String> {
-        plan.below
+        plan.edits
             .iter()
+            .chain(&plan.below)
             .flat_map(|n| n.texts())
             .map(str::to_string)
             .collect()
@@ -756,8 +837,10 @@ mod tests {
         assert!(plan.is_empty());
     }
 
+    /// Vencord's overlay, the default: the message stays as it is under a red tint, with no
+    /// line of its own.
     #[test]
-    fn a_deleted_message_is_red_with_a_pill_and_its_time() {
+    fn a_deleted_message_gets_the_red_overlay_and_no_line() {
         let mut f = Fixture::new(false);
         let mark = deleted();
         let plan = f.plan(
@@ -765,19 +848,51 @@ mod tests {
             &RowSettings::default(),
             &RowState::default(),
         );
+        assert_eq!(RowSettings::default().delete_style, DeleteStyle::Overlay);
+        assert_eq!(DELETED_RED, Tone::Rgb(0xF2_3F43));
         assert_eq!(
             plan.around,
             Some(Around {
-                text: Some(Tone::Danger),
-                wash: None
+                text: None,
+                wash: Some((DELETED_RED, WASH)),
             })
         );
         assert!(!plan.hide);
-        assert_eq!(texts(&plan), ["🗑 Deleted", "sent 10:31"]);
+        assert!(texts(&plan).is_empty(), "{:?}", texts(&plan));
     }
 
+    /// The text style: the text in red, and no line either.
     #[test]
-    fn the_overlay_style_eases_a_red_wash_in() {
+    fn the_text_style_reddens_the_text_without_a_line() {
+        let mut f = Fixture::new(false);
+        let mark = deleted();
+        let s = RowSettings {
+            delete_style: DeleteStyle::Text,
+            ..RowSettings::default()
+        };
+        let plan = f.plan(&row(Some(&mark), None), &s, &RowState::default());
+        assert_eq!(
+            plan.around,
+            Some(Around {
+                text: Some(DELETED_RED),
+                wash: None
+            })
+        );
+        assert!(texts(&plan).is_empty());
+    }
+
+    /// Sunbird's keys and values still read; anything but `text` is the overlay.
+    #[test]
+    fn delete_style_parses_vencords_values_with_the_overlay_as_default() {
+        assert_eq!(DeleteStyle::parse("text"), DeleteStyle::Text);
+        assert_eq!(DeleteStyle::parse("overlay"), DeleteStyle::Overlay);
+        assert_eq!(DeleteStyle::parse(""), DeleteStyle::Overlay);
+    }
+
+    /// The tint is clearly visible on Discord's dark theme (12% was not, live on 2.0.101321):
+    /// Vencord's 15%, eased in from nothing.
+    #[test]
+    fn the_overlay_style_eases_a_visible_red_wash_in() {
         let mut f = Fixture::new(true);
         let mark = deleted();
         let s = RowSettings {
@@ -795,8 +910,26 @@ mod tests {
             &RowState::default(),
             t0 + Duration::from_secs(1),
         );
-        assert!((wash(&later) - 0.12).abs() < 1e-6);
+        assert!((wash(&later) - WASH).abs() < 1e-6);
+        const { assert!(WASH >= 0.15, "Vencord's hsl(0 85% 61% / 15%)") };
         assert_eq!(later.around.unwrap().text, None);
+    }
+
+    /// What goes under the message starts in its text column, past the avatar's gutter.
+    #[test]
+    fn what_is_under_the_message_starts_in_the_text_column() {
+        let mut f = Fixture::new(false);
+        let mark = edited();
+        let s = RowSettings {
+            text_column: 72.0,
+            ..RowSettings::default()
+        };
+        let plan = f.plan(&row(Some(&mark), None), &s, &RowState::default());
+        assert_eq!(plan.indent, 72.0);
+        let plan = f.plan(&row(None, None), &s, &RowState::default());
+        assert_eq!(plan.indent, 72.0);
+        assert!(plan.is_empty(), "an indent alone is nothing to draw");
+        assert_eq!(RowSettings::default().text_column, 0.0);
     }
 
     #[test]
@@ -810,7 +943,7 @@ mod tests {
         let mut state = RowState::default();
         let plan = f.plan(&row(Some(&mark), None), &s, &state);
         assert!(plan.hide && plan.around.is_none());
-        assert_eq!(texts(&plan), ["🗑 Deleted", "Deleted message", "Show"]);
+        assert_eq!(texts(&plan), ["Deleted · 10:31", "Deleted message", "Show"]);
         let key = plan.below[0].presses()[0].key;
         assert_eq!(f.actions.get(key), Some(&RowAction::Reveal(ID)));
         state.toggle_revealed(ID);
@@ -819,8 +952,10 @@ mod tests {
         assert_eq!(texts(&plan).last().map(String::as_str), Some("Hide"));
     }
 
+    /// Vencord's `messagelogger-edited`: each earlier text then "(edited)", muted, above the
+    /// message's current text (`content`), red once deleted only in the text style.
     #[test]
-    fn inline_edits_show_each_earlier_version_with_its_time() {
+    fn edits_show_each_earlier_version_above_the_text() {
         let mut f = Fixture::new(false);
         let mark = edited();
         let plan = f.plan(
@@ -829,9 +964,38 @@ mod tests {
             &RowState::default(),
         );
         assert_eq!(plan.around, None);
-        assert_eq!(texts(&plan), ["10:00", "helo"]);
-        let quote = plan.below[0].boxed().unwrap().children[0].boxed().unwrap();
-        assert_eq!(quote.surface, Surface::Quote(Tone::Muted));
+        assert!(plan.below.is_empty(), "nothing under the message");
+        assert_eq!(texts(&plan), ["helo (edited)"]);
+        assert_eq!(plan.content.as_deref(), Some("hello"));
+        let tone_of = |plan: &RowPlan| {
+            fn first(node: &Node) -> Option<Tone> {
+                match node {
+                    Node::Text { tone, .. } => Some(*tone),
+                    Node::Box(b) => b.children.iter().find_map(first),
+                    _ => None,
+                }
+            }
+            first(plan.edits.as_ref().unwrap()).unwrap()
+        };
+        assert_eq!(tone_of(&plan), Tone::Muted);
+        let deleted = Mark {
+            deleted: true,
+            deleted_at: Some(DELETED_AT),
+            ..edited()
+        };
+        let plan = f.plan(
+            &row(Some(&deleted), None),
+            &RowSettings::default(),
+            &RowState::default(),
+        );
+        assert_eq!(texts(&plan), ["helo (edited)"]);
+        assert_eq!(tone_of(&plan), Tone::Muted, "the overlay keeps the colours");
+        let s = RowSettings {
+            delete_style: DeleteStyle::Text,
+            ..RowSettings::default()
+        };
+        let plan = f.plan(&row(Some(&deleted), None), &s, &RowState::default());
+        assert_eq!(tone_of(&plan), DELETED_RED);
     }
 
     #[test]
@@ -844,35 +1008,28 @@ mod tests {
         };
         let mut state = RowState::default();
         let plan = f.plan(&row(Some(&mark), None), &s, &state);
-        assert_eq!(texts(&plan), ["Edited", "History (1)"]);
+        assert_eq!(texts(&plan), ["History (1)"]);
         state.toggle_history(ID);
         let plan = f.plan(&row(Some(&mark), None), &s, &state);
-        assert_eq!(texts(&plan), ["10:00", "helo", "Hide history"]);
+        assert_eq!(texts(&plan), ["helo (edited)", "Hide history"]);
     }
 
     #[test]
-    fn an_edit_older_than_the_log_is_said() {
-        let mut f = Fixture::new(false);
-        let mut mark = edited();
-        mark.history[0].at = Some("2026-12-02T10:00:30+00:00".into());
-        let plan = f.plan(
-            &row(Some(&mark), None),
-            &RowSettings::default(),
-            &RowState::default(),
-        );
-        assert_eq!(texts(&plan)[0], "Earlier versions were not logged");
-    }
-
-    #[test]
-    fn removed_attachments_are_listed_dimmed() {
+    fn removed_attachments_and_empty_versions_have_their_lines() {
         let mut f = Fixture::new(false);
         let mark = Mark {
-            removed_attachments: vec![Attachment {
-                id: 1,
-                filename: "cat.png".into(),
-                url: "https://cdn.discordapp.com/x".into(),
-                content_type: None,
-            }],
+            changes: vec![
+                Change {
+                    text: "cat.png".into(),
+                    removed: true,
+                    at: EDITED_AT,
+                },
+                Change {
+                    text: " ".into(),
+                    removed: false,
+                    at: EDITED_AT,
+                },
+            ],
             ..edited()
         };
         let plan = f.plan(
@@ -880,9 +1037,7 @@ mod tests {
             &RowSettings::default(),
             &RowState::default(),
         );
-        let last = plan.below.last().unwrap();
-        assert_eq!(last.texts(), ["📎 cat.png", "Removed"]);
-        assert_eq!(last.boxed().unwrap().dim, 0.7);
+        assert_eq!(texts(&plan), ["Removed cat.png", "(empty) (edited)"]);
     }
 
     #[test]
@@ -983,5 +1138,53 @@ mod tests {
                 assert!(tr.try_t(key).is_some(), "{lang}: {key}");
             }
         }
+    }
+
+    /// P.8: the script's red line under a rickroll, by kind, with "Details" only where clicks
+    /// reach PhoeCord.
+    #[test]
+    fn a_rickroll_gets_the_warning_and_a_details_link() {
+        let known = Rickroll {
+            channel: 9,
+            url: "https://youtu.be/dQw4w9WgXcQ".into(),
+            custom: false,
+        };
+        let mut f = Fixture::new(true);
+        let r = Row {
+            rickroll: Some(&known),
+            ..row(None, None)
+        };
+        let out = f.plan(&r, &RowSettings::default(), &RowState::default());
+        let texts = out.below[0].texts();
+        assert_eq!(
+            texts,
+            ["⚠️ This link is a known rickroll.", "Details"],
+            "{texts:?}"
+        );
+        let press = out.below[0].presses()[0].clone();
+        assert_eq!(
+            f.actions.get(press.key),
+            Some(&RowAction::Rickroll {
+                message: ID,
+                channel: 9
+            })
+        );
+
+        let custom = Rickroll {
+            custom: true,
+            ..known
+        };
+        let mut f = Fixture::new(true);
+        f.clickable = false;
+        let r = Row {
+            rickroll: Some(&custom),
+            ..row(None, None)
+        };
+        let out = f.plan(&r, &RowSettings::default(), &RowState::default());
+        assert_eq!(
+            out.below[0].texts(),
+            ["⚠️ This link is matching one of your filters for rickrolls."]
+        );
+        assert!(out.below[0].presses().is_empty(), "no clicks: no link");
     }
 }

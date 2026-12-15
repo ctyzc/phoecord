@@ -283,6 +283,8 @@ mod tests {
 
     fn control(key: &str, kind: SettingKind, value: Val, stored: Stored) -> Control {
         Control {
+            min: None,
+            max: None,
             key: key.into(),
             label: key.to_uppercase(),
             kind,
@@ -315,6 +317,9 @@ mod tests {
                     enabled: true,
                     crashed: Some("crashed".into()),
                     rights: vec!["send".into(), "kv".into()],
+                    authors: Vec::new(),
+                    vencord: None,
+                    layers: Vec::new(),
                     controls: vec![
                         control("all", SettingKind::Bool, Val::Bool(false), Stored::Invalid),
                         mode,

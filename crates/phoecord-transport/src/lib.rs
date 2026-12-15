@@ -28,13 +28,16 @@ pub mod dev;
 pub mod full_ready;
 pub mod host;
 pub mod menu;
+pub mod message_command;
 pub mod modal;
 pub mod net_rules;
+pub mod phoenix_store;
+pub mod streamer_mode;
 pub mod timers;
 
 use config::Config;
 use host::{ProxyHost, Shared};
-use phoecord_core::{EventKind, LOCAL_DELETE_EVENT, TIMER_EVENT, Val};
+use phoecord_core::{EventKind, LOCAL_DELETE_EVENT, TIMER_EVENT, Val, message_facts};
 use phoecord_plugin_runtime::package::PackageSet;
 use phoecord_plugin_runtime::{Chain, Outcome};
 use std::sync::{Arc, Mutex, RwLock};
@@ -86,16 +89,34 @@ pub struct Engine {
     config: RwLock<Arc<Config>>,
     /// Keeps the chain's dynamic segment in step with `data/plugins/` (WASM packages).
     pub(crate) packages: Mutex<Option<PackageSet>>,
+    /// An observer's allowlist (task 2.4.28): when set, only these plugins can ever run, whatever
+    /// the config enables, and every later [`Engine::apply`] keeps to it.
+    only: Option<Vec<String>>,
 }
 
 impl Engine {
     /// An engine for `chain` with `shared` host state, running `cfg`.
     pub fn new(chain: Chain, shared: Shared, cfg: Config) -> Engine {
+        Engine::build(chain, shared, cfg, None)
+    }
+
+    /// An engine that only observes (task 2.4.28): of the plugins `cfg` enables, only the ones
+    /// in `only` run. Meant for a [`Shared::read_only`] host and a transport that never acts on
+    /// what the chain says, so a plugin that acts on the wire is never run a second time beside
+    /// the transport that owns it. The allowlist outlives [`Engine::apply`] and
+    /// [`Engine::sync_packages`].
+    pub fn new_observer(chain: Chain, shared: Shared, cfg: Config, only: &[&str]) -> Engine {
+        let only = only.iter().map(|id| id.to_string()).collect();
+        Engine::build(chain, shared, cfg, Some(only))
+    }
+
+    fn build(chain: Chain, shared: Shared, cfg: Config, only: Option<Vec<String>>) -> Engine {
         let engine = Engine {
             shared,
             chain,
             config: RwLock::new(Arc::new(Config::default())),
             packages: Mutex::new(None),
+            only,
         };
         engine.apply(cfg);
         // The dev console (1.3.9) hears about every plugin run; with nobody attached this is a
@@ -123,6 +144,7 @@ impl Engine {
             .ids()
             .into_iter()
             .filter(|id| cfg.is_enabled(id))
+            .filter(|id| self.only.as_ref().is_none_or(|only| only.contains(id)))
             .collect();
         self.chain.set_enabled(enabled);
     }
@@ -174,6 +196,23 @@ impl Engine {
 
     pub fn wants_response(&self, method: &str, route: &str) -> bool {
         self.chain.wants(&EventKind::RestResponse { method, route })
+            || self.wants_message_facts(method, route)
+    }
+
+    /// Whether the answer of this call holds messages whose facts a menu entry's condition needs
+    /// ([`phoecord_core::message_facts`]): history, pins and search results, when a running plugin
+    /// has such an entry.
+    fn wants_message_facts(&self, method: &str, route: &str) -> bool {
+        method == "GET"
+            && message_facts::is_message_route(route)
+            && self.chain.has_menu_conditions()
+    }
+
+    /// An account a connection proved (its token) is one of this client's accounts.
+    fn know(&self, account: Option<u64>) {
+        if let Some(id) = account {
+            self.shared.account.lock().unwrap().known_ids.insert(id);
+        }
     }
 
     /// A REST request: plugins may rewrite `body`, answer it themselves or let it through.
@@ -195,6 +234,20 @@ impl Engine {
         query: Option<&str>,
         body: &mut Option<Val>,
     ) -> (RequestOutcome, Effects) {
+        self.on_request_as(None, method, route, query, body)
+    }
+
+    /// [`Engine::on_request_with_query`] for the request of one account (the owner of the REST
+    /// token, see [`account::token_user_id`]); `None` when it is unknown.
+    pub fn on_request_as(
+        &self,
+        session: Option<u64>,
+        method: &str,
+        route: &str,
+        query: Option<&str>,
+        body: &mut Option<Val>,
+    ) -> (RequestOutcome, Effects) {
+        self.know(session);
         let cfg = self.cfg();
         self.shared
             .dev
@@ -210,7 +263,9 @@ impl Engine {
             .lock()
             .unwrap()
             .record_request(method, route, body.as_ref());
-        let mut host = ProxyHost::new(&self.shared, &cfg).with_query(query);
+        let mut host = ProxyHost::new(&self.shared, &cfg)
+            .with_query(query)
+            .with_session(session);
         let outcome = self
             .chain
             .rest_request(&mut host, method, route, body.as_mut());
@@ -234,7 +289,7 @@ impl Engine {
         if matches!(outcome, RequestOutcome::Forward { .. })
             && let Some((channel, message)) = message_delete(method, route)
         {
-            let local = self.local_delete(channel, message);
+            let local = self.local_delete(session, channel, message);
             effects.locals.extend(local.locals);
             effects.frames.extend(local.frames);
         }
@@ -246,7 +301,7 @@ impl Engine {
     /// optimistic removal in Phoenix is local and fires this same request at once (checked live,
     /// 2026-11-27), so the request is the moment. Only an observation: the payload never reaches
     /// the client, and a verdict on it does not stop the delete.
-    fn local_delete(&self, channel: u64, message: u64) -> Effects {
+    fn local_delete(&self, session: Option<u64>, channel: u64, message: u64) -> Effects {
         let guild = self
             .shared
             .account
@@ -258,7 +313,7 @@ impl Engine {
         let mut payload = local_delete_payload(channel, message, guild);
         let cfg = self.cfg();
         let mut extra = Vec::new();
-        let mut host = ProxyHost::new(&self.shared, &cfg);
+        let mut host = ProxyHost::new(&self.shared, &cfg).with_session(session);
         self.chain
             .dispatch(&mut host, LOCAL_DELETE_EVENT, &mut payload, &mut extra);
         extra.append(&mut host.locals);
@@ -286,7 +341,24 @@ impl Engine {
         status: u16,
         body: &mut Val,
     ) -> (bool, Effects) {
+        self.on_response_as(None, method, route, query, status, body)
+    }
+
+    /// [`Engine::on_response_with_query`] for the answer to one account's request.
+    pub fn on_response_as(
+        &self,
+        session: Option<u64>,
+        method: &str,
+        route: &str,
+        query: Option<&str>,
+        status: u16,
+        body: &mut Val,
+    ) -> (bool, Effects) {
         let cfg = self.cfg();
+        if status < 300 && self.wants_message_facts(method, route) {
+            let me = session.or(self.shared.account.lock().unwrap().user_id);
+            message_facts::see_response(route, body, me);
+        }
         self.shared
             .dev
             .remember("rest_response", format!("{method} {route}"), || {
@@ -297,7 +369,9 @@ impl Engine {
                     body: body.clone(),
                 }
             });
-        let mut host = ProxyHost::new(&self.shared, &cfg).with_query(query);
+        let mut host = ProxyHost::new(&self.shared, &cfg)
+            .with_query(query)
+            .with_session(session);
         let outcome = self
             .chain
             .rest_response(&mut host, method, route, status, body);
@@ -306,7 +380,14 @@ impl Engine {
     }
 
     /// A server → client payload: learn from it, then let plugins change it.
-    pub fn on_dispatch(&self, mut payload: Val) -> DispatchResult {
+    pub fn on_dispatch(&self, payload: Val) -> DispatchResult {
+        self.on_dispatch_as(None, payload)
+    }
+
+    /// [`Engine::on_dispatch`] for a dispatch that arrived on the gateway connection of `session`'s
+    /// account (`None`: unknown, the newest READY's account stands in). A `READY` names its own
+    /// account, whatever `session` says.
+    pub fn on_dispatch_as(&self, session: Option<u64>, mut payload: Val) -> DispatchResult {
         let cfg = self.cfg();
         let mut extra = Vec::new();
         let name = if payload.get("op").and_then(Val::as_i64) == Some(0) {
@@ -330,7 +411,18 @@ impl Engine {
                 payload: payload.clone(),
             });
         if let Some(d) = payload.get("d") {
-            self.shared.account.lock().unwrap().track(&name, d);
+            let ready_user = (name == "READY")
+                .then(|| d.id_at(&["user", "id"]))
+                .flatten();
+            let session = ready_user.or(session);
+            let me = {
+                let mut account = self.shared.account.lock().unwrap();
+                account.track(&name, d);
+                session.or(account.user_id)
+            };
+            if name.starts_with("MESSAGE_") && self.chain.has_menu_conditions() {
+                message_facts::see_dispatch(&name, d, me);
+            }
             if name == "READY" {
                 let (partial, total) = full_ready::partial_guilds(d);
                 if partial > 0 {
@@ -338,9 +430,11 @@ impl Engine {
                 } else {
                     tracing::debug!("READY: {total} guilds, all full");
                 }
+                self.log_ready_servers(d);
             }
         }
-        let mut host = ProxyHost::new(&self.shared, &cfg);
+        let session = ready_user_of(&name, &payload).or(session);
+        let mut host = ProxyHost::new(&self.shared, &cfg).with_session(session);
         let outcome = self
             .chain
             .dispatch(&mut host, &name, &mut payload, &mut extra);
@@ -359,8 +453,56 @@ impl Engine {
         }
     }
 
+    /// Says in the log which servers the client's cache held and which `READY` carried, so a
+    /// server the gateway left out shows by id (the plugins' models never see it).
+    fn log_ready_servers(&self, d: &Val) {
+        let (ready, unavailable) = full_ready::ready_guilds(d);
+        let missing = self.missing_guilds();
+        let ids = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let cached = self.shared.account.lock().unwrap().cached_guilds.len();
+        tracing::info!(
+            "READY: {} server(s) [{}], {} unavailable [{}]; the client's IDENTIFY held {cached}; \
+             held but not in READY: [{}]",
+            ready.len(),
+            ids(&ready),
+            unavailable.len(),
+            ids(&unavailable),
+            ids(&missing)
+        );
+    }
+
+    /// The servers the client's cache held that neither `READY` nor a `GUILD_CREATE` carried (yet).
+    pub fn missing_guilds(&self) -> Vec<u64> {
+        let account = self.shared.account.lock().unwrap();
+        account
+            .cached_guilds
+            .iter()
+            .copied()
+            .filter(|g| !account.seen_guilds.contains(g))
+            .collect()
+    }
+
+    /// Lets the plugins learn from a server payload that did not come over the gateway (a server
+    /// fetched over REST): it runs through the chain like a dispatch from Discord, and whatever
+    /// the chain answers is dropped, since the client already has the server (or never will).
+    pub fn learn(&self, name: &str, d: Val) {
+        let mut payload = Val::map();
+        payload.set("op", Val::Int(0));
+        payload.set("t", Val::Str(name.to_string()));
+        payload.set("d", d);
+        let _ = self.on_dispatch(payload);
+    }
+
     /// A client → server payload.
     pub fn on_send(&self, payload: &mut Val) -> SendResult {
+        self.on_send_as(None, payload)
+    }
+
+    /// [`Engine::on_send`] for a payload of one gateway connection's account. An `IDENTIFY`
+    /// names its account by its token, so the plugins see it as that account's even before `READY`.
+    pub fn on_send_as(&self, session: Option<u64>, payload: &mut Val) -> SendResult {
+        let session = identify_account(payload).or(session);
+        self.know(session);
         let cfg = self.cfg();
         let Some(op) = payload.get("op").and_then(Val::as_i64) else {
             return SendResult {
@@ -376,6 +518,12 @@ impl Engine {
                 op,
                 payload: payload.clone(),
             });
+        // The servers the client holds in its cache, before `full_ready` empties them: `READY` is
+        // expected to carry each of them.
+        let cached = full_ready::cached_guilds(payload);
+        if !cached.is_empty() {
+            self.shared.account.lock().unwrap().cached_guilds = cached;
+        }
         // Before the plugins, so they see the IDENTIFY that is actually sent.
         let full = cfg.phoenix.full_ready && {
             let dropped = full_ready::ask_full_ready(payload);
@@ -386,10 +534,11 @@ impl Engine {
             }
             dropped.is_some()
         };
-        let mut host = ProxyHost::new(&self.shared, &cfg);
+        let dms = cfg.is_enabled("pin_dms") && full_ready::ask_private_channels(payload);
+        let mut host = ProxyHost::new(&self.shared, &cfg).with_session(session);
         let outcome = self.chain.send(&mut host, op, payload);
         SendResult {
-            changed: full || outcome == Outcome::Changed,
+            changed: full || dms || outcome == Outcome::Changed,
             drop: matches!(outcome, Outcome::Dropped { .. } | Outcome::Replied { .. }),
             sends: host.sends,
             locals: host.locals,
@@ -496,6 +645,23 @@ pub fn queued_frame(op: i64, payload: Val) -> Val {
     v
 }
 
+/// The account a `READY` frame names.
+fn ready_user_of(name: &str, payload: &Val) -> Option<u64> {
+    (name == "READY")
+        .then(|| payload.id_at(&["d", "user", "id"]))
+        .flatten()
+}
+
+/// The account an `IDENTIFY` (op 2) frame's token belongs to; remembered as a known account.
+pub fn identify_account(payload: &Val) -> Option<u64> {
+    if payload.get("op").and_then(Val::as_i64) != Some(2) {
+        return None;
+    }
+    payload
+        .str_at(&["d", "token"])
+        .and_then(account::token_user_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +670,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("phoecord-test-engine-{}", std::process::id()));
         let chain = Chain::new(vec![Box::new(phoecord_plugins::no_track::NoTrack::new())]);
         Engine::new(chain, Shared::new(dir), Config::default())
+    }
+
+    #[test]
+    fn an_observer_runs_only_its_allowlist_and_keeps_to_it() {
+        let dir =
+            std::env::temp_dir().join(format!("phoecord-test-observer-{}", std::process::id()));
+        let chain = Chain::new(vec![
+            Box::new(phoecord_plugins::no_track::NoTrack::new()),
+            Box::new(phoecord_plugins::message_logger::MessageLogger::new()),
+        ]);
+        let mut cfg = Config::default();
+        cfg.set_enabled("no_track", true).unwrap();
+        cfg.set_enabled("message_logger", true).unwrap();
+        let e = Engine::new_observer(chain, Shared::read_only(dir), cfg.clone(), &["no_track"]);
+        assert_eq!(e.chain.enabled_ids(), vec!["no_track".to_string()]);
+        // A later config (the loader re-reads config.toml) cannot widen it.
+        e.apply(cfg);
+        assert_eq!(e.chain.enabled_ids(), vec!["no_track".to_string()]);
+        let mut off = Config::default();
+        off.set_enabled("no_track", false).unwrap();
+        off.set_enabled("message_logger", true).unwrap();
+        e.apply(off);
+        assert!(e.chain.enabled_ids().is_empty(), "a switch-off is followed");
+    }
+
+    #[test]
+    fn a_cached_server_ready_left_out_is_missing_until_its_guild_create() {
+        let e = engine();
+        let j = |s: &str| Val::from_json(serde_json::from_str(s).unwrap());
+        let mut identify = j(r#"{"op":2,"d":{"client_state":{"guild_versions":{"1":5,"2":9}}}}"#);
+        e.on_send(&mut identify);
+        e.on_dispatch(j(
+            r#"{"op":0,"t":"READY","d":{"user":{"id":"9"},"guilds":[{"id":"1"}]}}"#,
+        ));
+        assert_eq!(e.missing_guilds(), vec![2]);
+        e.learn("GUILD_CREATE", j(r#"{"id":"2","owner_id":"9","roles":[]}"#));
+        assert!(e.missing_guilds().is_empty());
     }
 
     #[test]
@@ -657,6 +860,54 @@ mod tests {
         e.chain.set_enabled(["blocks".to_string()]);
         let (outcome, _) = e.on_request("DELETE", "/channels/11/messages/50", &mut None);
         assert!(matches!(outcome, RequestOutcome::Reply { .. }));
+    }
+
+    #[test]
+    fn two_connections_each_dispatch_sees_its_own_account() {
+        use std::sync::{Arc, Mutex};
+        type Seen = Vec<(Option<u64>, Vec<u64>)>;
+        struct Probe(Arc<Mutex<Seen>>);
+        static M: std::sync::OnceLock<phoecord_core::Manifest> = std::sync::OnceLock::new();
+        impl phoecord_core::Plugin for Probe {
+            fn manifest(&self) -> &phoecord_core::Manifest {
+                M.get_or_init(|| phoecord_core::Manifest::new("probe", "probe", "0", ""))
+            }
+            fn wants(&self, e: &EventKind) -> bool {
+                matches!(e, EventKind::Dispatch { .. })
+            }
+            fn on_event(
+                &self,
+                h: &mut dyn phoecord_core::Host,
+                _: phoecord_core::Event<'_>,
+            ) -> phoecord_core::Verdict {
+                self.0.lock().unwrap().push((h.self_id(), h.self_ids()));
+                phoecord_core::Verdict::Pass
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dir =
+            std::env::temp_dir().join(format!("phoecord-test-two-conn-{}", std::process::id()));
+        let e = Engine::new(
+            Chain::new(vec![Box::new(Probe(seen.clone()))]),
+            Shared::new(dir),
+            Config::default(),
+        );
+        e.chain.set_enabled(["probe".to_string()]);
+        let ready = |id: &str| {
+            Val::from_json(serde_json::json!({"op":0,"t":"READY","d":{"user":{"id":id}}}))
+        };
+        let msg = Val::from_json(serde_json::json!({"op":0,"t":"MESSAGE_CREATE","d":{"id":"9"}}));
+        e.on_dispatch_as(Some(1), ready("1"));
+        e.on_dispatch_as(Some(2), ready("2"));
+        // A message on the first connection, after the second one's READY.
+        e.on_dispatch_as(Some(1), msg.clone());
+        e.on_dispatch_as(Some(2), msg.clone());
+        // A connection that is unknown falls back to the newest READY.
+        e.on_dispatch(msg);
+        let seen = seen.lock().unwrap().clone();
+        let ids: Vec<Option<u64>> = seen.iter().map(|s| s.0).collect();
+        assert_eq!(ids, vec![Some(1), Some(2), Some(1), Some(2), Some(2)]);
+        assert!(seen[2..].iter().all(|s| s.1 == vec![1, 2]));
     }
 
     #[test]

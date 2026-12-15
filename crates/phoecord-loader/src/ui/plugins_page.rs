@@ -1,6 +1,6 @@
 //! The **Plugins** page of PhoeCord's settings section (task 2.3.24) as plain data: search and a
-//! filter over the plugin cards, the dialog a card's cog opens with an editor for each setting,
-//! and removing a package behind a confirm step.
+//! filter over the plugin cards, the modal a card's cog or info icon opens (the plugin, and an
+//! editor for each setting), and removing a package behind a confirm step.
 //!
 //! The rows, controls and the edits written to `config.toml` are 2.3.3's ([`super::settings`]):
 //! this module arranges them as the new page and adds what the user types before it is an edit
@@ -13,7 +13,8 @@
 use super::packages::{self, RemoveConfirm};
 use super::settings::{self, Control, Edit, EditError, Row, Source, Stored};
 use phoecord_catalog::store::{Error, Store};
-use phoecord_core::{SettingKind, Val};
+use phoecord_core::{Layer, SettingKind, SettingSpec, Val};
+use std::collections::BTreeSet;
 
 /// The keys of the page's own strings, so a test can check both languages have them. The cards
 /// and the dialog also use [`settings::KEYS`].
@@ -24,6 +25,11 @@ pub const KEYS: &[&str] = &[
     "phoenix-plugins-filter-all",
     "phoenix-plugins-filter-on",
     "phoenix-plugins-filter-off",
+    "phoenix-plugins-filter-favorites",
+    "phoenix-plugins-filter-new",
+    "phoenix-plugins-filter-user",
+    "phoenix-plugins-filter-api",
+    "phoenix-plugins-filter-tags",
     "phoenix-plugins-settings",
     "phoenix-plugins-remove",
     "phoenix-plugins-add-item",
@@ -31,40 +37,77 @@ pub const KEYS: &[&str] = &[
     "phoenix-settings-install",
 ];
 
+/// Vencord's filter of the plugin list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Filter {
     #[default]
     All,
+    Favorites,
     On,
     Off,
+    /// Added since the page was last visited ([`super::plugin_marks`]).
+    New,
+    /// Installed packages.
+    User,
+    /// Plugins other plugins build on, which Vencord names `…API`.
+    Api,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 3] = [Filter::All, Filter::On, Filter::Off];
+    pub const ALL: [Filter; 7] = [
+        Filter::All,
+        Filter::Favorites,
+        Filter::On,
+        Filter::Off,
+        Filter::New,
+        Filter::User,
+        Filter::Api,
+    ];
 
     fn key(self) -> &'static str {
         match self {
             Filter::All => "phoenix-plugins-filter-all",
+            Filter::Favorites => "phoenix-plugins-filter-favorites",
             Filter::On => "phoenix-plugins-filter-on",
             Filter::Off => "phoenix-plugins-filter-off",
+            Filter::New => "phoenix-plugins-filter-new",
+            Filter::User => "phoenix-plugins-filter-user",
+            Filter::Api => "phoenix-plugins-filter-api",
         }
     }
 
-    pub fn keeps(self, enabled: bool) -> bool {
+    /// Whether the list shows the plugin of `row`, a `package` or built in.
+    fn keeps(self, row: &Row, package: bool, view: &View) -> bool {
         match self {
             Filter::All => true,
-            Filter::On => enabled,
-            Filter::Off => !enabled,
+            Filter::Favorites => view.favorites.contains(&row.id),
+            Filter::On => row.enabled,
+            Filter::Off => !row.enabled,
+            Filter::New => view.new.contains(&row.id),
+            Filter::User => package,
+            Filter::Api => row.name.ends_with("API"),
         }
     }
 }
 
-/// What the user has typed and picked at the top of the page.
+/// What the user has typed and picked at the top of the page, and what the page knows of the
+/// plugins from [`super::plugin_marks`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct View {
     pub query: String,
     pub filter: Filter,
+    pub favorites: BTreeSet<String>,
+    pub new: BTreeSet<String>,
+    /// The picked tags: a plugin is shown when it has every one of them.
+    pub tags: Vec<Layer>,
 }
+
+/// The tags a plugin can be filtered by, with their names.
+pub const TAGS: [(Layer, &str); 3] = [
+    (Layer::Network, "phoenix-plugins-tag-network"),
+    (Layer::Ui, "phoenix-plugins-tag-ui"),
+    (Layer::Theme, "phoenix-plugins-tag-theme"),
+];
 
 /// One plugin's card.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +124,7 @@ pub struct Card {
     pub rights: Vec<String>,
     /// Whether the card has a cog.
     pub has_settings: bool,
+    pub favorite: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,8 +169,13 @@ fn rows(src: &Source<'_>) -> impl Iterator<Item = (Row, bool)> {
 pub fn page(src: &Source<'_>, view: &View) -> Page {
     let ui = src.ui;
     let cards: Vec<Card> = rows(src)
-        .filter(|(r, _)| matches(r, &view.query) && view.filter.keeps(r.enabled))
+        .filter(|(r, package)| {
+            matches(r, &view.query)
+                && view.filter.keeps(r, *package, view)
+                && view.tags.iter().all(|t| r.layers.contains(t))
+        })
         .map(|(r, package)| Card {
+            favorite: view.favorites.contains(&r.id),
             has_settings: !r.controls.is_empty(),
             package,
             id: r.id,
@@ -152,12 +201,24 @@ pub fn page(src: &Source<'_>, view: &View) -> Page {
     }
 }
 
-/// What a card's cog opens: every setting of one plugin.
+/// What a card's cog or info icon opens (a modal since 0.9.3, as Vencord's `PluginModal`): the
+/// plugin as its card has it, and every setting of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dialog {
     pub id: String,
     pub name: String,
+    /// All of it: the card cuts it.
+    pub description: String,
+    pub byline: String,
+    pub crashed: Option<String>,
+    /// An installed WASM package: the modal can remove it.
+    pub package: bool,
+    pub rights: Vec<String>,
+    /// Empty for a plugin with no settings.
     pub fields: Vec<Field>,
+    pub authors: Vec<String>,
+    pub vencord: Option<String>,
+    pub layers: Vec<phoecord_core::Layer>,
 }
 
 /// One setting of the dialog.
@@ -171,13 +232,19 @@ pub struct Field {
     pub draft: Draft,
 }
 
-/// The settings dialog of plugin `id`; `None` for an unknown plugin or one with no settings.
+/// The modal of plugin `id`; `None` for an unknown plugin. One with no settings has one too, as
+/// Vencord's info icon opens.
 pub fn dialog(src: &Source<'_>, id: &str) -> Option<Dialog> {
-    let (row, _) = rows(src).find(|(r, _)| r.id == id)?;
-    if row.controls.is_empty() {
-        return None;
-    }
+    let (row, package) = rows(src).find(|(r, _)| r.id == id)?;
     Some(Dialog {
+        authors: row.authors,
+        vencord: row.vencord,
+        layers: row.layers,
+        description: row.description,
+        byline: row.byline,
+        crashed: row.crashed,
+        package,
+        rights: row.rights,
         fields: row
             .controls
             .into_iter()
@@ -242,6 +309,8 @@ pub struct Draft {
     pub input: Input,
     /// The value the plugin uses now.
     saved: Val,
+    /// For a number: the limits its value is brought into.
+    limits: (Option<f64>, Option<f64>),
     /// The file holds a broken value: saving even the shown one repairs it.
     broken: bool,
 }
@@ -270,6 +339,7 @@ impl Draft {
             key: control.key.clone(),
             input,
             saved: control.value.clone(),
+            limits: (control.min, control.max),
             broken: control.stored == Stored::Invalid,
         }
     }
@@ -280,7 +350,12 @@ impl Draft {
         match &self.input {
             Input::Switch(on) => Ok(Val::Bool(*on)),
             Input::Text(s) => settings::parse_input(SettingKind::Text, s),
-            Input::Number(s) => settings::parse_input(SettingKind::Number, s),
+            Input::Number(s) => {
+                let v = settings::parse_input(SettingKind::Number, s)?;
+                let spec = SettingSpec::new("x", SettingKind::Number, v.clone(), "x")
+                    .limits(self.limits.0, self.limits.1);
+                Ok(spec.clamped(&v))
+            }
             Input::Choice { options, selected } => selected
                 .and_then(|i| options.get(i))
                 .map(|(v, _)| v.clone())
@@ -383,6 +458,7 @@ mod tests {
         let view = View {
             query: query.into(),
             filter,
+            ..View::default()
         };
         with_source(config, |s| page(s, &view))
             .cards
@@ -406,7 +482,7 @@ mod tests {
                 s,
                 &View {
                     query: "zzz".into(),
-                    filter: Filter::All,
+                    ..View::default()
                 },
             )
         });
@@ -423,12 +499,47 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plugin_with_settings_has_a_cog() {
+    fn each_filter_keeps_its_own_plugins() {
+        let c = Config::default();
+        let view = |filter| View {
+            filter,
+            favorites: ["quiet".to_string()].into(),
+            new: ["every_kind".to_string()].into(),
+            ..View::default()
+        };
+        let ids = |filter| -> Vec<String> {
+            with_source(&c, |s| page(s, &view(filter)))
+                .cards
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert_eq!(ids(Filter::Favorites), ["quiet"]);
+        assert_eq!(ids(Filter::New), ["every_kind"]);
+        assert_eq!(ids(Filter::User), ["hello_wasm"]);
+        assert!(ids(Filter::Api).is_empty(), "no API plugin among these");
+        let stars: Vec<bool> = with_source(&c, |s| page(s, &view(Filter::All)))
+            .cards
+            .iter()
+            .map(|c| c.favorite)
+            .collect();
+        assert_eq!(stars, [false, false, true]);
+    }
+
+    #[test]
+    fn only_a_plugin_with_settings_has_a_cog_and_every_one_a_modal() {
         let c = Config::default();
         let p = with_source(&c, |s| page(s, &View::default()));
         let cog: Vec<bool> = p.cards.iter().map(|c| c.has_settings).collect();
         assert_eq!(cog, [false, true, false]);
-        assert!(with_source(&c, |s| dialog(s, "quiet")).is_none());
+        let quiet = with_source(&c, |s| dialog(s, "quiet")).expect("an info modal");
+        assert!(quiet.fields.is_empty() && !quiet.package);
+        assert_eq!(quiet.description, "Says nothing");
+        assert!(
+            with_source(&c, |s| dialog(s, "hello_wasm"))
+                .unwrap()
+                .package
+        );
         assert!(with_source(&c, |s| dialog(s, "ghost")).is_none());
         let d = with_source(&c, |s| dialog(s, "every_kind")).unwrap();
         assert_eq!(d.fields.len(), 6, "every setting");

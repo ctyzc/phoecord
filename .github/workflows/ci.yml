@@ -65,6 +65,30 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+      # 3.4.3: the loader's shared object links, stays out of a process that is not the client,
+      # and in a stand-in client (a small program named and placed like Phoenix) starts its
+      # worker and writes loader.log without disturbing the process.
+      - name: Linux loader smoke test (LD_PRELOAD)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p phoecord-loader
+          so="$PWD/target/debug/libphoecord_loader.so"
+          LD_PRELOAD="$so" /bin/true
+          d=$(mktemp -d)
+          mkdir -p "$d/phoenix-2.0.1/bin"
+          # A stand-in client of its own (Ubuntu's `sleep` is a multicall binary that dispatches on
+          # its name): sleeps for the seconds it is given.
+          printf '#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 1); return 0; }\n' > "$d/stand_in.c"
+          cc -o "$d/phoenix-2.0.1/bin/discord-phoenix" "$d/stand_in.c"
+          cp "$d/phoenix-2.0.1/bin/discord-phoenix" "$d/phoenix-2.0.1/bin/discord-desktop-crash-handler"
+          PHOECORD_DATA="$d/helper" LD_PRELOAD="$so" "$d/phoenix-2.0.1/bin/discord-desktop-crash-handler" 1
+          test ! -e "$d/helper/loader.log"
+          PHOECORD_DATA="$d/data" PHOECORD_TRANSPORT=proxy LD_PRELOAD="$so" \
+            "$d/phoenix-2.0.1/bin/discord-phoenix" 5
+          cat "$d/data/loader.log"
+          grep -q "phoecord-loader .* started in .*discord-phoenix" "$d/data/loader.log"
+          grep -q "launched with transport proxy" "$d/data/loader.log"
+          grep -q "client build: version 2.0.1" "$d/data/loader.log"
 
   sdk-example:
     name: SDK example (wasm32-wasip2)

@@ -545,6 +545,26 @@ impl<'a> BinaryFile<'a> {
         }
     }
 
+    /// The instruction set and calling convention the desktop locators read this file with:
+    /// Win64 for a Windows PE with `.pdata`, System V for a Linux ELF with `.eh_frame_hdr`
+    /// (task 3.4.2). `None` for anything else (Mach-O, arm64, no function table).
+    #[cfg(desktop_locators)]
+    #[must_use]
+    pub fn desktop_isa(&self) -> Option<crate::index::Isa> {
+        let image = self.image();
+        match (self, self.machine()) {
+            (Self::Pe(_), Machine::X86_64) if image.pdata.is_some() => {
+                Some(crate::index::Isa::X86_64 { win64: true })
+            }
+            (Self::Elf(_), Machine::X86_64) if image.eh_frame_hdr.is_some() => {
+                Some(crate::index::Isa::X86_64 { win64: false })
+            }
+            // macOS Phoenix: arm64 Mach-O, its functions from `LC_FUNCTION_STARTS` (P.89).
+            (Self::MachO(_), Machine::Aarch64) => Some(crate::index::Isa::Aarch64),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn image(&self) -> &Image<'a> {
         match self {

@@ -1,20 +1,20 @@
 //! HTTPS requests to Discord's API (everything that isn't the gateway websocket).
 
+use crate::pool::HostPool;
+use crate::timing;
 use crate::{Proxy, RequestOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::body::Incoming;
-use hyper::client::conn::http1::SendRequest;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use phoecord_core::Val;
 use phoecord_core::route::route_of;
-use rustls::pki_types::ServerName;
 use std::convert::Infallible;
 use std::io::Read;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
@@ -98,60 +98,30 @@ fn content_length(h: &HeaderMap) -> Option<u64> {
 fn is_json(h: &HeaderMap) -> bool {
     h.get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/json"))
+        .is_some_and(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v.starts_with("application/json") || v.contains("+json") || v.starts_with("text/json")
+        })
 }
 
-/// One kept-alive HTTPS connection to the real host, opened on first use and re-opened when it drops.
-pub struct Upstream {
-    host: String,
-    tls: Arc<rustls::ClientConfig>,
-    route: Option<crate::egress::Upstream>,
-    sender: tokio::sync::Mutex<Option<SendRequest<Body>>>,
-}
+/// The biggest body of a message write that has no JSON or multipart content type that is read
+/// to look for JSON (a message's JSON is a few KiB).
+const MAX_SNIFF: u64 = 1024 * 1024;
 
-impl Upstream {
-    pub fn new(
-        host: String,
-        tls: Arc<rustls::ClientConfig>,
-        route: Option<crate::egress::Upstream>,
-    ) -> Upstream {
-        Upstream {
-            host,
-            tls,
-            route,
-            sender: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    async fn connect(&self) -> Result<SendRequest<Body>> {
-        let tcp = crate::egress::connect(self.route.as_ref(), &self.host, 443)
-            .await
-            .with_context(|| format!("connecting to {}", self.host))?;
-        tcp.set_nodelay(true).ok();
-        let name = ServerName::try_from(self.host.clone())?;
-        let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
-            .connect(name, tcp)
-            .await?;
-        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::debug!("upstream connection closed: {e}");
-            }
-        });
-        Ok(sender)
-    }
-
-    async fn send(&self, req: Request<Body>) -> Result<Response<Incoming>> {
-        let mut guard = self.sender.lock().await;
-        if guard.as_ref().is_none_or(|s| s.is_closed()) {
-            *guard = Some(self.connect().await?);
-        }
-        let s = guard.as_mut().unwrap();
-        if s.ready().await.is_err() {
-            *guard = Some(self.connect().await?);
-        }
-        Ok(guard.as_mut().unwrap().send_request(req).await?)
-    }
+/// A one-line description of a request body's framing, for the log (never its content).
+fn framing(h: &HeaderMap) -> String {
+    let get = |n: header::HeaderName| {
+        h.get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-")
+            .to_string()
+    };
+    format!(
+        "content-type {:?}, content-length {}, content-encoding {}",
+        get(header::CONTENT_TYPE),
+        get(header::CONTENT_LENGTH),
+        get(header::CONTENT_ENCODING)
+    )
 }
 
 /// A response made here instead of by Discord: a plugin's `Reply` (JSON body optional).
@@ -173,7 +143,7 @@ fn local_reply(status: u16, body: Option<Val>) -> Response<Body> {
 
 pub async fn handle(
     app: Arc<Proxy>,
-    up: Arc<Upstream>,
+    up: Arc<HostPool>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
     let what = format!("{} {}", req.method(), req.uri().path());
@@ -190,13 +160,14 @@ pub async fn handle(
 
 async fn forward(
     app: Arc<Proxy>,
-    up: Arc<Upstream>,
+    up: Arc<HostPool>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
+    let started = Instant::now();
     let (mut parts, body) = req.into_parts();
     // ShowConnections' bundled icons (2.4.17): answered here, never sent to Discord.
     if parts.method == hyper::Method::GET
-        && up.host == "discord.com"
+        && up.host() == "discord.com"
         && let Some(png) = phoecord_plugins::show_connections::local_icon(parts.uri.path())
     {
         let mut r = Response::new(full(Bytes::from_static(png)));
@@ -209,9 +180,15 @@ async fn forward(
         return Ok(r);
     }
     // Keep the client's session headers in memory, for `Host::rest`.
-    app.net.observe(&up.host, parts.uri.path(), &parts.headers);
+    app.net.observe(up.host(), parts.uri.path(), &parts.headers);
     let method = parts.method.as_str().to_string();
     let route = route_of(parts.uri.path());
+    // The account of the token this request carries (several accounts share this proxy).
+    let session = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(phoecord_transport::account::token_user_id);
     // Plugins see the path as `route` and the query only through `Host::request_query`.
     let query = parts.uri.query().map(str::to_string);
 
@@ -219,6 +196,7 @@ async fn forward(
     let mut stream = Some(body);
     let mut json = None;
     let mut multipart = false;
+    let mut sniffed = false;
     // A message send or edit with files (2.4.2 a): plugins see and may change `payload_json`.
     let mut form: Option<crate::multipart::Form> = None;
     if app.wants_request(&method, &route) {
@@ -240,6 +218,46 @@ async fn forward(
             form = crate::multipart::Form::parse(&ct, &b);
             json = form.as_ref().and_then(crate::multipart::Form::payload_json);
             multipart = json.is_some();
+            if json.is_none() {
+                // Plugins that read message sends (NoReplyMention, TextReplace...) see nothing
+                // of this one: say what it looks like.
+                let names = form.as_ref().map_or_else(
+                    || "unparsed".to_string(),
+                    |f| {
+                        f.parts
+                            .iter()
+                            .map(|p| p.name().unwrap_or_else(|| "?".into()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                );
+                tracing::info!(
+                    "message write body not read: {method} {route}: multipart without payload_json (parts: {names}); {}",
+                    framing(&parts.headers)
+                );
+            }
+            kept = Some(b);
+        } else if is_message_write(&method, &route)
+            && !ct.to_ascii_lowercase().starts_with("multipart/")
+            && content_length(&parts.headers).is_none_or(|n| n <= MAX_SNIFF)
+        {
+            // A message write that does not say it is JSON: look at the body (Phoenix's client
+            // may leave the content type out). JSON found is read as if it had said so.
+            let b = stream.take().unwrap().collect().await?.to_bytes();
+            json = serde_json::from_slice(&b).ok().map(Val::from_json);
+            if json.is_some() {
+                sniffed = true;
+                tracing::info!(
+                    "message write body read as JSON without a JSON content type: {method} {route}; {}",
+                    framing(&parts.headers)
+                );
+            } else {
+                tracing::info!(
+                    "message write body not read: {method} {route}: {} bytes that are no JSON; {}",
+                    b.len(),
+                    framing(&parts.headers)
+                );
+            }
             kept = Some(b);
         } else if method == "POST" && route == "/interactions" && ct.starts_with("multipart/") {
             // Slash command interactions: plugins read `payload_json`; the body is never edited.
@@ -250,10 +268,13 @@ async fn forward(
         }
     }
 
-    let changed = match app.on_request_with_query(&method, &route, query.as_deref(), &mut json) {
+    let read = started.elapsed();
+    let chain_at = Instant::now();
+    let changed = match app.on_request_as(session, &method, &route, query.as_deref(), &mut json) {
         RequestOutcome::Reply { status, body } => return Ok(local_reply(status, body)),
         RequestOutcome::Forward { changed } => changed,
     };
+    let chain = chain_at.elapsed();
 
     let rebuilt = match (&form, &json) {
         (Some(f), Some(v)) if changed && multipart => f.rebuild(v),
@@ -272,6 +293,12 @@ async fn forward(
             parts
                 .headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(b.len()));
+            if sniffed {
+                parts.headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
             full(b)
         }
         (_, _, Some(b), _) => full(b),
@@ -280,6 +307,7 @@ async fn forward(
     };
 
     strip_hop_by_hop(&mut parts.headers);
+    let path = parts.uri.path().to_string();
     let pq = parts
         .uri
         .path_and_query()
@@ -293,12 +321,25 @@ async fn forward(
             .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     }
 
-    let resp = up.send(Request::from_parts(parts, out)).await?;
+    let (resp, sent) = up.send(Request::from_parts(parts, out)).await?;
     let (mut rp, rb) = resp.into_parts();
     let status = rp.status.as_u16();
+    let log = |answer: Option<std::time::Duration>| {
+        timing::rest(&timing::Rest {
+            method: &method,
+            route: &route,
+            status,
+            total: started.elapsed(),
+            read,
+            chain,
+            sent,
+            answer,
+        })
+    };
     strip_hop_by_hop(&mut rp.headers);
 
     if wants_response && rp.status.is_success() && is_json(&rp.headers) {
+        let answer_at = Instant::now();
         let raw = rb.collect().await?.to_bytes();
         let gz = rp
             .headers
@@ -314,21 +355,63 @@ async fn forward(
         let mut plain = plain;
         if let Ok(j) = serde_json::from_slice(&plain) {
             let mut v = Val::from_json(j);
-            if app.on_response_with_query(&method, &route, query.as_deref(), status, &mut v) {
+            if app.on_response_as(session, &method, &route, query.as_deref(), status, &mut v) {
                 plain = Bytes::from(serde_json::to_vec(&v.to_json())?);
             }
+            crate::profile_cache::remember(&path, query.as_deref(), &v);
         }
         rp.headers.remove(header::CONTENT_ENCODING);
         rp.headers
             .insert(header::CONTENT_LENGTH, HeaderValue::from(plain.len()));
+        log(Some(answer_at.elapsed()));
         return Ok(Response::from_parts(rp, full(plain)));
     }
+    log(None);
     Ok(Response::from_parts(rp, incoming(rb)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_type(ct: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(ct) = ct {
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn json_content_types_in_any_case_and_form() {
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "Application/JSON",
+            "application/vnd.discord+json",
+        ] {
+            assert!(is_json(&with_type(Some(ct))), "{ct}");
+        }
+        for ct in [
+            None,
+            Some("text/plain"),
+            Some("multipart/form-data; boundary=x"),
+        ] {
+            assert!(!is_json(&with_type(ct)), "{ct:?}");
+        }
+    }
+
+    #[test]
+    fn framing_names_the_headers_and_never_the_body() {
+        let mut h = with_type(Some("application/octet-stream"));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(42));
+        let f = framing(&h);
+        assert!(
+            f.contains("application/octet-stream") && f.contains("42"),
+            "{f}"
+        );
+        assert!(framing(&HeaderMap::new()).contains("content-type \"-\""));
+    }
 
     #[test]
     fn reads_payload_json_from_multipart() {

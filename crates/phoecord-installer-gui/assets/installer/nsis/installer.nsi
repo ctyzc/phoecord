@@ -522,6 +522,19 @@ SectionEnd
   ${EndIf}
 !macroend
 
+; PhoeCord: `/LAUNCHCLIENT` runs `phoecord resume-launch`, which reads the arguments the launch
+; kept in `<data>\updates\relaunch.json` (task 2.4.5, owner 2026-12-11).
+!macro PhoeCordResumeLaunch
+  ClearErrors
+  ${GetOptions} $CMDLINE "/LAUNCHCLIENT" $R0
+  ${IfNot} ${Errors}
+  ${AndIf} ${FileExists} "$INSTDIR\phoecord.exe"
+    ; Hidden: phoecord.exe is a console program and a plain `Exec` opens a console window that
+    ; the user then sees through the whole start (owner, 2026-12-13).
+    ExecShell "open" '$INSTDIR\phoecord.exe' 'resume-launch' SW_HIDE
+  ${EndIf}
+!macroend
+
 Section Install
   SetOutPath $INSTDIR
 
@@ -534,6 +547,22 @@ Section Install
   ; PhoeCord: the loader goes into its own folder, never next to phoecord.exe, where the DLL
   ; search order would load it into PhoeCord's own programs (ruling Q3).
   CreateDirectory "$INSTDIR\loader"
+  ; A running Discord Phoenix has the loader mapped, so the file cannot be overwritten ("cannot
+  ; open the file for writing"). Windows lets a mapped DLL be renamed: the old one moves aside
+  ; under a temporary name, the running client keeps it until it exits, and the new one is used
+  ; from the next start. Leftovers of earlier updates go first; those still mapped stay, and are
+  ; deleted at the next reboot.
+  Delete "$INSTDIR\loader\*.tmp"
+  ${If} ${FileExists} "$INSTDIR\loader\version.dll"
+    ClearErrors
+    Delete "$INSTDIR\loader\version.dll"
+    ${If} ${Errors}
+      GetTempFileName $R1 "$INSTDIR\loader"
+      Delete $R1
+      Rename "$INSTDIR\loader\version.dll" $R1
+      Delete /REBOOTOK $R1
+    ${EndIf}
+  ${EndIf}
   File "/oname=loader\version.dll" "${PHOECORDLOADERSRC}"
 
   ; Create resources directory structure
@@ -628,8 +657,20 @@ Function .onInstSuccess
   ClearErrors
   ${GetOptions} $CMDLINE "/LAUNCHPROXY" $R0
   IfErrors proxy_done 0
-    Exec '"$INSTDIR\phoecord.exe" run'
+    ExecShell "open" '$INSTDIR\phoecord.exe' 'run' SW_HIDE
+    ; The client's launch below finds this proxy instead of starting its own.
+    Sleep 1500
   proxy_done:
+
+  ; PhoeCord: `/LAUNCHCLIENT` (an update `phoecord launch` handed over to) starts Discord the way
+  ; that click asked, through the new phoecord.exe.
+  !insertmacro PhoeCordResumeLaunch
+FunctionEnd
+
+; PhoeCord: an update that fails still ends the user's click with Discord open, through the
+; phoecord.exe that is there.
+Function .onInstFailed
+  !insertmacro PhoeCordResumeLaunch
 FunctionEnd
 
 Function un.onInit

@@ -1,15 +1,18 @@
-//! PhoeCord native loader (UI layer). Windows first.
+//! PhoeCord native loader (UI layer). Windows first; Linux as an `LD_PRELOAD` shared object
+//! ([`linux`], task 3.4.3).
 //!
 //! Built as a `cdylib` named like a system DLL the client loads from its own folder (`version.dll`
-//! or `winhttp.dll`). Every export is forwarded to the system copy ([`proxy_dll`]); on a worker
+//! or `winhttp.dll`), or on Linux as `libphoecord_loader.so`, which `phoecord launch` preloads
+//! into Phoenix and whose constructor stands in for `DllMain`. Every export is forwarded to the system copy ([`proxy_dll`]); on a worker
 //! thread ([`entry`]) the loader identifies the client build ([`version`]), loads the signature
 //! tables ([`signatures`]), finds client functions by AOB signature ([`aob`]) and installs hooks
 //! ([`hook`]). Nothing here is needed for network plugins: if a signature misses after a Discord
 //! update, the loader turns the UI layer off and the proxy keeps working (docs/ARCHITECTURE.md,
 //! "Degradation").
 //!
-//! Everything that touches Win32 is `#[cfg(windows)]`; the parsing and resolution logic is
-//! platform-independent and tested on every OS.
+//! Everything that touches Win32 is `#[cfg(windows)]`, everything that touches Linux is
+//! `#[cfg(target_os = "linux")]`; the parsing and resolution logic is platform-independent and
+//! tested on every OS.
 //!
 //! Status: stage 1.5.1–1.5.5 (prototype): export forwarding, `DllMain` + worker, version detection,
 //! signatures, detours, and the IPC to the proxy ([`ipc`], [`pipe`]). Survival of client updates
@@ -33,21 +36,41 @@ pub mod choice;
 /// Phoenix's transport (2.2.8).
 #[path = "hooks/found.rs"]
 pub mod found;
+pub mod iat;
 #[cfg(windows)]
 pub mod inject;
 pub mod ipc;
+/// The Linux loader (3.4.3): its constructor, memory, image and the stop-the-world of the hooks.
+/// The parsing parts build on every OS.
+pub mod linux;
 pub mod locators;
 pub mod log;
+/// The macOS loader (P.89): its constructor, the arm64 detours and the re-signed copy it runs in.
+/// The parsing parts build on every OS.
+pub mod macos;
+/// oneko's cat window (P.79).
+pub mod oneko_window;
+/// A server's owner the gateway never told, asked of the proxy.
+#[cfg(feature = "dll")]
+pub mod owner_fetch;
 pub mod pe;
 pub mod plan;
+/// Portable mode's credential store (M8).
+pub mod portable_store;
 pub mod signatures;
 pub mod structural;
 pub mod supported;
+pub mod taskbar;
 pub mod theme;
 pub mod ui;
 pub mod version;
 
 #[cfg(windows)]
+pub mod pipe;
+/// The loader ↔ proxy IPC over a per-user Unix domain socket (3.4.3): the same API as the named
+/// pipe.
+#[cfg(unix)]
+#[path = "pipe_unix.rs"]
 pub mod pipe;
 
 /// In-process hooks: locators, panic guards and the bridge to `Engine` (tasks 2.2.2, 2.2.3).
@@ -58,9 +81,33 @@ pub mod hooks;
 #[cfg(feature = "dll")]
 pub mod transport;
 
+/// The read-only gateway observer of a proxy launch: what the inflate hook feeds (task 2.4.28).
+#[cfg(feature = "dll")]
+pub mod observer;
+
+/// The worker's steps shared by the Windows and Linux loaders (task 3.4.4).
+#[cfg(all(native_hooks, feature = "dll"))]
+pub mod worker;
+
 /// The in-process `Network` behind plugins' `rest` and `fetch` (task 2.2.7).
 #[cfg(feature = "dll")]
 pub mod net;
+
+/// Saving an attachment to the Downloads folder (P.49, DirectFileDownload).
+#[cfg(any(feature = "dll", feature = "player"))]
+pub mod download;
+
+/// ImageZoom's lens over the client's viewer (2.3.18).
+#[cfg(feature = "dll")]
+pub mod lens_window;
+/// PictureInPicture's window: a message's video in a small window over the others (2.3.18).
+/// In the DLL for the in-process transport, and with `player` in the CLI for the proxy's.
+#[cfg(any(feature = "dll", feature = "player"))]
+pub mod video_window;
+
+/// Links, apps, the clipboard and the rest of what a menu entry does outside the client.
+#[cfg(any(feature = "dll", feature = "player"))]
+pub mod shell;
 
 /// Starting the in-process transport in a launch that chose it: the engine from `config.toml`,
 /// the transport, the clock and the `send` detour (task 2.2.7).
@@ -69,7 +116,17 @@ pub mod start;
 
 #[cfg(all(windows, feature = "dll"))]
 pub mod entry;
-#[cfg(all(windows, feature = "dll"))]
+#[cfg(all(
+    any(
+        windows,
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ),
+    feature = "dll"
+))]
 pub mod hook;
+/// The microphone VoiceMessages records from (P.14).
+#[cfg(all(windows, feature = "dll"))]
+pub mod microphone;
 #[cfg(all(windows, feature = "dll"))]
 pub mod proxy_dll;

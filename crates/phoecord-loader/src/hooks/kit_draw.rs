@@ -7,10 +7,15 @@
 //! **Not run on Phoenix** (2.5.1): none of this has been seen painted.
 
 use super::element::{Block, Builders, Child, Click, Hover as BlockHover, intern};
-use super::style::{Align, Border, Direction, Edges, Hsla, Length, Style};
-use crate::ui::kit::{Axis, Boxed, Hover, Node, Size, Surface, Tone};
+use super::style::{Align, Border, Direction, Edges, Hsla, Justify, Length, Style};
+use crate::ui::kit::{
+    Axis, Boxed, CHIP_WIDTH, Hover, ICON_BUTTON, Node, Size, Surface, TYPING_INDENT, TYPING_LIFT,
+    TYPING_LINE, Tone,
+};
 
 /// How opaque each surface's tint is.
+/// The dark theme's popout colour: the client's theme is not known here.
+const FLOATING_FILL: u32 = 0x232428;
 const CARD_FILL: f32 = 0.06;
 const CARD_EDGE: f32 = 0.22;
 const QUOTE_FILL: f32 = 0.05;
@@ -40,6 +45,18 @@ pub fn surface_style(surface: Surface, axis: Axis, gap: f32) -> Style {
     };
     match surface {
         Surface::Plain => base,
+        Surface::Inset => Style {
+            padding: Some(Edges::xy(16.0, 8.0)),
+            ..base
+        },
+        Surface::Floating => Style {
+            padding: Some(Edges::xy(12.0, 10.0)),
+            margin: Some(Edges::xy(0.0, 8.0)),
+            background: Some(Hsla::rgb(FLOATING_FILL, 1.0)),
+            border: tint(Tone::Muted, CARD_EDGE).map(|color| Border { width: 1.0, color }),
+            radius: Some(8.0),
+            ..base
+        },
         Surface::Card(tone) => Style {
             padding: Some(Edges::xy(12.0, 8.0)),
             background: tint(tone, CARD_FILL),
@@ -73,9 +90,67 @@ pub fn surface_style(surface: Surface, axis: Axis, gap: f32) -> Style {
             pointer: true,
             ..base
         },
+        Surface::Chip => Style {
+            width: Some(Length::Px(CHIP_WIDTH)),
+            padding: Some(Edges::xy(2.0, 3.0)),
+            justify: Some(Justify::Center),
+            background: tint(Tone::Muted, BUTTON_FILL),
+            radius: Some(8.0),
+            pointer: true,
+            ..base
+        },
+        Surface::IconButton => Style {
+            width: Some(Length::Px(ICON_BUTTON)),
+            height: Some(Length::Px(ICON_BUTTON)),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            radius: Some(4.0),
+            shrink: Some(0.0),
+            pointer: true,
+            ..base
+        },
+        Surface::IconSwitch(tone) => Style {
+            width: Some(Length::Px(ICON_BUTTON)),
+            height: Some(Length::Px(ICON_BUTTON)),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            radius: Some(4.0),
+            shrink: Some(0.0),
+            pointer: true,
+            background: tint(tone, 1.0),
+            ..base
+        },
+        Surface::RailIcon => Style {
+            width: Some(Length::Px(ICON_BUTTON)),
+            height: Some(Length::Px(ICON_BUTTON)),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            background: tint(Tone::Muted, BUTTON_FILL),
+            radius: Some(ICON_BUTTON / 2.0),
+            shrink: Some(0.0),
+            pointer: true,
+            ..base
+        },
+        Surface::Centered => Style {
+            align: Some(Align::Center),
+            ..base
+        },
         Surface::Link(tone) => Style {
             text_color: ink(tone),
             pointer: true,
+            ..base
+        },
+        Surface::TypingLine => Style {
+            align: Some(Align::Center),
+            height: Some(Length::Px(TYPING_LINE)),
+            max_height: Some(Length::Px(TYPING_LINE)),
+            // Native line has a clear gap above the composer: lift ours by it.
+            margin: Some(Edges {
+                top: 0.0,
+                right: 0.0,
+                bottom: TYPING_LIFT,
+                left: TYPING_INDENT,
+            }),
             ..base
         },
         Surface::Dot { tone, size } => Style {
@@ -84,6 +159,12 @@ pub fn surface_style(surface: Surface, axis: Axis, gap: f32) -> Style {
             radius: Some(size / 2.0),
             background: tint(tone, 1.0),
             shrink: Some(0.0),
+            ..base
+        },
+        Surface::Backing(tone) => Style {
+            padding: Some(Edges::xy(3.0, 3.0)),
+            background: tint(tone, 1.0),
+            radius: Some(6.0),
             ..base
         },
         Surface::Wash(tone) => Style {
@@ -158,6 +239,24 @@ impl KitDraw<'_> {
             Node::Image { url, width, height } => {
                 // SAFETY: forwarded from the caller's contract.
                 unsafe { self.builders.image(url, *width, *height) }
+            }
+            Node::Icon {
+                path,
+                size,
+                color,
+                text,
+            } => {
+                // SAFETY: forwarded from the caller's contract.
+                unsafe { self.builders.icon(path, *size, *color) }.or_else(|| {
+                    // SAFETY: as above.
+                    unsafe {
+                        self.draw(&Node::Text {
+                            text: text.clone(),
+                            tone: Tone::Muted,
+                            size: Size::Caption,
+                        })
+                    }
+                })
             }
             Node::Box(b) => {
                 let mut children = Vec::with_capacity(b.children.len() + 1);

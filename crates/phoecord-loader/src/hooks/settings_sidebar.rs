@@ -23,12 +23,14 @@
 //!
 //! **Not run on Phoenix** (2.5.1).
 
+use super::ProcessMemory;
 use super::abi::Memory;
-use super::detour::ProcessMemory;
 use super::element::{SharedString, Two, intern};
 use super::guard::{Breaker, LogFn};
 use super::settings_host::Host;
-use crate::hook::{HookError, HookSet};
+use crate::hook::HookError;
+#[cfg(windows)]
+use crate::hook::HookSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -46,11 +48,69 @@ const ROW_VTABLE: usize = 0x58;
 /// In a page row: the icon (`u16`) and whether it is shown as selected.
 const ROW_ICON: usize = 0xa0;
 const ROW_SELECTED: usize = 0xa2;
-/// The click closure of a page row: a context (`0x30` bytes), a weak handle to the view
-/// (`0x20`), then the page it goes to.
-pub const CAPTURES_LEN: usize = 0x58;
-const CAPTURES_WEAK: usize = 0x30;
-const CAPTURES_PAGE: usize = 0x50;
+/// The click closure of a page row: a context (`0x30` bytes on 0.1.0.2208, `0x38` on 0.1.0.2498:
+/// one more counted pointer), a weak handle to the view (`0x20`), then the page it goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureLayout {
+    pub len: usize,
+    /// Where the weak handle starts (the context's size).
+    pub weak: usize,
+    pub page: usize,
+    /// The counted pointers of the context (their `Arc`s are the ones the context's clone
+    /// function increments).
+    pub counted: &'static [usize],
+}
+
+/// 0.1.0.2208 (`ken` 2.3.24): the context's counted pointers are at `+0x08` and `+0x20`.
+pub const CAPTURES_2208: CaptureLayout = CaptureLayout {
+    len: 0x58,
+    weak: 0x30,
+    page: 0x50,
+    counted: &[0x08, 0x20],
+};
+
+/// 0.1.0.2498 (2.4.21), read from the row builder (`push 0x60` for the copy and its vtable's
+/// size), the context clone (`0x1127946`: counted pointers at `+0x08`, `+0x20` and `+0x28`, plain
+/// words at `+0x10`, `+0x18`, `+0x30`), the click call (`lea r14, [rcx+0x38]` for the weak handle,
+/// `lea r13, [rcx+0x58]` for the page) of the page row's vtable.
+pub const CAPTURES_2498: CaptureLayout = CaptureLayout {
+    len: 0x60,
+    weak: 0x38,
+    page: 0x58,
+    counted: &[0x08, 0x20, 0x28],
+};
+
+/// The captures' layout of the build `file_version` (`None` for a build nobody checked).
+pub fn captures_for_build(file_version: Option<&str>) -> Option<CaptureLayout> {
+    match file_version? {
+        "0.1.0.2208" => Some(CAPTURES_2208),
+        "0.1.0.2498" => Some(CAPTURES_2498),
+        _ => structural_captures(),
+    }
+}
+
+/// The layout decoded from the running build's code (`phoecord_sigs::table::settings::captures`)
+/// for a build without a hand-written entry (2.0.101321 and 2.0.101329: the same as 0.1.0.2498's).
+/// Its counted offsets are leaked once.
+fn structural_captures() -> Option<CaptureLayout> {
+    static FOUND: OnceLock<Option<CaptureLayout>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let c = crate::structural::layouts()?
+            .sidebar_captures
+            .as_ref()
+            .ok()?
+            .clone();
+        (c.len <= CAPTURES_MAX && c.page < c.len && c.weak < c.page).then(|| CaptureLayout {
+            len: c.len,
+            weak: c.weak,
+            page: c.page,
+            counted: Box::leak(c.counted.into_boxed_slice()),
+        })
+    })
+}
+
+/// The largest click closure of any build, for the buffer that holds one.
+const CAPTURES_MAX: usize = 0x60;
 /// The kinds of item PhoeCord makes. A page row's own kind is 0 or 1.
 const HEADING: u32 = 2;
 const DIVIDER: u32 = 7;
@@ -68,16 +128,35 @@ pub enum PhoeCordPage {
     Plugins,
     Themes,
     Backup,
+    Experiments,
+    Sessions,
+    Implicit,
+    Quests,
 }
 
 impl PhoeCordPage {
     /// In the sidebar's order.
-    pub const ALL: [PhoeCordPage; 4] = [
+    pub const ALL: [PhoeCordPage; 8] = [
         PhoeCordPage::Main,
         PhoeCordPage::Plugins,
         PhoeCordPage::Themes,
         PhoeCordPage::Backup,
+        PhoeCordPage::Experiments,
+        PhoeCordPage::Sessions,
+        PhoeCordPage::Implicit,
+        PhoeCordPage::Quests,
     ];
+
+    /// The plugin whose page this is: listed only while it is on.
+    pub fn plugin(self) -> Option<&'static str> {
+        match self {
+            PhoeCordPage::Experiments => Some(crate::ui::plugin_pages::EXPERIMENTS),
+            PhoeCordPage::Sessions => Some(crate::ui::plugin_pages::SESSIONS),
+            PhoeCordPage::Implicit => Some(crate::ui::plugin_pages::IMPLICIT),
+            PhoeCordPage::Quests => Some(crate::ui::plugin_pages::QUESTS),
+            _ => None,
+        }
+    }
 
     /// The i18n key of the page's name, in the sidebar and as the page's heading.
     pub fn title_key(self) -> &'static str {
@@ -86,6 +165,10 @@ impl PhoeCordPage {
             PhoeCordPage::Plugins => "phoenix-sidebar-plugins",
             PhoeCordPage::Themes => "phoenix-sidebar-themes",
             PhoeCordPage::Backup => "phoenix-sidebar-backup",
+            PhoeCordPage::Experiments => "phoenix-sidebar-experiments",
+            PhoeCordPage::Sessions => "phoenix-sidebar-sessions",
+            PhoeCordPage::Implicit => "phoenix-sidebar-implicit",
+            PhoeCordPage::Quests => "phoenix-sidebar-quests",
         }
     }
 
@@ -96,21 +179,29 @@ impl PhoeCordPage {
             PhoeCordPage::Plugins => "phoecord-sidebar-plugins",
             PhoeCordPage::Themes => "phoecord-sidebar-themes",
             PhoeCordPage::Backup => "phoecord-sidebar-backup",
+            PhoeCordPage::Experiments => "phoecord-sidebar-experiments",
+            PhoeCordPage::Sessions => "phoecord-sidebar-sessions",
+            PhoeCordPage::Implicit => "phoecord-sidebar-implicit",
+            PhoeCordPage::Quests => "phoecord-sidebar-quests",
         }
     }
 
     /// The client page whose row lends its icon: developer, developer options, appearance, data
-    /// and privacy. No icon number is assumed.
+    /// and privacy, account, messaging permissions. No icon number is assumed.
     fn icon_of(self) -> u8 {
         match self {
             PhoeCordPage::Main => CARRIER,
             PhoeCordPage::Plugins => 23,
             PhoeCordPage::Themes => 11,
             PhoeCordPage::Backup => 2,
+            PhoeCordPage::Experiments => CARRIER,
+            PhoeCordPage::Sessions => 1,
+            PhoeCordPage::Implicit => 3,
+            PhoeCordPage::Quests => 11,
         }
     }
 
-    /// 1 to 4; 0 stands for no page of PhoeCord's.
+    /// 1 to 8; 0 stands for no page of PhoeCord's.
     const fn number(self) -> u8 {
         self as u8 + 1
     }
@@ -181,13 +272,13 @@ pub static SELECTION: Selection = Selection::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Labels {
     pub heading: &'static str,
-    pub pages: [&'static str; 4],
+    pub pages: [&'static str; 8],
 }
 
 impl Labels {
     /// `ui` gives a key's text. `None` when a string cannot be kept ([`intern`] is full).
     pub fn new(ui: &dyn Fn(&str) -> String) -> Option<Labels> {
-        let mut pages = [""; 4];
+        let mut pages = [""; 8];
         for (slot, page) in pages.iter_mut().zip(PhoeCordPage::ALL) {
             *slot = intern(&ui(page.title_key()))?;
         }
@@ -237,12 +328,13 @@ pub struct Sidebar {
     functions: Functions,
     /// The address a client page row carries.
     row_vtable: usize,
-    wrappers: &'static [VTable; 5],
+    wrappers: &'static [VTable; 9],
+    captures: CaptureLayout,
 }
 
 impl Sidebar {
     /// `row_vtable` is the address of the client's vtable of a page row's click. It is read, and
-    /// refused unless it is a closure of [`CAPTURES_LEN`] bytes.
+    /// refused unless it is a closure of [`CaptureLayout::len`] bytes.
     ///
     /// # Safety
     /// The functions must be the client's own, and `row_vtable` the vtable its row builder gives
@@ -251,19 +343,21 @@ impl Sidebar {
         mem: &dyn Memory,
         functions: Functions,
         row_vtable: usize,
+        captures: CaptureLayout,
     ) -> Result<Sidebar, SidebarError> {
         let mut words = [0usize; 6];
         for (i, word) in words.iter_mut().enumerate() {
             *word = read(mem, row_vtable + 8 * i)?;
         }
         let [drop_in_place, size, align, calls @ ..] = words;
-        if drop_in_place == 0 || size != CAPTURES_LEN || align != 8 || calls.contains(&0) {
+        if drop_in_place == 0 || size != captures.len || align != 8 || calls.contains(&0) {
             return Err(SidebarError::OtherVtable);
         }
         Ok(Sidebar {
             functions,
             row_vtable,
-            wrappers: wrappers(drop_in_place, calls)?,
+            wrappers: wrappers(drop_in_place, calls, captures.len)?,
+            captures,
         })
     }
 
@@ -279,15 +373,27 @@ impl Sidebar {
         mem: &dyn Memory,
         list: usize,
         labels: &Labels,
+        pages: &[PhoeCordPage],
         selected: Option<PhoeCordPage>,
     ) -> Result<(), SidebarError> {
         // Everything is read and checked before anything is written or called.
+        trace(|| format!("list {list:#x}: cap/ptr/len {}", words(list, 3)));
         let rows = self.page_rows(mem, list)?;
+        trace(|| {
+            format!(
+                "{} client rows; row vtable {:#x}: {}; captures layout {:?}",
+                rows.len(),
+                self.row_vtable,
+                words(self.row_vtable, 6),
+                self.captures
+            )
+        });
         let donor = rows
             .iter()
-            .find(|row| looks_like_captures(mem, row.captures))
+            .find(|row| looks_like_captures(mem, row.captures, &self.captures))
             .ok_or(SidebarError::NoPageRow)?;
         let (captures, donor_icon) = (donor.captures, donor.icon);
+        trace(|| format!("donor captures {captures:#x}: {}", words(captures, 12)));
         for row in &rows {
             let table = &self.wrappers[0];
             // SAFETY: the row is an item of the client's list, which is the client's to change
@@ -313,10 +419,19 @@ impl Sidebar {
                 .write(name)
         };
         for item in [&mut divider, &mut heading] {
+            trace(|| {
+                format!(
+                    "push {:#x} (list {}) item {}",
+                    self.functions.push as usize,
+                    words(list, 3),
+                    words(item.address(), 4)
+                )
+            });
             // SAFETY: forwarded from the caller's contract; each item is moved once.
             unsafe { (self.functions.push)(list, item.address()) };
+            trace(|| format!("pushed: list {}", words(list, 3)));
         }
-        for page in PhoeCordPage::ALL {
+        for &page in pages {
             let icon = rows
                 .iter()
                 .find(|row| row.page == page.icon_of())
@@ -340,9 +455,18 @@ impl Sidebar {
                     .add(ROW_VTABLE)
                     .cast::<usize>()
                     .write((&raw const *table) as usize);
+                trace(|| {
+                    format!(
+                        "push page {} item {}; vtable word {}",
+                        page.number(),
+                        words(item.address(), 4),
+                        words(item.address() + ROW_VTABLE, 1)
+                    )
+                });
                 (self.functions.push)(list, item.address());
             }
         }
+        trace(|| "section added".to_owned());
         Ok(())
     }
 
@@ -368,7 +492,7 @@ impl Sidebar {
                 continue;
             }
             let captures = read(mem, item + ROW_BOX)?;
-            let page = read(mem, captures + CAPTURES_PAGE)? as u8;
+            let page = read(mem, captures + self.captures.page)? as u8;
             let icon = read(mem, item + ROW_ICON)? as u16;
             rows.push(ClientRow {
                 item,
@@ -393,7 +517,8 @@ impl Sidebar {
         icon: u16,
         selected: bool,
     ) -> Item {
-        let mut copy = Captures([0; CAPTURES_LEN]);
+        let layout = self.captures;
+        let mut copy = Captures([0; CAPTURES_MAX]);
         let to = copy.0.as_mut_ptr() as usize;
         let id = page.element_id();
         // No capacity: the client copies the text and frees nothing.
@@ -407,9 +532,29 @@ impl Sidebar {
         // SAFETY: forwarded from the caller's contract. Each destination is as large as what is
         // written and aligned to 8 or more. The copy's counts pass to the box the builder makes.
         unsafe {
+            trace(|| {
+                format!(
+                    "clone_context {:#x} (to, {captures:#x})",
+                    self.functions.clone_context as usize
+                )
+            });
             (self.functions.clone_context)(to, captures);
-            (self.functions.clone_weak)(to + CAPTURES_WEAK, captures + CAPTURES_WEAK);
-            copy.0[CAPTURES_PAGE] = CARRIER;
+            trace(|| {
+                format!(
+                    "clone_weak {:#x}: weak {}",
+                    self.functions.clone_weak as usize,
+                    words(captures + layout.weak, 2)
+                )
+            });
+            (self.functions.clone_weak)(to + layout.weak, captures + layout.weak);
+            copy.0[layout.page] = CARRIER;
+            trace(|| {
+                format!(
+                    "row {:#x}: copy {}",
+                    self.functions.row as usize,
+                    words(to, 12)
+                )
+            });
             (self.functions.row)(
                 item.address(),
                 (&raw mut id) as usize,
@@ -420,6 +565,7 @@ impl Sidebar {
                 copy.0.as_ptr() as usize,
             );
         }
+        trace(|| format!("row built: item {}", words(item.address(), 22)));
         item
     }
 }
@@ -450,7 +596,7 @@ impl Item {
 }
 
 #[repr(C, align(16))]
-struct Captures([u8; CAPTURES_LEN]);
+struct Captures([u8; CAPTURES_MAX]);
 
 /// A `String` as the row builder reads it.
 #[repr(C)]
@@ -466,17 +612,16 @@ fn read(mem: &dyn Memory, at: usize) -> Result<usize, SidebarError> {
 
 /// Whether the box at `at` looks like a page row's click: a context tag of 0 or 1, the three
 /// counted pointers there, and a page the client has.
-fn looks_like_captures(mem: &dyn Memory, at: usize) -> bool {
+fn looks_like_captures(mem: &dyn Memory, at: usize, layout: &CaptureLayout) -> bool {
     let pointer = |offset: usize| {
         mem.word(at + offset)
             .is_some_and(|word| word != 0 && word % 8 == 0)
     };
     mem.word(at).is_some_and(|tag| tag <= 1)
-        && pointer(0x08)
-        && pointer(0x20)
-        && pointer(CAPTURES_WEAK + 8)
+        && layout.counted.iter().all(|offset| pointer(*offset))
+        && pointer(layout.weak + 8)
         && mem
-            .word(at + CAPTURES_PAGE)
+            .word(at + layout.page)
             .is_some_and(|page| (page as u8) < CLIENT_PAGES)
 }
 
@@ -491,7 +636,16 @@ unsafe extern "C-unwind" fn forward<const PAGE: u8, const SLOT: usize>(
     fourth: usize,
 ) -> usize {
     // Before the client's click, which draws again. Nothing here may unwind into the client.
-    let _ = std::panic::catch_unwind(|| SELECTION.select(PhoeCordPage::of_number(PAGE)));
+    let _ = std::panic::catch_unwind(|| {
+        let page = PhoeCordPage::of_number(PAGE);
+        SELECTION.select(page);
+        let plugin = page.and_then(PhoeCordPage::plugin);
+        if crate::ui::plugin_pages::selected(plugin) {
+            // The plugin answers from its own thread: watch the next frames for it.
+            // SAFETY: a click runs on the client's UI thread, outside a draw.
+            unsafe { crate::hooks::modal::watch_page(window) };
+        }
+    });
     let client = CLIENT_CALLS[SLOT].load(Ordering::Acquire);
     // SAFETY: a wrapper is only installed after `wrappers` stored the client's own function for
     // this slot, which takes what the wrapper was given.
@@ -506,20 +660,21 @@ fn calls<const PAGE: u8>() -> [usize; 3] {
     ]
 }
 
-/// PhoeCord's five vtables, made once for the client's one: the client rows' first, then each
-/// page's at its number.
+/// PhoeCord's vtables, made once for the client's one: the client rows' first, then each page's
+/// at its number (1 to 8), so one more than there are pages.
 fn wrappers(
     drop_in_place: usize,
     client: [usize; 3],
-) -> Result<&'static [VTable; 5], SidebarError> {
-    static WRAPPERS: OnceLock<(usize, [usize; 3], [VTable; 5])> = OnceLock::new();
-    let (made_drop, made_for, tables) = WRAPPERS.get_or_init(|| {
+    size: usize,
+) -> Result<&'static [VTable; 9], SidebarError> {
+    static WRAPPERS: OnceLock<(usize, [usize; 3], usize, [VTable; 9])> = OnceLock::new();
+    let (made_drop, made_for, made_size, tables) = WRAPPERS.get_or_init(|| {
         for (slot, call) in CLIENT_CALLS.iter().zip(client) {
             slot.store(call, Ordering::Release);
         }
         let table = |calls| VTable {
             drop_in_place,
-            size: CAPTURES_LEN,
+            size,
             align: 8,
             calls,
         };
@@ -529,10 +684,14 @@ fn wrappers(
             table(calls::<2>()),
             table(calls::<3>()),
             table(calls::<4>()),
+            table(calls::<5>()),
+            table(calls::<6>()),
+            table(calls::<7>()),
+            table(calls::<8>()),
         ];
-        (drop_in_place, client, tables)
+        (drop_in_place, client, size, tables)
     });
-    if (*made_drop, *made_for) != (drop_in_place, client) {
+    if (*made_drop, *made_for, *made_size) != (drop_in_place, client, size) {
         return Err(SidebarError::OtherVtable);
     }
     Ok(tables)
@@ -555,9 +714,11 @@ struct State {
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
+#[cfg(windows)]
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
 /// # Safety
 /// `list_function` must be the entry of the function the sidebar's render hands its finished list
 /// to, in `r9`, of this running client ([`crate::found::SettingsSidebar`]), and `sidebar` made
@@ -569,6 +730,15 @@ pub unsafe fn prepare(
     host: Arc<Host>,
     log: LogFn,
 ) -> Result<(), HookError> {
+    keep_state(sidebar, host, log)?;
+    // SAFETY: forwarded from the caller's contract; `entry` restores every argument register
+    // and jumps to the original with the stack as it was.
+    let hook = unsafe { set.add(list_function as *const (), entry as *const ()) }?;
+    ORIGINAL.store(hook.original() as usize, Ordering::Release);
+    Ok(())
+}
+
+fn keep_state(sidebar: Sidebar, host: Arc<Host>, log: LogFn) -> Result<(), HookError> {
     let state = State {
         log,
         breaker: Breaker::new("settings_sidebar"),
@@ -580,13 +750,175 @@ pub unsafe fn prepare(
             "the settings sidebar hook is already prepared".into(),
         ));
     }
-    // SAFETY: forwarded from the caller's contract; `entry` restores every argument register
-    // and jumps to the original with the stack as it was.
-    let hook = unsafe { set.add(list_function as *const (), entry as *const ()) }?;
-    ORIGINAL.store(hook.original() as usize, Ordering::Release);
     Ok(())
 }
 
+#[cfg(windows)]
+/// The slot the redirected list call (2.0.x) dispatches through: Control Flow Guard's
+/// `__guard_dispatch_icall_fptr`, which checks `rax` and jumps to it.
+static LIST_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// [`prepare`] for a build that inlines the list's function into the render (2.0.x): the
+/// section is added at the render's own call of the list's method instead
+/// (`crate::found::SidebarList::Call`). Only keeps the state: [`redirect_list_call`] patches
+/// the call once the other hooks are in.
+pub fn prepare_list_call(sidebar: Sidebar, host: Arc<Host>, log: LogFn) -> Result<(), HookError> {
+    keep_state(sidebar, host, log)
+}
+
+/// `call qword ptr [rip + disp32]`'s slot, read from its six bytes at `site`.
+pub fn call_slot(site: usize, code: [u8; 6]) -> Option<usize> {
+    let [0xFF, 0x15, a, b, c, d] = code else {
+        return None;
+    };
+    let disp = i32::from_le_bytes([a, b, c, d]) as isize;
+    (site + 6).checked_add_signed(disp)
+}
+
+/// The six bytes that replace the slot call at `site`: `call rel32` to `stub`, then a `nop`, so
+/// the callee returns to the `nop` and then to the instruction after the old call.
+pub fn call_patch(site: usize, stub: usize) -> Option<[u8; 6]> {
+    let rel = i32::try_from((stub as i64).checked_sub(site as i64 + 5)?).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xE8, a, b, c, d, 0x90])
+}
+
+#[cfg(windows)]
+/// Points the render's list call at `site` (`call qword ptr [rip + slot]`) to [`list_call_entry`]
+/// through a stub within its reach. Called after [`prepare_list_call`], once every other hook of
+/// the section is installed.
+///
+/// # Safety
+/// `site` must be the list call of this running client's sidebar render
+/// (`crate::found::SettingsSidebar` with `SidebarList::Call`), and [`prepare_list_call`] done.
+pub unsafe fn redirect_list_call(site: usize) -> Result<(), HookError> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if STATE.get().is_none() {
+        return Err(HookError::Detour(
+            "the settings sidebar list call has no state".into(),
+        ));
+    }
+    let mut code = [0u8; 6];
+    if !ProcessMemory.read(site, &mut code) {
+        return Err(HookError::Detour("the list call cannot be read".into()));
+    }
+    let slot = call_slot(site, code).ok_or_else(|| {
+        HookError::Detour(format!(
+            "the list call is not a call [rip + slot] ({code:02x?})"
+        ))
+    })?;
+    if ProcessMemory
+        .word(slot)
+        .is_none_or(|dispatch| dispatch == 0)
+    {
+        return Err(HookError::Detour(format!(
+            "the list call's slot {slot:#x} holds no function"
+        )));
+    }
+    LIST_SLOT.store(slot, Ordering::Release);
+    let stub = alloc_near(site)
+        .ok_or_else(|| HookError::Detour("no memory within reach of the list call".into()))?;
+    // `jmp qword ptr [rip + 0]` followed by the absolute address.
+    let mut jump = [0u8; 14];
+    jump[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    jump[6..].copy_from_slice(&(list_call_entry as *const () as u64).to_le_bytes());
+    // SAFETY: `stub` is a fresh read-write-execute page of ours, at least 14 bytes.
+    unsafe { std::ptr::copy_nonoverlapping(jump.as_ptr(), stub as *mut u8, jump.len()) };
+    let patch = call_patch(site, stub)
+        .ok_or_else(|| HookError::Detour("the stub is out of a call's reach".into()))?;
+    let patched = crate::hook::while_suspended(&[site], || {
+        let mut old_protect = 0;
+        // SAFETY: six bytes of the client's code at `site`, made writable for the write and
+        // restored; every other thread is suspended and none is inside the instruction.
+        unsafe {
+            if VirtualProtect(
+                site as *const _,
+                patch.len(),
+                PAGE_EXECUTE_READWRITE,
+                &mut old_protect,
+            ) == 0
+            {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), site as *mut u8, patch.len());
+            let mut tmp = 0;
+            VirtualProtect(site as *const _, patch.len(), old_protect, &mut tmp);
+            FlushInstructionCache(GetCurrentProcess(), site as *const _, patch.len());
+        }
+        true
+    })?;
+    if !patched {
+        return Err(HookError::Detour(
+            "the list call could not be made writable".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+/// Where the redirected list call lands, through the stub: the call's return address is on the
+/// stack and its first stack argument, the list, is 0x28 above it. Five pushes and
+/// `sub rsp, 0x20` keep the stack aligned for the call; every argument register and `rax` (the
+/// method Control Flow Guard's dispatch checks and jumps to) are restored and the dispatch is
+/// jumped to with the stack as the call left it, so the method returns to the call's next byte.
+#[unsafe(naked)]
+unsafe extern "C" fn list_call_entry() {
+    std::arch::naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "sub rsp, 0x20",
+        "mov rcx, qword ptr [rsp + 0x70]",
+        "call {hook}",
+        "add rsp, 0x20",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "mov r11, qword ptr [rip + {slot}]",
+        "jmp qword ptr [r11]",
+        hook = sym on_entry,
+        slot = sym LIST_SLOT,
+    );
+}
+
+#[cfg(windows)]
+/// A read-write-execute page within ±2 GiB of `near` (64 KiB steps, nearest first).
+fn alloc_near(near: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    const STEP: usize = 0x1_0000;
+    const RANGE: usize = 0x7000_0000;
+    let base = near & !(STEP - 1);
+    for k in 1..RANGE / STEP {
+        for addr in [base.checked_sub(k * STEP), base.checked_add(k * STEP)]
+            .into_iter()
+            .flatten()
+        {
+            // SAFETY: plain Win32 call; asking for a fixed address fails harmlessly when taken.
+            let p = unsafe {
+                VirtualAlloc(
+                    addr as *const _,
+                    STEP,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            };
+            if !p.is_null() {
+                return Some(p as usize);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 /// The list is the fourth argument. Four pushes and `sub rsp, 0x28` leave the stack aligned for
 /// the call; the original is then jumped to, so its stack arguments are where it looks for them.
 #[unsafe(naked)]
@@ -612,9 +944,32 @@ unsafe extern "C" fn entry() {
 
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
+/// The log of the live trace (`PHOECORD_DIAG_TRACE` set): every call and pointer the section
+/// uses is written just before it is used, so a crash leaves the last thing tried.
+static TRACE: OnceLock<LogFn> = OnceLock::new();
+
+fn trace(line: impl FnOnce() -> String) {
+    if let Some(log) = TRACE.get() {
+        log(&format!("settings trace: {}", line()));
+    }
+}
+
+fn words(at: usize, count: usize) -> String {
+    (0..count)
+        .map(|i| match ProcessMemory.word(at + i * 8) {
+            Some(w) => format!("{w:#x}"),
+            None => "??".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Called with the sidebar's finished list, before the original takes it.
 extern "C" fn on_entry(list: usize) {
     let Some(state) = STATE.get() else { return };
+    if std::env::var_os("PHOECORD_DIAG_TRACE").is_some() {
+        let _ = TRACE.set(state.log.clone());
+    }
     if !ENTERED.swap(true, Ordering::Relaxed) {
         (state.log)("settings sidebar: list hook entered (first call, before the original)");
     }
@@ -630,12 +985,13 @@ fn add_section(state: &State, list: usize) {
     let Some(labels) = state.host.sidebar_labels() else {
         return;
     };
+    let pages = state.host.sidebar_pages();
     // SAFETY: forwarded from `prepare`'s contract. This is the client's UI thread, inside the
     // sidebar's render, and the list has not been given to the original yet.
     let added = unsafe {
         state
             .sidebar
-            .extend(&ProcessMemory, list, &labels, SELECTION.current())
+            .extend(&ProcessMemory, list, &labels, &pages, SELECTION.current())
     };
     if !LOGGED.swap(true, Ordering::Relaxed) {
         (state.log)(&match added {
@@ -645,11 +1001,397 @@ fn add_section(state: &State, list: usize) {
     }
 }
 
+/// The method the render's `call reg` was to reach, kept by the stub that loads it (Linux), or by
+/// the stub its `blr` calls (macOS).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static LIST_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// How far around the render's `blr` the branches are read: none may land on it, since it becomes
+/// the second word of the redirect.
+#[cfg(target_os = "macos")]
+const BRANCH_WINDOW: usize = 0x4_0000;
+
+/// Whether a branch in the `code` read at `at` lands on `site`.
+#[cfg(target_os = "macos")]
+pub fn lands_on(code: &[u8], at: usize, site: usize) -> bool {
+    use phoecord_sigs::arm64::{Insn, decode_all};
+    decode_all(code, at).any(|(_, insn)| match insn {
+        Insn::B { target }
+        | Insn::Bl { target }
+        | Insn::BCond { target, .. }
+        | Insn::Cbz { target, .. }
+        | Insn::Tbz { target, .. } => target == site,
+        _ => false,
+    })
+}
+
+/// The stub's observer: the list is the call's fourth argument (`x3`).
+#[cfg(target_os = "macos")]
+extern "C" fn list_observed(_ctx: usize, regs: &phoecord_sigs::arm64::Regs) {
+    on_entry(regs.x[3] as usize);
+}
+
+/// Points the render's list call (macOS, `blr xN` at `site`, the list in `x3`) at PhoeCord's
+/// section: the call and the instruction before it become `adrp x16, stub; blr x16`, and the stub
+/// runs that instruction, keeps the method, lets [`on_entry`] see the list and jumps on with every
+/// argument register as the call had them. `image_end` is where the client's image ends: the stub
+/// is placed after it, within `adrp`'s reach. Called after [`prepare_list_call`], once every other
+/// hook of the section is installed.
+///
+/// # Safety
+/// `site` must be that call of this running client's sidebar render
+/// (`crate::found::SidebarList::Register`), and [`prepare_list_call`] done.
+#[cfg(target_os = "macos")]
+pub unsafe fn redirect_blr(site: usize, image_end: usize) -> Result<(), HookError> {
+    use crate::macos::{detour, suspend::Suspended};
+    use phoecord_sigs::arm64::{Insn, call_site_patch, call_site_stub, decode};
+    let fail = |why: &str| Err(HookError::Detour(why.to_owned()));
+    if STATE.get().is_none() {
+        return fail("the settings sidebar list call has no state");
+    }
+    let displaced_at = site - 4;
+    let mut words = [0u8; 8];
+    if !ProcessMemory.read(displaced_at, &mut words) {
+        return fail("the list call is not readable");
+    }
+    let displaced = u32::from_le_bytes([words[0], words[1], words[2], words[3]]);
+    let call = u32::from_le_bytes([words[4], words[5], words[6], words[7]]);
+    let Insn::Blr { rn } = decode(call, site) else {
+        return fail("the list call is not a blr");
+    };
+    let mut around = vec![0u8; 2 * BRANCH_WINDOW];
+    let from = site - BRANCH_WINDOW;
+    if !ProcessMemory.read(from, &mut around) {
+        return fail("the code around the list call is not readable");
+    }
+    if lands_on(&around, from, site) {
+        return fail("a branch lands on the list call");
+    }
+    let Some(stub) = call_site_stub(
+        displaced,
+        u32::from(rn),
+        (&raw const LIST_TARGET) as usize,
+        list_observed as *const () as usize,
+        0,
+    ) else {
+        return fail("the instruction before the list call cannot move");
+    };
+    let stub = detour::place_code_near(displaced_at, image_end, &stub)
+        .map_err(|e| HookError::Detour(format!("{e:?}")))?;
+    let Some(patch) = call_site_patch(displaced_at, stub) else {
+        return fail("the stub is out of adrp's reach");
+    };
+    let Some(held) = Suspended::all_other_threads() else {
+        return fail("cannot hold the other threads");
+    };
+    if held.any_inside(&[displaced_at], 8) {
+        return fail("a thread is at the list call; try again");
+    }
+    // SAFETY: the two words are this client's own code, every other thread is held and none is
+    // between them, and no branch lands on the second (`lands_on`).
+    unsafe { detour::write_code(displaced_at, &patch) }
+        .map_err(|e| HookError::Detour(format!("{e:?}")))
+}
+
+/// The 64-bit register number (0 = `rax` .. 15 = `r15`) of `reg`, or `None`.
+#[cfg(target_os = "linux")]
+fn gpr64(reg: iced_x86::Register) -> Option<u8> {
+    use iced_x86::Register;
+    let n = (reg as u32).checked_sub(Register::RAX as u32)?;
+    (n < 16).then_some(n as u8)
+}
+
+/// The instruction that loads the register a `call reg` at `site` calls through, from memory
+/// (not `rip`-relative) and at least 5 bytes long: `(address, its bytes, the register)`. `code`
+/// starts at address `at` and holds the call. The streams decoded from up to `0x100` bytes before
+/// the call that land on it are tried, the longest first; between the load and the call nothing
+/// writes the register and nothing branches.
+#[cfg(target_os = "linux")]
+pub fn dyn_call_load(code: &[u8], at: usize, site: usize) -> Option<(usize, Vec<u8>, u8)> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
+    let offset = site.checked_sub(at)?;
+    let call =
+        Decoder::with_ip(64, code.get(offset..)?, site as u64, DecoderOptions::NONE).decode();
+    if call.mnemonic() != Mnemonic::Call || call.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let reg = call.op0_register();
+    let number = gpr64(reg)?;
+    // `r11` carries the method's address in the stub.
+    if reg == Register::R11 {
+        return None;
+    }
+    for back in (8..=0x100usize.min(offset)).rev() {
+        let start = offset - back;
+        let mut decoder = Decoder::with_ip(
+            64,
+            &code[start..offset],
+            (at + start) as u64,
+            DecoderOptions::NONE,
+        );
+        let mut found = None;
+        let mut whole = true;
+        while decoder.can_decode() {
+            let ins = decoder.decode();
+            if ins.is_invalid() {
+                whole = false;
+                break;
+            }
+            let writes_reg = ins.op_count() > 0
+                && ins.op0_kind() == OpKind::Register
+                && ins.op0_register().full_register() == reg;
+            if ins.mnemonic() == Mnemonic::Mov
+                && writes_reg
+                && ins.op1_kind() == OpKind::Memory
+                && !ins.is_ip_rel_memory_operand()
+                && ins.memory_base() != Register::None
+                && ins.len() >= 5
+            {
+                let from = ins.ip() as usize - at;
+                found = Some((ins.ip() as usize, code[from..from + ins.len()].to_vec()));
+            } else if found.is_some()
+                && (writes_reg || ins.flow_control() != FlowControl::Next)
+                && ins.mnemonic() != Mnemonic::Push
+            {
+                found = None;
+            }
+        }
+        // The stream must end exactly at the call.
+        if whole
+            && decoder.position() == back
+            && let Some((address, bytes)) = found
+        {
+            return Some((address, bytes, number));
+        }
+    }
+    None
+}
+
+/// The stub the load at the render's list call becomes a call of: the load itself, the method
+/// kept in `slot` through `r11`, then [`list_dyn_entry`] put in the register in its place.
+#[cfg(target_os = "linux")]
+pub fn dyn_stub(load: &[u8], reg: u8, slot: usize, entry: usize) -> Vec<u8> {
+    let mut b = load.to_vec();
+    // movabs r11, slot
+    b.extend([0x49, 0xBB]);
+    b.extend((slot as u64).to_le_bytes());
+    // mov [r11], reg
+    b.extend([
+        0x49 | if reg >= 8 { 0x04 } else { 0 },
+        0x89,
+        0x03 | ((reg & 7) << 3),
+    ]);
+    // movabs reg, entry
+    b.extend([0x48 | if reg >= 8 { 0x01 } else { 0 }, 0xB8 + (reg & 7)]);
+    b.extend((entry as u64).to_le_bytes());
+    // ret
+    b.push(0xC3);
+    b
+}
+
+/// Points the render's list call (Linux, `call reg`, the list in `r8`) at [`list_dyn_entry`]: the
+/// instruction at `load` that loads the register ([`dyn_call_load`]: `bytes`, register `reg`)
+/// becomes a call of a stub that runs it, keeps the method and puts the entry there instead.
+/// Called after [`prepare_list_call`], once every other hook of the section is installed.
+///
+/// # Safety
+/// `load` must be that load of this running client's sidebar render
+/// (`crate::found::SidebarList::Register`), and [`prepare_list_call`] done.
+#[cfg(target_os = "linux")]
+pub unsafe fn redirect_dyn_call(load: usize, bytes: &[u8], reg: u8) -> Result<(), HookError> {
+    if STATE.get().is_none() {
+        return Err(HookError::Detour(
+            "the settings sidebar list call has no state".into(),
+        ));
+    }
+    let stub = dyn_stub(
+        bytes,
+        reg,
+        (&raw const LIST_TARGET) as usize,
+        list_dyn_entry as *const () as usize,
+    );
+    let page = crate::linux::detour::near_page(load, &stub, libc::PROT_READ | libc::PROT_EXEC)?;
+    let rel = crate::linux::detour::rel32(load + 5, page)
+        .ok_or_else(|| HookError::Detour("the stub is out of a call's reach".into()))?;
+    let mut patch = vec![0xE8];
+    patch.extend(rel.to_le_bytes());
+    patch.resize(bytes.len(), 0x90);
+    // SAFETY: the load is one whole instruction of the client's, replaced by a call of the stub
+    // (which runs it) and `nop`s up to its length; nothing branches between it and the call
+    // (`dyn_call_load`).
+    unsafe { crate::linux::detour::patch_code(load, load, &patch) }
+}
+
+/// Where the render's list call lands on Linux: every argument register (and `xmm0`..`xmm7`) is
+/// kept while [`on_entry`] sees the list (`r8`), then the method the stub kept is jumped to with
+/// the stack as the call left it. Six pushes and `sub rsp, 0x88` keep the stack aligned.
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+unsafe extern "C" fn list_dyn_entry() {
+    std::arch::naked_asm!(
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push r8",
+        "push r9",
+        "sub rsp, 0x88",
+        "movdqu [rsp], xmm0",
+        "movdqu [rsp + 0x10], xmm1",
+        "movdqu [rsp + 0x20], xmm2",
+        "movdqu [rsp + 0x30], xmm3",
+        "movdqu [rsp + 0x40], xmm4",
+        "movdqu [rsp + 0x50], xmm5",
+        "movdqu [rsp + 0x60], xmm6",
+        "movdqu [rsp + 0x70], xmm7",
+        "mov rdi, r8",
+        "call {hook}",
+        "movdqu xmm0, [rsp]",
+        "movdqu xmm1, [rsp + 0x10]",
+        "movdqu xmm2, [rsp + 0x20]",
+        "movdqu xmm3, [rsp + 0x30]",
+        "movdqu xmm4, [rsp + 0x40]",
+        "movdqu xmm5, [rsp + 0x50]",
+        "movdqu xmm6, [rsp + 0x60]",
+        "movdqu xmm7, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r9",
+        "pop r8",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov r11, qword ptr [rip + {target}]",
+        "jmp r11",
+        hook = sym on_entry,
+        target = sym LIST_TARGET,
+    );
+}
+
 /// A click closure's call, as Windows x64 passes it: the box, the window, the app (and a fourth
 /// register passed through).
 type CallFn = unsafe extern "C-unwind" fn(usize, usize, usize, usize) -> usize;
 
 #[cfg(test)]
+mod list_call_tests {
+    use super::{call_patch, call_slot};
+
+    #[test]
+    fn the_slot_of_a_rip_call_is_read_from_its_displacement() {
+        // Stable 2.0.101321: `call qword ptr [rip + 0x176bec91]` at 0x1402f7c79.
+        let code = [0xFF, 0x15, 0x91, 0xEC, 0x6B, 0x17];
+        assert_eq!(call_slot(0x1_402f_7c79, code), Some(0x1_579b_6910));
+        // A negative displacement.
+        let back = [0xFF, 0x15, 0xF0, 0xFF, 0xFF, 0xFF];
+        assert_eq!(call_slot(0x1000, back), Some(0x1000 + 6 - 0x10));
+        // Not a `call [rip + slot]`: a `call rel32`, a `jmp [rip + slot]`.
+        assert_eq!(call_slot(0x1000, [0xE8, 0, 0, 0, 0, 0x90]), None);
+        assert_eq!(call_slot(0x1000, [0xFF, 0x25, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn the_patch_calls_the_stub_and_returns_to_a_nop() {
+        let patch = call_patch(0x1_0000_0000, 0x1_0001_0000).unwrap();
+        assert_eq!(patch[0], 0xE8);
+        assert_eq!(patch[5], 0x90);
+        let rel = i32::from_le_bytes([patch[1], patch[2], patch[3], patch[4]]);
+        assert_eq!(0x1_0000_0000_i64 + 5 + i64::from(rel), 0x1_0001_0000);
+        // Below the call too.
+        let below = call_patch(0x1_0001_0000, 0x1_0000_0000).unwrap();
+        let rel = i32::from_le_bytes([below[1], below[2], below[3], below[4]]);
+        assert_eq!(0x1_0001_0000_i64 + 5 + i64::from(rel), 0x1_0000_0000);
+        // Out of a call's reach.
+        assert_eq!(call_patch(0x1_0000_0000, 0x3_0000_0000), None);
+    }
+}
+
+#[cfg(test)]
 mod stand_in;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::lands_on;
+
+    #[test]
+    fn a_branch_onto_the_call_is_seen() {
+        // b #8 at 0x1000 lands on 0x1008; cbz x0, #4 at 0x1004 lands on 0x1008 too.
+        let b = 0x1400_0002u32.to_le_bytes();
+        let cbz = 0xB400_0020u32.to_le_bytes();
+        let nop = 0xD503_201Fu32.to_le_bytes();
+        assert!(lands_on(&[b, nop].concat(), 0x1000, 0x1008));
+        assert!(lands_on(&[nop, cbz].concat(), 0x1000, 0x1008));
+        assert!(!lands_on(&[nop, nop].concat(), 0x1000, 0x1008));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod dyn_call_tests {
+    use super::{dyn_call_load, dyn_stub};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+
+    /// Linux 2.0.101321 from 0xac96144 to the end of the list call, `call r10` at 0xac961d0: the
+    /// method is loaded into `r10` at 0xac96160 (`mov r10, [rcx+0x130]`).
+    const RENDER: [u8; 0x8f] = [
+        0x48, 0x8B, 0x4C, 0x24, 0x48, 0x48, 0x85, 0xC9, 0x0F, 0x84, 0xAC, 0x00, 0x00, 0x00, 0x48,
+        0x8B, 0x44, 0x24, 0x38, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0x9E, 0x00, 0x00, 0x00, 0x4C, 0x8B,
+        0x91, 0x30, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x54, 0x24, 0x40, 0x48, 0x8B, 0x4A, 0x10, 0x48,
+        0xFF, 0xC9, 0x48, 0x83, 0xE1, 0xF0, 0x48, 0x8D, 0x34, 0x08, 0x48, 0x83, 0xC6, 0x10, 0x48,
+        0x8B, 0x84, 0x24, 0xD8, 0x01, 0x00, 0x00, 0x48, 0x8D, 0x8C, 0x24, 0xC0, 0x12, 0x00, 0x00,
+        0x48, 0x89, 0x41, 0x10, 0x0F, 0x10, 0x84, 0x24, 0xC8, 0x01, 0x00, 0x00, 0x0F, 0x29, 0x01,
+        0x48, 0x8B, 0x84, 0x24, 0xD0, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x84, 0x24, 0x00, 0x0A, 0x00,
+        0x00, 0x49, 0x89, 0x40, 0x10, 0x0F, 0x10, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0x41, 0x0F,
+        0x29, 0x00, 0x48, 0x83, 0xEC, 0x08, 0x48, 0x8D, 0xBC, 0x24, 0x38, 0x03, 0x00, 0x00, 0x4C,
+        0x8B, 0x4C, 0x24, 0x18, 0x53, 0x41, 0xFF, 0xD2,
+    ];
+    const AT: usize = 0xac96144;
+
+    #[test]
+    fn the_load_of_the_list_calls_register_is_found() {
+        let (load, bytes, reg) = dyn_call_load(&RENDER, AT, 0xac961d0).unwrap();
+        assert_eq!(load, 0xac96160);
+        assert_eq!(bytes, [0x4C, 0x8B, 0x91, 0x30, 0x01, 0x00, 0x00]);
+        assert_eq!(reg, 10);
+        // Not a `call reg` there: nothing.
+        assert_eq!(dyn_call_load(&RENDER, AT, 0xac96160), None);
+    }
+
+    #[test]
+    fn a_load_the_register_is_overwritten_after_is_not_taken() {
+        // `mov r10, [rcx+0x130]; mov r10, rax; call r10`.
+        let code = [
+            0x4C, 0x8B, 0x91, 0x30, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC2, 0x41, 0xFF, 0xD2,
+        ];
+        assert_eq!(dyn_call_load(&code, 0x1000, 0x100a), None);
+    }
+
+    #[test]
+    fn the_stub_loads_keeps_and_replaces_the_register() {
+        let load = [0x4C, 0x8B, 0x91, 0x30, 0x01, 0x00, 0x00];
+        let stub = dyn_stub(&load, 10, 0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00);
+        let all: Vec<_> = Decoder::with_ip(64, &stub, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].op0_register(), Register::R10);
+        assert_eq!(
+            (all[1].op0_register(), all[1].immediate64()),
+            (Register::R11, 0x1122_3344_5566_7788)
+        );
+        assert_eq!(all[2].memory_base(), Register::R11);
+        assert_eq!(all[2].op1_register(), Register::R10);
+        assert_eq!(
+            (all[3].op0_register(), all[3].immediate64()),
+            (Register::R10, 0x99AA_BBCC_DDEE_FF00)
+        );
+        assert_eq!(all[4].mnemonic(), Mnemonic::Ret);
+        // A low register: `rax`.
+        let low = dyn_stub(&[0x48, 0x8B, 0x80, 0x30, 0x01, 0x00, 0x00], 0, 1, 2);
+        let all: Vec<_> = Decoder::with_ip(64, &low, 0, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        assert_eq!(all[2].op1_register(), Register::RAX);
+        assert_eq!(all[3].op0_register(), Register::RAX);
+    }
+}
