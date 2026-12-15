@@ -148,6 +148,8 @@ impl eframe::App for Splash {
         let failed = self.closing.is_some_and(|(_, f)| f);
         let line = if failed {
             self.tr.t("gui-splash-failed")
+        } else if self.version == proto::PREPARING {
+            self.tr.t("gui-splash-preparing")
         } else {
             self.tr
                 .f("gui-splash-updating", &[("version", &self.version)])

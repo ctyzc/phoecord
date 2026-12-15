@@ -1727,7 +1727,19 @@ fn warm_mac_locators(
 ) {
     use phoecord_loader::macos::locate;
     let cache = paths.data.join(locate::CACHE_FILE);
-    match locate::cached_or_located(Some(&cache), &client.exe) {
+    // A wait of seconds starts: a small window says so, and closes when the client has started.
+    let slow = || {
+        if let Err(e) = phoecord_installer::update_splash::start(
+            &paths.data,
+            &upgrade::window_exe(),
+            phoecord_installer::update_splash::PREPARING,
+            l10n.language(),
+            phoecord_installer::update::now(),
+        ) {
+            tracing::warn!("no first-start splash: {e:#}");
+        }
+    };
+    match locate::cached_or_located_with(Some(&cache), &client.exe, slow) {
         Ok((_, targets, _)) => println!(
             "{}",
             l10n.t(if targets.core_found() {

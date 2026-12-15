@@ -24,6 +24,10 @@ use std::process::Command;
 /// The command-line flag of the installer window that shows the splash:
 /// `--update-splash <version> --data <data folder> --lang <code>`.
 pub const FLAG: &str = "--update-splash";
+/// The "version" that makes the splash say PhoeCord is preparing, not updating: the first start
+/// of the macOS Phoenix copy after an update, while the loader's targets are found (about ten
+/// seconds).
+pub const PREPARING: &str = "first-launch";
 /// Written when the splash starts, in `<data>/updates/`.
 pub const START_FILE: &str = "splash.json";
 /// Written when it is time to close, in `<data>/updates/`.

@@ -829,6 +829,7 @@ gui-update-failed = Nie udało się zainstalować aktualizacji: { $why }
 gui-update-ready = PhoeCord { $version } został pobrany. Zainstaluje się przy następnym otwarciu tego okna.
 gui-update-manual = Wyszedł PhoeCord { $version }. Zobacz Ustawienia.
 gui-splash-updating = Aktualizowanie PhoeCord do { $version }…
+gui-splash-preparing = Przygotowujemy PhoeCord do pierwszego uruchomienia. To potrwa kilka sekund, tylko raz…
 gui-splash-failed = Aktualizacja się nie zainstalowała. Discord i tak zostanie uruchomiony.
 
 ## The supported Discord build (2.4.22)
