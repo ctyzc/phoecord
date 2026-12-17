@@ -82,15 +82,37 @@ pub fn member(
     if user_at == 0 {
         return None;
     }
-    let user = mem.word(view.checked_add(user_at)?)? as u64;
-    if !is_snowflake(user, now_ms) {
-        return None;
+    let at_offset = (user_at != 0)
+        .then(|| mem.word(view.checked_add(user_at)?))
+        .flatten()
+        .map(|w| w as u64)
+        .filter(|user| is_snowflake(*user, now_ms))
+        .and_then(|user| {
+            Some(Member {
+                user,
+                guild: guild_of(user)?,
+            })
+        });
+    if at_offset.is_some() {
+        return at_offset;
     }
-    Some(Member {
-        user,
-        guild: guild_of(user)?,
+    // The viewed user's offset is not the same in every profile view of a build (Stable
+    // 2.0.101321 keeps it at +0x718 in some and elsewhere in others), so a word of the view
+    // that is a user the client asked a profile of, with its server known, is taken instead.
+    (0..SCAN_WORDS).find_map(|i| {
+        let user = mem.word(view.checked_add(8 * i)?)? as u64;
+        if !is_snowflake(user, now_ms) {
+            return None;
+        }
+        Some(Member {
+            user,
+            guild: guild_of(user)?,
+        })
     })
 }
+
+/// How many words of a profile view are searched for the viewed user.
+const SCAN_WORDS: usize = 0x240;
 
 /// Logs, once per surface (`logged`), what it reads of the roles section builder's call: `out`
 /// (argument 0, where the builder wrote the section's three words and a flag) and the
