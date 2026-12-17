@@ -1505,6 +1505,8 @@ pub fn role_button_surface(
             base + clicks.target.alloc_rva as usize,
         ))
     };
+    // The profile answers are kept from here on: the button needs the server of the viewed user.
+    let _ = crate::hooks::profile::seen();
     let shared = role_button::RoleClicks::new();
     shared.set_menu(menu);
     if !shared.route() {
@@ -1717,6 +1719,8 @@ pub fn role_dots_surface(
             base + clicks.target.alloc_rva as usize,
         ))
     };
+    // The profile answers are kept from here on: the dots need the server of the viewed user.
+    let _ = crate::hooks::profile::seen();
     let shared = role_dots::DotClicks::new(options, Box::new(crate::ui::clipboard::copy_text));
     if !shared.route() {
         return log.log("role dots: off, clicks not routed");
