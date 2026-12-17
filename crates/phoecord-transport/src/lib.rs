@@ -197,6 +197,7 @@ impl Engine {
     pub fn wants_response(&self, method: &str, route: &str) -> bool {
         self.chain.wants(&EventKind::RestResponse { method, route })
             || self.wants_message_facts(method, route)
+            || is_profile_get(method, route)
     }
 
     /// Whether the answer of this call holds messages whose facts a menu entry's condition needs
@@ -926,4 +927,14 @@ mod tests {
         h.begin_plugin("p");
         assert!(h.rest("GET", "/users/@me", None).is_err());
     }
+}
+
+/// A user's profile answer (`GET /users/{id}/profile`): always read, so the proxy keeps it for
+/// the loader's profile surfaces (the role dots need the server it was asked for), whatever
+/// plugin is on.
+fn is_profile_get(method: &str, route: &str) -> bool {
+    method == "GET"
+        && route.split('?').next().is_some_and(|path| {
+            path.trim_end_matches('/').ends_with("/profile") && path.contains("/users/")
+        })
 }
