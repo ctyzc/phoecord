@@ -116,6 +116,8 @@ pub struct RoleDots<M> {
     log: LogFn,
     off: AtomicBool,
     logged: AtomicBool,
+    /// The users whose profile answer was asked of the proxy, each once.
+    asked: std::sync::Mutex<std::collections::HashSet<u64>>,
 }
 
 impl<M: Memory + Send + Sync + 'static> RoleDots<M> {
@@ -138,6 +140,7 @@ impl<M: Memory + Send + Sync + 'static> RoleDots<M> {
             log,
             off: AtomicBool::new(false),
             logged: AtomicBool::new(false),
+            asked: Default::default(),
         }
     }
 
@@ -244,6 +247,19 @@ impl<M: Memory + Send + Sync + 'static> ViewHook for RoleDots<M> {
             found,
         );
         let Some(member) = found else {
+            // The client's answers are not seen on every build: the proxy knows the profile
+            // request of the viewed user and its server, and is asked once per user. The dots
+            // are drawn the next time the profile is opened.
+            if let Some(user) =
+                crate::hooks::role_button::viewed_user(&self.memory, call.state, user_at, now_ms())
+                && self
+                    .asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(user)
+            {
+                crate::worker::fetch_profile(user);
+            }
             return;
         };
         let colors = colors(&self.names, member);

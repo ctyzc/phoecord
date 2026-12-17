@@ -111,6 +111,15 @@ pub fn member(
     })
 }
 
+/// The user a profile view shows at `user_at`, when that word is a snowflake.
+pub fn viewed_user(mem: &dyn Memory, view: usize, user_at: usize, now_ms: u64) -> Option<u64> {
+    if user_at == 0 {
+        return None;
+    }
+    let user = mem.word(view.checked_add(user_at)?)? as u64;
+    is_snowflake(user, now_ms).then_some(user)
+}
+
 /// How many words of a profile view are searched for the viewed user.
 const SCAN_WORDS: usize = 0x240;
 
