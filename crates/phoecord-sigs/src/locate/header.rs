@@ -997,7 +997,7 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
             _ => None,
         });
         if matches!(isa, crate::index::Isa::Aarch64) {
-            addrs.last()
+            addrs.next_back()
         } else {
             addrs.next()
         }
