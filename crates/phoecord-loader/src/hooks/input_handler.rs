@@ -947,10 +947,17 @@ pub fn image_range() -> Option<Range<usize>> {
     }
 }
 
-/// None off Windows, which keeps the [`DraftReader`] and what it feeds off there: its walk to the
-/// editor was only seen working on Windows. A caller that needs the image itself takes
+/// The client's image on macOS: the range the loader recorded when it prepared its hooks
+/// ([`crate::hooks::image_range`]), which is the same one vtable pointers are told apart by.
+#[cfg(target_os = "macos")]
+pub fn image_range() -> Option<Range<usize>> {
+    crate::hooks::image_range()
+}
+
+/// None on Linux, which keeps the [`DraftReader`] and what it feeds off there: its walk to the
+/// editor was seen working on Windows and macOS only. A caller that needs the image itself takes
 /// [`super::image_range`].
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn image_range() -> Option<Range<usize>> {
     None
 }
