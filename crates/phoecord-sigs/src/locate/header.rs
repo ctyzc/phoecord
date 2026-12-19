@@ -905,18 +905,27 @@ pub(crate) fn takes_nothing(ix: &Index<'_>, func: usize) -> bool {
     false
 }
 
+/// `func`'s steps, on arm64 with the outlined stubs in place.
+fn steps_of(ix: &Index<'_>, func: &crate::index::Func<'_>) -> Vec<Step> {
+    if matches!(ix.isa, Isa::Aarch64) {
+        func.flat_steps()
+    } else {
+        func.steps()
+    }
+}
+
 /// The calls `func` makes before its first return, a tail jump counting as
-/// the last.
+/// the last, each with the index of its step in [`steps_of`].
 fn straight_calls(ix: &Index<'_>, func: usize) -> Vec<(usize, usize)> {
     let Ok(func) = ix.func(func) else {
         return Vec::new();
     };
     let mut calls = Vec::new();
-    for step in func.steps() {
+    for (index, step) in steps_of(ix, &func).iter().enumerate() {
         match step.op {
-            Op::Call(callee) => calls.push((step.at, callee)),
+            Op::Call(callee) => calls.push((index, callee)),
             Op::Jump(target) if !(func.start..func.end).contains(&target) => {
-                calls.push((step.at, target));
+                calls.push((index, target));
                 break;
             }
             Op::Ret => break,
@@ -928,9 +937,12 @@ fn straight_calls(ix: &Index<'_>, func: usize) -> Vec<(usize, usize)> {
 
 /// Whether `func` converts its second argument into a stack slot with its
 /// first call and sets the node's color from that slot with its second, as
-/// the child pushes convert their argument before pushing it.
+/// the child pushes convert their argument before pushing it. The slot is the
+/// returned-through one (`x8` on arm64) and the color the first argument after it.
 fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
-    let (Some(node), Some(color)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+    let (Some(slot), Some(color), Some(converted)) =
+        (ix.isa.slot(), ix.isa.arg(1), ix.isa.slot_arg(0))
+    else {
         return false;
     };
     let calls = straight_calls(ix, func);
@@ -940,22 +952,19 @@ fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
     if *callee == push_child {
         return false;
     }
-    let steps = func.steps();
+    let steps = steps_of(ix, &func);
     let regs = regs_of(ix, &steps);
-    let at = |site: usize| steps.iter().position(|step| step.at == site);
-    let (Some(convert), Some(set)) = (at(*convert), at(*set)) else {
-        return false;
-    };
-    let into = regs[convert][usize::from(node)];
-    carries(ix.isa, &steps, convert, color, color)
+    let into = regs[*convert][usize::from(slot)];
+    carries(ix.isa, &steps, *convert, color, converted)
         && matches!(into, Val::Stack(_))
-        && regs[set][usize::from(color)] == into
+        && regs[*set][usize::from(color)] == into
 }
 
-/// Whether `func` loads through its argument `index` in its first steps, as a pointer.
-fn derefs_arg(ix: &Index<'_>, func: usize, index: usize) -> bool {
+/// Whether `func`, returning through a slot, loads through its first argument after the slot in
+/// its first steps, as a pointer.
+fn derefs_arg(ix: &Index<'_>, func: usize) -> bool {
     const HEAD: usize = 16;
-    let (Some(arg), Ok(func)) = (ix.isa.arg(index), ix.func(func)) else {
+    let (Some(arg), Ok(func)) = (ix.isa.slot_arg(0), ix.func(func)) else {
         return false;
     };
     let mut derefs = false;
@@ -981,20 +990,26 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
         return Err("no argument registers".to_owned());
     };
     let child_node = ix.func(header.child_node)?;
+    // arm64 builds the address with `adrp` then `add`: two steps, the last the target.
     let kind_of = |steps: &[Step]| {
-        steps.iter().find_map(|step| match step.op {
+        let mut addrs = steps.iter().filter_map(|step| match step.op {
             Op::Addr { reg, target } if reg == kind_arg => Some(target),
             _ => None,
-        })
+        });
+        if matches!(isa, crate::index::Isa::Aarch64) {
+            addrs.last()
+        } else {
+            addrs.next()
+        }
     };
     // Second route: since Canary 2.0.101441 `child_node` passes no node kind (the push is
     // monomorphized) and borrows the node first, so its push is the call handed the slot it
     // tagged 0, not its first call, and a text push is told by its tag alone.
-    let child_kind = kind_of(&child_node.head(HEAD));
+    let child_kind = kind_of(&early(ix, &child_node, HEAD));
     let push_child = match child_kind {
         Some(_) => child_node.call(0)?,
         None => ix.func(
-            tagged_pushes(ix, &child_node.head(HEAD), 0)
+            tagged_pushes(ix, &early(ix, &child_node, HEAD), 0)
                 .pop()
                 .ok_or("child_node passes no node kind and pushes no slot it tagged 0")?,
         )?,
@@ -1076,7 +1091,7 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
         shared.retain(|&func| {
             straight_calls(ix, func)
                 .first()
-                .is_some_and(|&(_, convert)| !derefs_arg(ix, convert, 1))
+                .is_some_and(|&(_, convert)| !derefs_arg(ix, convert))
         });
     }
     let color = only(shared, "node text_color")?;
@@ -1127,13 +1142,14 @@ fn kinded_push(
         .flat_callers()
         .iter()
         .filter_map(|func| {
-            let steps = func.head(head);
+            let steps = early(ix, func, head);
             let regs = regs_of(ix, &steps);
             let tags_text = steps.iter().zip(&regs).any(|(step, regs)| {
                 matches!(
                    step.op,
-                   Op::Store { value: Value::Imm(1), base, offset: 0, size: 4 }
-                      if matches!(regs[usize::from(base)], Val::Stack(_))
+                   Op::Store { value, base, offset: 0, size: 4 }
+                      if stores_tag(ix, value, regs, 1)
+                         && matches!(regs[usize::from(base)], Val::Stack(_))
                 )
             });
             let kind = kind_of(&steps)?;
@@ -1162,6 +1178,29 @@ fn kinded_push(
     }
 }
 
+/// The first `count` steps of `func`: on arm64 with the outlined stubs in place, as the shared
+/// tails hold the node kind and the call.
+fn early(ix: &Index<'_>, func: &crate::index::Func<'_>, count: usize) -> Vec<Step> {
+    if !matches!(ix.isa, crate::index::Isa::Aarch64) {
+        return func.head(count);
+    }
+    let mut steps = func.flat_steps();
+    steps.truncate(count);
+    steps
+}
+
+/// Whether a store of `value` writes `tag`: an immediate, the zero register, or a register
+/// holding it.
+fn stores_tag(ix: &Index<'_>, value: Value, regs: &flow::Regs, tag: u64) -> bool {
+    if tag == 0 && ix.isa.is_zero(value) {
+        return true;
+    }
+    match value {
+        Value::Imm(imm) => imm == tag,
+        Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(tag),
+    }
+}
+
 /// The calls in `steps` whose second argument points at a stack slot a 4-byte `tag` was stored
 /// to before it: how a node push is handed its tagged child (`{ tag, child }`).
 fn tagged_pushes(ix: &Index<'_>, steps: &[Step], tag: u64) -> Vec<usize> {
@@ -1174,11 +1213,11 @@ fn tagged_pushes(ix: &Index<'_>, steps: &[Step], tag: u64) -> Vec<usize> {
     for (at, step) in steps.iter().enumerate() {
         match step.op {
             Op::Store {
-                value: Value::Imm(value),
+                value,
                 base,
                 offset,
                 size: 4,
-            } if value == tag => {
+            } if stores_tag(ix, value, &regs[at], tag) => {
                 if let Val::Stack(sp) = regs[at][usize::from(base)] {
                     tagged.push(sp + offset);
                 }
