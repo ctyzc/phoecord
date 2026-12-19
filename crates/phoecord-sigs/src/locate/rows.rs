@@ -20,6 +20,8 @@ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
+/// The arm64 frame pointer, `x29`.
+const ARM64_FRAME: Reg = 29;
 /// How many steps before the `member-{}-{}` template [`name_builder`]'s fallback looks for the
 /// id's load, where the row hashes the id into an `ElementId` first (Canary 2.0.101441).
 const ID_REACH: usize = 0x80;
@@ -100,18 +102,31 @@ pub enum Recipient {
 struct Code {
     steps: Vec<Step>,
     regs: Vec<Regs>,
+    /// arm64: where the frame pointer pointed after the prologue. An inlined outlined stub
+    /// that builds its own frame (`stp x29, x30` .. `ldp`) leaves the walk not knowing it.
+    frame: Option<isize>,
 }
 
 impl Code {
     fn new(ix: &Index<'_>, steps: Vec<Step>) -> Self {
         let regs = regs_of(ix, &steps);
-        Self { steps, regs }
+        let frame = (ix.isa == Isa::Aarch64)
+            .then(|| {
+                regs.iter()
+                    .find_map(|regs| match regs[usize::from(ARM64_FRAME)] {
+                        Val::Stack(frame) => Some(frame),
+                        _ => None,
+                    })
+            })
+            .flatten();
+        Self { steps, regs, frame }
     }
 
     /// Where `[base+offset]` is at `steps[at]`, from the stack pointer at entry.
     fn stack(&self, at: usize, base: Reg, offset: isize) -> Option<isize> {
         match self.regs[at][usize::from(base)] {
             Val::Stack(addr) => Some(addr + offset),
+            _ if base == ARM64_FRAME => self.frame.map(|frame| frame + offset),
             _ => None,
         }
     }
@@ -204,8 +219,92 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
     // window also sees the slots of the row's other parts, whose shared helpers every row calls
     // too (an element's `child`, a string's clone), so there the builder must also be called by
     // nothing but those rows, one call each, as the name builder is on every build read so far.
-    let builder =
-        most_handed(NEAR, false).or_else(|err| most_handed(ID_REACH, true).map_err(|_| err))?;
+    let first_try = most_handed(NEAR, false)
+        .or_else(|err| most_handed(ID_REACH, true).map_err(|_| err))
+        .and_then(|builder| builder_row(ix, builder));
+    // macOS arm64 2.0.101652 builds the template from an `ElementId` some 450 steps from the
+    // builder call, past what the id's reload can tie to it, and another callee passes the
+    // closer look: go by the id's slot instead, where that finds a builder whose adds are there.
+    first_try.or_else(|err| {
+        slot_builder(ix, &formatters)
+            .and_then(|builder| builder_row(ix, builder))
+            .map_err(|_| err)
+    })
+}
+
+/// The builder every row of the list calls once, handing it the id it also stores the address of:
+/// a callee of every formatter, called by nothing else, whose first argument is read from a frame
+/// slot the row also stores the slot's address from (into the environments of its name closures).
+/// arm64 only.
+fn slot_builder(ix: &Index<'_>, formatters: &[Func<'_>]) -> Found<usize> {
+    if ix.isa != Isa::Aarch64 {
+        return Err("no builder by slot".to_owned());
+    }
+    let first = ix.isa.arg(0).ok_or("no argument registers")?;
+    // The callees one formatter calls exactly once with a slot's value as their first argument.
+    let candidates = |row: &Func<'_>| {
+        let code = Code::new(ix, row.flat_steps());
+        let stored = code
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(at, step)| {
+                let (value, ..) = store(step)?;
+                match code.regs[at][usize::from(value)] {
+                    Val::Stack(slot) => Some(slot),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut called = code
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(at, step)| {
+                let target = callee(step)?;
+                match code.regs[at][usize::from(first)] {
+                    Val::Spilled { slot, bias: 0 } if stored.contains(&slot) => Some(target),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        called.sort_unstable();
+        called
+            .chunk_by(|a, b| a == b)
+            .filter(|run| run.len() == 1)
+            .map(|run| run[0])
+            .collect::<Vec<_>>()
+    };
+    let mut common: Option<Vec<usize>> = None;
+    for row in formatters {
+        let mine = candidates(row);
+        common = Some(match common {
+            None => mine,
+            Some(common) => common
+                .into_iter()
+                .filter(|target| mine.contains(target))
+                .collect(),
+        });
+    }
+    let common = common.unwrap_or_default();
+    let only = common
+        .into_iter()
+        .filter(|&target| {
+            ix.func(target)
+                .is_ok_and(|func| func.flat_call_sites().len() == formatters.len())
+        })
+        .collect::<Vec<_>>();
+    match only[..] {
+        [builder] if formatters.len() >= 2 => Ok(builder),
+        _ => Err(format!(
+            "member name builder by slot matched {} times",
+            only.len()
+        )),
+    }
+}
+
+/// [`MemberRow`] for the name `builder`, with the calls adding what it returns.
+fn builder_row(ix: &Index<'_>, builder: usize) -> Found<MemberRow> {
     let func = ix.func(builder)?;
     let sites = func.flat_call_sites();
     let mut adds = Vec::new();
