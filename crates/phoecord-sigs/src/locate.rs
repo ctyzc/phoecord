@@ -135,6 +135,8 @@ pub mod ready;
 #[cfg(desktop_locators)]
 pub mod relative_time;
 #[cfg(desktop_locators)]
+pub mod rich_text;
+#[cfg(desktop_locators)]
 pub mod role_menu;
 #[cfg(desktop_locators)]
 pub mod row_mark;
@@ -1564,6 +1566,15 @@ pub const LOCATORS: &[Locator] = &[
         name: "settings menu",
         families: DESKTOP,
         run: |ix| settings_menu::settings_menu(ix).map(|m| format!("{m:x?}")),
+    },
+    #[cfg(desktop_locators)]
+    Locator {
+        name: "rich text type id",
+        families: DESKTOP,
+        run: |ix| {
+            rich_text::rich_text_type_id(ix)
+                .map(|id| format!("{:#018x}, {:#018x}", id.low, id.high))
+        },
     },
     #[cfg(desktop_locators)]
     Locator {

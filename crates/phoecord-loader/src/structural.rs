@@ -722,6 +722,7 @@ pub(crate) mod tests {
             folder_switch: miss(),
             rail_tooltips: miss(),
             open_server: miss(),
+            rich_text_type_id: miss(),
             server_tooltip: miss(),
             mosaic: miss(),
             folder_grid: miss(),

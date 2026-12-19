@@ -209,6 +209,12 @@ pub struct Targets {
     /// [`Targets::report`] like `tweaks`.
     #[serde(default = "open_server_not_run")]
     pub open_server: Found<OpenServer>,
+    /// `RichTextState`'s `TypeId` as the constants the arm64 code compares it with
+    /// (`locate::rich_text`): the loader tells the composer's editor from other `Any` values by it,
+    /// where x86-64 reads the type's name after the id. Kept apart from [`Targets::report`] like
+    /// `tweaks`.
+    #[serde(default = "rich_text_not_run")]
+    pub rich_text_type_id: Found<crate::locate::rich_text::RichTextId>,
     /// What draws a server's tooltip in the server list (`locate::server_tooltip`): the render's RVA
     /// and where its `self` keeps the server's id. MemberCount's counts (P.81) are put under the
     /// tooltip's line. Kept apart from [`Targets::report`] like `tweaks`.
@@ -533,6 +539,10 @@ fn folder_switch_not_run() -> Found<crate::locate::folder_switch::FolderSwitch> 
 }
 
 fn open_server_not_run() -> Found<OpenServer> {
+    Err("not located by this locator code".to_owned())
+}
+
+fn rich_text_not_run() -> Found<crate::locate::rich_text::RichTextId> {
     Err("not located by this locator code".to_owned())
 }
 
@@ -1294,6 +1304,7 @@ impl Targets {
             folder_switch: Err(not_x86()),
             rail_tooltips: Err(not_x86()),
             open_server: Err(not_x86()),
+            rich_text_type_id: Err(not_x86()),
             server_tooltip: Err(not_x86()),
             mosaic: Err(not_x86()),
             folder_grid: Err(not_x86()),
@@ -1535,6 +1546,7 @@ impl Targets {
                 item: rva(o.item),
                 field: o.field,
             }),
+            rich_text_type_id: crate::locate::rich_text::rich_text_type_id(ix),
             server_tooltip: crate::locate::server_tooltip::tooltip(ix).map(|t| ServerTooltip {
                 render: rva(t.render),
                 guild: t.guild,
@@ -1898,6 +1910,13 @@ impl Targets {
                 self.open_server
                     .as_ref()
                     .map(|o| format!("entries {:#010x}, open server at +{:#x}", o.item, o.field))
+                    .map_err(Clone::clone),
+            ),
+            (
+                "rich_text_type_id",
+                self.rich_text_type_id
+                    .as_ref()
+                    .map(|id| format!("{:#018x}, {:#018x}", id.low, id.high))
                     .map_err(Clone::clone),
             ),
             (

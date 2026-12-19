@@ -291,6 +291,7 @@ mod tests {
             folder_switch: Err("x".into()),
             rail_tooltips: Err("x".into()),
             open_server: Err("x".into()),
+            rich_text_type_id: Err("x".into()),
             server_tooltip: Err("x".into()),
             mosaic: Err("x".into()),
             folder_grid: Err("x".into()),
