@@ -137,11 +137,7 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
             let Op::Call(callee) = step.op else {
                 return;
             };
-            if let Some((dest, src)) = moves
-                && let (Val::Stack(to), Val::Stack(from)) =
-                    (regs[usize::from(dest)], regs[usize::from(src)])
-                && held.contains(&from)
-            {
+            if let Some(to) = moved_to(moves, regs, &held) {
                 held.push(to);
                 return;
             }
@@ -221,6 +217,16 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
         }),
         inline_media: inline_media(ix, into_any, size, style_box),
     })
+}
+
+/// Where a call shaped as `memcpy(dest, src)` takes a held `Img`, with `moves`
+/// naming the registers of `dest` and `src`.
+fn moved_to(moves: Option<(Reg, Reg)>, regs: &flow::Regs, held: &[isize]) -> Option<isize> {
+    let (dest, src) = moves?;
+    match (regs[usize::from(dest)], regs[usize::from(src)]) {
+        (Val::Stack(to), Val::Stack(from)) if held.contains(&from) => Some(to),
+        _ => None,
+    }
 }
 
 /// The inline emoji renderer constructs a media `Img`, sets its square pixel size,
@@ -487,8 +493,11 @@ pub fn image_into_any(ix: &Index<'_>) -> Found<(usize, usize)> {
 mod tests {
     use crate::arm64::Insn;
 
-    use super::{inline_state, reads_before_writing, square_setter, x86_bytes_read_reg};
-    use crate::index::{Isa, Native, Op, Step, Value};
+    use super::{inline_state, moved_to, reads_before_writing, square_setter, x86_bytes_read_reg};
+    use crate::index::{
+        Isa, Native, Op, Step, Value,
+        flow::{self, Val},
+    };
 
     const X2: u8 = 2;
     const R9: u8 = 9;
@@ -576,6 +585,20 @@ mod tests {
         assert!(!square_setter(&setter, 0x560, 0x420));
         setter[4] = store(3, 0x1f0);
         assert!(!square_setter(&setter, 0x560, 0x410));
+    }
+
+    #[test]
+    fn a_copy_of_a_held_element_moves_it() {
+        let mut regs: flow::Regs = [Val::Unknown; 32];
+        regs[0] = Val::Stack(-0x40);
+        regs[1] = Val::Stack(-0x80);
+        let moves = Some((0, 1));
+        assert_eq!(moved_to(moves, &regs, &[-0x80]), Some(-0x40));
+        assert_eq!(moved_to(moves, &regs, &[-0x100]), None);
+        assert_eq!(moved_to(None, &regs, &[-0x80]), None);
+        // A copy out of the frame is not a move within it.
+        regs[0] = Val::Unknown;
+        assert_eq!(moved_to(moves, &regs, &[-0x80]), None);
     }
 
     #[test]
