@@ -287,16 +287,22 @@ pub fn read_asset(mem: &dyn Memory, ptr: usize, len: usize) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub use install::{attach, prepare, set_modes};
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 mod install {
     use super::{Builder, OPTIONS, animated, read_asset};
     use crate::hook::{HookError, HookSet};
     use crate::hooks::ProcessMemory;
     use crate::hooks::abi::Memory;
-    use crate::hooks::gateway_send::{put_string, read_frame};
+    use crate::hooks::client_string::{put_string, read_frame};
     use crate::hooks::guard::{Breaker, LogFn};
     use crate::hooks::sticker_server_icons::{GuildIconFn, icon_hash};
     use phoecord_plugins::picture_overrides::PictureOverrides;
@@ -438,12 +444,41 @@ mod install {
                 builder.name()
             )));
         }
+        let detour = entry_for(detour)?;
         // SAFETY: forwarded from the caller's contract; each detour has the signature and ABI of
         // the function it covers and passes every argument to it.
         let hook = unsafe { set.add(target as *const (), detour) }?;
         // Stored before the set is installed, so a detour never runs without it.
-        original.store(hook.original() as usize, Ordering::Release);
+        original.store(callable(hook.original() as usize)?, Ordering::Release);
         Ok(())
+    }
+
+    /// What goes into the client for `detour`. The detours take the returned `String`'s slot as
+    /// their first argument, as Win64 passes it.
+    #[cfg(target_arch = "x86_64")]
+    fn entry_for(detour: *const ()) -> Result<*const (), HookError> {
+        Ok(detour)
+    }
+
+    /// [`entry_for`] on arm64, where the slot comes in `x8`: a stub that moves it to `x0`.
+    #[cfg(target_arch = "aarch64")]
+    fn entry_for(detour: *const ()) -> Result<*const (), HookError> {
+        crate::macos::call::sret_entry(detour as usize)
+            .map(|stub| stub as *const ())
+            .map_err(|e| HookError::Detour(format!("no entry stub: {e:?}")))
+    }
+
+    /// How a detour calls the client's function at `original`.
+    #[cfg(target_arch = "x86_64")]
+    fn callable(original: usize) -> Result<usize, HookError> {
+        Ok(original)
+    }
+
+    /// [`callable`] on arm64: a thunk that moves the slot back to `x8`.
+    #[cfg(target_arch = "aarch64")]
+    fn callable(original: usize) -> Result<usize, HookError> {
+        crate::macos::call::sret_thunk(original)
+            .map_err(|e| HookError::Detour(format!("no thunk: {e:?}")))
     }
 
     unsafe extern "C-unwind" fn user_banner(
@@ -704,76 +739,96 @@ mod install {
             out
         }
 
-        // Stand-ins with the client functions' signatures.
-        #[inline(never)]
-        unsafe extern "C-unwind" fn banner_stand_in(
-            out: *mut usize,
-            _config: *const u8,
-            user: u64,
-            _hash: *const u8,
-            hash_len: usize,
-            options: *const u8,
-        ) -> *mut usize {
-            let text = format!("cdn/banner/{user}/{hash_len}/{}", options as usize);
-            build(out, black_box(&text))
+        /// A stand-in for a client builder, in the client's own calling convention: `address` is
+        /// what gets hooked, `shaped` calls it the way the detours see it (the slot first).
+        macro_rules! stand_in {
+            ($name:ident: $shaped:ty, ($($arg:ident: $ty:ty),*) $text:block) => {
+                mod $name {
+                    use super::*;
+
+                    #[cfg(target_arch = "x86_64")]
+                    #[allow(clippy::too_many_arguments)]
+                    #[inline(never)]
+                    unsafe extern "C-unwind" fn client(
+                        out: *mut usize,
+                        $($arg: $ty),*
+                    ) -> *mut usize {
+                        let text: String = $text;
+                        build(out, black_box(&text))
+                    }
+
+                    /// Larger than 16 bytes, so arm64 returns it through `x8`.
+                    #[allow(improper_ctypes_definitions)]
+                    #[cfg(target_arch = "aarch64")]
+                    #[allow(clippy::too_many_arguments)]
+                    #[inline(never)]
+                    unsafe extern "C-unwind" fn client($($arg: $ty),*) -> [usize; 3] {
+                        let text: String = $text;
+                        let mut record = [0usize; 3];
+                        build(record.as_mut_ptr(), black_box(&text));
+                        record
+                    }
+
+                    pub fn address() -> usize {
+                        client as *const () as usize
+                    }
+
+                    pub fn shaped() -> $shaped {
+                        let at = callable(address()).unwrap();
+                        // SAFETY: the stand-in, or the arm64 thunk of it, has this shape.
+                        unsafe { std::mem::transmute::<usize, $shaped>(black_box(at)) }
+                    }
+                }
+            };
         }
 
-        #[allow(clippy::too_many_arguments)]
-        #[inline(never)]
-        unsafe extern "C-unwind" fn avatar_stand_in(
-            out: *mut usize,
-            _config: *const u8,
-            user: u64,
-            _hash: *const u8,
-            hash_len: usize,
-            _discriminator: *const u8,
-            discriminator_len: usize,
-            options: *const u8,
-        ) -> *mut usize {
-            let text = format!(
+        stand_in!(banner_stand_in: BannerFn,
+        (_config: *const u8, user: u64, _hash: *const u8, hash_len: usize, options: *const u8) {
+            format!("cdn/banner/{user}/{hash_len}/{}", options as usize)
+        });
+
+        stand_in!(avatar_stand_in: AvatarFn,
+        (_config: *const u8, user: u64, _hash: *const u8, hash_len: usize,
+         _discriminator: *const u8, discriminator_len: usize, options: *const u8) {
+            format!(
                 "cdn/avatar/{user}/{hash_len}/{discriminator_len}/{}",
                 options as usize
-            );
-            build(out, black_box(&text))
-        }
+            )
+        });
+
+        stand_in!(decoration_stand_in: DecorationFn,
+        (_config: *const u8, _asset: *const u8, asset_len: usize, options: *const u8) {
+            format!("cdn/decoration/{asset_len}/{}", options as usize)
+        });
+
+        stand_in!(product_stand_in: ProductFn,
+        (_config: *const u8, sku: u64, variant: u8, suffix: *const u8, suffix_len: usize) {
+            format!("cdn/product/{sku}/{variant}/{}/{suffix_len}", suffix as usize)
+        });
+
+        stand_in!(guild_icon_stand_in: GuildIconFn,
+        (_config: *const u8, guild: u64, _hash: *const u8, hash_len: usize,
+         options: *const u8, lossless: u8) {
+            // SAFETY: the test passes a live 12-byte record.
+            let animate = unsafe { *options.add(super::super::super::ANIMATE_AT) };
+            format!("cdn/icon/{guild}/{hash_len}/{animate}/{lossless}")
+        });
+
+        stand_in!(guild_banner_stand_in: GuildBannerFn,
+        (_config: *const u8, guild: u64, _hash: *const u8, hash_len: usize,
+         scale: f32, animated: u8) {
+            format!("cdn/guild-banner/{guild}/{hash_len}/{scale}/{animated}")
+        });
 
         fn avatar_of(user: u64) -> String {
-            let f = black_box(avatar_stand_in as AvatarFn);
+            let f = avatar_stand_in::shaped();
             let null = std::ptr::null();
             // SAFETY: the stand-in only writes the record.
             taken(|out| unsafe { f(out, null, user, null, 0, null, 4, 5 as *const u8) })
         }
 
-        #[inline(never)]
-        unsafe extern "C-unwind" fn decoration_stand_in(
-            out: *mut usize,
-            _config: *const u8,
-            _asset: *const u8,
-            asset_len: usize,
-            options: *const u8,
-        ) -> *mut usize {
-            let text = format!("cdn/decoration/{asset_len}/{}", options as usize);
-            build(out, black_box(&text))
-        }
-
-        #[inline(never)]
-        unsafe extern "C-unwind" fn product_stand_in(
-            out: *mut usize,
-            _config: *const u8,
-            sku: u64,
-            variant: u8,
-            suffix: *const u8,
-            suffix_len: usize,
-        ) -> *mut usize {
-            let text = format!(
-                "cdn/product/{sku}/{variant}/{}/{suffix_len}",
-                suffix as usize
-            );
-            build(out, black_box(&text))
-        }
-
         fn product_of(sku: u64) -> String {
-            let f = black_box(product_stand_in as ProductFn);
+            let f = product_stand_in::shaped();
             // SAFETY: the stand-in only writes the record.
             taken(|out| unsafe { f(out, std::ptr::null(), sku, 1, 5 as *const u8, 4) })
         }
@@ -794,14 +849,14 @@ mod install {
         }
 
         fn banner(user: u64) -> String {
-            let f = black_box(banner_stand_in as BannerFn);
+            let f = banner_stand_in::shaped();
             let null = std::ptr::null();
             // SAFETY: the stand-in only writes the record.
             taken(|out| unsafe { f(out, null, user, null, 3, 5 as *const u8) })
         }
 
         fn decoration_of(asset: &[u8], len: usize) -> String {
-            let f = black_box(decoration_stand_in as DecorationFn);
+            let f = decoration_stand_in::shaped();
             let null = std::ptr::null();
             // SAFETY: the stand-in only writes the record.
             taken(|out| unsafe { f(out, null, asset.as_ptr(), len, 5 as *const u8) })
@@ -846,23 +901,18 @@ mod install {
             let mut set = HookSet::new();
             // SAFETY: each stand-in has its builder's signature.
             unsafe {
-                prepare(
-                    &mut set,
-                    Builder::GuildIcon,
-                    guild_icon_stand_in as GuildIconFn as usize,
-                )
-                .unwrap();
+                prepare(&mut set, Builder::GuildIcon, guild_icon_stand_in::address()).unwrap();
                 prepare(
                     &mut set,
                     Builder::GuildBanner,
-                    guild_banner_stand_in as GuildBannerFn as usize,
+                    guild_banner_stand_in::address(),
                 )
                 .unwrap();
             }
             set.install_all().unwrap();
             let record = [0x50u8, 0, 0, 0, 0, 0, 0x80, 0x3f, 0, 1, 0, 0];
-            let icon = black_box(guild_icon_stand_in as GuildIconFn);
-            let banner = black_box(guild_banner_stand_in as GuildBannerFn);
+            let icon = guild_icon_stand_in::shaped();
+            let banner = guild_banner_stand_in::shaped();
             let null = std::ptr::null();
             // SAFETY: the stand-ins only read the record and write the `String`.
             let call_icon =
@@ -926,30 +976,15 @@ mod install {
             let mut set = HookSet::new();
             // SAFETY: each stand-in has its builder's signature.
             unsafe {
-                prepare(
-                    &mut set,
-                    Builder::UserBanner,
-                    banner_stand_in as BannerFn as usize,
-                )
-                .unwrap();
+                prepare(&mut set, Builder::UserBanner, banner_stand_in::address()).unwrap();
                 prepare(
                     &mut set,
                     Builder::Decoration,
-                    decoration_stand_in as DecorationFn as usize,
+                    decoration_stand_in::address(),
                 )
                 .unwrap();
-                prepare(
-                    &mut set,
-                    Builder::Product,
-                    product_stand_in as ProductFn as usize,
-                )
-                .unwrap();
-                prepare(
-                    &mut set,
-                    Builder::Avatar,
-                    avatar_stand_in as AvatarFn as usize,
-                )
-                .unwrap();
+                prepare(&mut set, Builder::Product, product_stand_in::address()).unwrap();
+                prepare(&mut set, Builder::Avatar, avatar_stand_in::address()).unwrap();
                 assert!(prepare(&mut set, Builder::UserBanner, 1).is_err());
             }
             set.install_all().unwrap();
