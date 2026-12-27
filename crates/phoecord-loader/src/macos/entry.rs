@@ -154,6 +154,8 @@ fn patch_access(log: &Logger, base: usize, targets: &phoecord_sigs::targets::Tar
     if !access_gate_enabled() {
         return log.log("access_gate: left as it is ([phoenix] access_gate = false)");
     }
+    // Before the return below: a build with no read to answer still holds alerts back.
+    message_alerts(log, base, targets);
     // Stable 2.0.101652 and later have no read to stand in for; the locator gives a `cmp w, #2` of
     // the view instead. Making it always equal brings up "Build expired" on an account that has
     // Phoenix (a user's Mac, 2.0.101989 and 2.0.102170; gone with `access_gate = false`), so
@@ -207,6 +209,25 @@ fn patch_access(log: &Logger, base: usize, targets: &phoecord_sigs::targets::Tar
         base,
         &targets.access_enforced,
         &RETURN_FALSE,
+    );
+}
+
+/// Lets message alerts through on an account the client holds them back for (#1096), as Windows
+/// and Linux do: the access module's "are alerts held?" (`Targets::alert_hold`) is overwritten with
+/// [`RETURN_FALSE`], its answer 0, "not held". It is asked before the user's settings, mutes and Do
+/// Not Disturb, which stay as they are. A build where not exactly one function is the hold is left
+/// alone, and the log says why. `PHOECORD_SKIP=message_alerts` leaves it too.
+fn message_alerts(log: &Logger, base: usize, targets: &phoecord_sigs::targets::Targets) {
+    if crate::hooks::skip::skipped("message_alerts") {
+        return log.log("message_alerts: left as they are (PHOECORD_SKIP)");
+    }
+    patch_const(
+        log,
+        "message_alerts",
+        "no alert held",
+        base,
+        &targets.alert_hold,
+        &phoecord_sigs::locate::RETURN_FALSE,
     );
 }
 
