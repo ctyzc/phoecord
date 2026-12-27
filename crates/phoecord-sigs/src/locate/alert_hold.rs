@@ -19,12 +19,21 @@
 //! Linux keeps the same table and the same walk, but calls the pointer where it lies in the record
 //! (`call qword ptr [r12 + 0B0h]`) instead of loading it first. Read on 2.0.101989 to 2.0.102198
 //! (offline).
+//!
+//! On macOS arm64 the table is filled when the client runs, so it is not walked: the hold is told
+//! by its own code. It is the one function of `client_access.rs` that nothing calls directly (the
+//! table holds its pointer) and that reads the access flag first, answering 0 when it is set. Read
+//! on Stable 2.0.102170 and Canary 2.0.102242 (offline).
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 use crate::{
     Found,
-    index::{Func, Index, Isa, Op, Step, op},
+    arm64::Insn,
+    index::{
+        Func, Index, Isa, Op, Step, op,
+        op::{Native, Reg},
+    },
     one,
 };
 
@@ -50,8 +59,10 @@ struct Walk {
 
 /// The entry of the access module's "are alerts held?", `fn(client) -> u8`: 0 lets them through.
 pub fn alert_hold(ix: &Index<'_>) -> Found<usize> {
-    if !matches!(ix.isa, Isa::X86_64 { .. }) {
-        return Err("the alert hold is only located on x86-64".into());
+    match ix.isa {
+        Isa::X86_64 { .. } => {}
+        Isa::Aarch64 => return arm64_alert_hold(ix),
+        _ => return Err("the alert hold is located on x86-64 and arm64".into()),
     }
     let alert = ix.literal(ALERT).one("message alert")?;
     let mut walks: Vec<Walk> = alert
@@ -80,6 +91,45 @@ pub fn alert_hold(ix: &Index<'_>) -> Found<usize> {
     let access = ix.source(SOURCE);
     holds.retain(|&hold| access.iter().any(|func| func.start == hold));
     one("the access module's alert hold", &holds)
+}
+
+/// The arm64 hold: see the module's notes.
+fn arm64_alert_hold(ix: &Index<'_>) -> Found<usize> {
+    let this = ix.isa.arg(0).ok_or("no first argument register")?;
+    let holds: Vec<usize> = ix
+        .source(SOURCE)
+        .iter()
+        .filter(|func| opens_on_the_flag(&func.steps(), this) && func.callers().is_empty())
+        .map(|func| func.start)
+        .collect();
+    one("the access module's alert hold", &holds)
+}
+
+/// Whether `steps` hold `ldr r, [x0]; add x0, r, #state; bl read; ldrb f, [x0, #flag]; tbz f, #0;
+/// mov o, #0`: a set flag answers 0.
+fn opens_on_the_flag(steps: &[Step], this: Reg) -> bool {
+    const FLAG_MIN: isize = 0x80;
+    steps.windows(6).any(|window| {
+        let [load, state, call, flag, test, answer] = window else {
+            return false;
+        };
+        matches!(
+            (load.op, state.op, call.op, flag.op),
+            (
+                Op::Load { reg: loaded, base: held, offset: 0, size: 8 },
+                Op::Offset { reg: to, base: with, .. },
+                Op::Call(_),
+                Op::Load { reg: read, base: from, offset, size: 1 },
+            ) if held == this && to == this
+                && with == loaded
+                && from == this
+                && offset >= FLAG_MIN
+                && matches!(
+                    test.native,
+                    Native::Arm64(Insn::Tbz { rt, bit: 0, nonzero: false, .. }) if rt == read
+                )
+        ) && matches!(answer.op, Op::Imm { value: 0, .. })
+    })
 }
 
 /// The walk `func` makes over a static table, asking each record's function for a `bool`-like
