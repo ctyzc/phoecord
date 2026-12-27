@@ -20,6 +20,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ### Fixed
 
+- Discord Canary 2.0.102242 on macOS: PhoeCord finds Discord's picture builders again, and with them the server folder grid, the element styles and the image parts of its plugins.
 - Android: Phoenix without Nitro no longer depends on one Discord build: the patcher finds the switch by what it reads, so it works on 361.5 Alpha (361205) too, not only on 359.24.
 - GlobalBadges: PhoeCord's badges come first in a profile's row. Behind Discord's they were hidden in the "+3" of somebody with many badges.
 - TypingIndicator: somebody you unblocked or stopped ignoring elsewhere while Discord was disconnected shows as typing again without a restart.
