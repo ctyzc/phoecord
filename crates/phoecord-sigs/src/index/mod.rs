@@ -1330,14 +1330,36 @@ pub(crate) mod test_image {
 
     /// `read` over one arm64 function of `words` with the index it is in.
     pub fn arm64<T>(words: &[u32], read: impl Fn(&Index<'_>) -> T) -> T {
+        arm64_functions(words, &[0], read)
+    }
+
+    /// [`arm64`] with a function starting at each of the word indices `starts`, which begin
+    /// with 0 and ascend.
+    pub fn arm64_functions<T>(
+        words: &[u32],
+        starts: &[usize],
+        read: impl Fn(&Index<'_>) -> T,
+    ) -> T {
         let mut code = words
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect::<Vec<_>>();
-        // The list of function starts: one, a byte past `BASE - 1`.
-        code.push(1);
+        // The list of function starts, each a ULEB128 distance from the one before: the first
+        // is a byte past `BASE - 1`.
+        let table = code.len();
+        let mut before = None;
+        for &start in starts {
+            let mut delta = before.map_or(1, |before| 4 * (start - before));
+            while delta >= 0x80 {
+                code.push(u8::try_from(delta & 0x7F).unwrap_or_default() | 0x80);
+                delta >>= 7;
+            }
+            code.push(u8::try_from(delta).unwrap_or_default());
+            before = Some(start);
+        }
+        let len = code.len() - table;
         let mut image = image(Format::MachO, code);
-        image.function_starts = Some(FunctionStarts::new(BASE + 4 * words.len(), 1, BASE - 1));
+        image.function_starts = Some(FunctionStarts::new(BASE + table, len, BASE - 1));
         read(&Index::new(&image, Isa::Aarch64))
     }
 }
