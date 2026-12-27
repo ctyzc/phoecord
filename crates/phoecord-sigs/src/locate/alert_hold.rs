@@ -392,6 +392,35 @@ mod tests {
         alert_hold(&Index::new(&image, Isa::X86_64 { win64 }))
     }
 
+    /// The hold's opening as Canary 2.0.102242 has it, with `test` on the flag it read.
+    fn arm64_opening(test: u32) -> bool {
+        let words = [
+            0xf940_0008, // ldr x8, [x0]
+            0x9101_2100, // add x0, x8, #0x48
+            0x9400_0000, // bl
+            0x394a_6008, // ldrb w8, [x0, #0x298]
+            test,
+            0x5280_0015, // mov w21, #0
+            0xd65f_03c0, // ret
+        ];
+        crate::index::test_image::arm64(&words, |ix| {
+            let steps = ix.func(crate::index::test_image::BASE).unwrap().steps();
+            opens_on_the_flag(&steps, ix.isa.arg(0).unwrap())
+        })
+    }
+
+    #[test]
+    fn a_set_flag_answering_0_is_the_arm64_hold() {
+        // tbz w8, #0
+        assert!(arm64_opening(0x3600_0068));
+    }
+
+    #[test]
+    fn a_branch_on_a_clear_flag_is_not_the_arm64_hold() {
+        // tbnz w8, #0, as the module's account event handler has it
+        assert!(!arm64_opening(0x3700_0068));
+    }
+
     #[test]
     fn a_pointer_called_where_it_lies_is_the_linux_walk() {
         let tested = [0x84, 0xC0];
