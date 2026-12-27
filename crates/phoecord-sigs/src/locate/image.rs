@@ -7,7 +7,8 @@
 //! bundled `.svg` and `.png` paths as `(out, ptr, len)`, so it is the callee
 //! most of those calls share among functions that also copy an
 //! `Interactivity`. Its callers move the `Img` through style setters into
-//! `Img::into_any_element`, the call whose result leaves the frame.
+//! `Img::into_any_element`, the call whose result leaves the frame. On macOS
+//! some of those moves are a plain copy from one stack slot to another.
 //!
 //! Newer desktop builds also pass `&mut App` to `img` after the string, which
 //! it looks a global up in, so callers have to pass one.
