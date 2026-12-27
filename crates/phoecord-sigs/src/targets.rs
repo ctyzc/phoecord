@@ -2363,7 +2363,7 @@ fn view_renders(ix: &Index<'_>, rva: impl Fn(usize) -> usize) -> Vec<(String, Fo
             // by what it draws.
             let found = match found {
                 Err(_) if name == "app_render" && ix.isa == crate::index::Isa::Aarch64 => {
-                    crate::locate::app::app_render(ix).map(&rva)
+                    crate::locate::app::app_render(ix, gpui.div_into_any).map(&rva)
                 }
                 // 2.0.101652+: the video player is a component, no view; its own render has the
                 // shape of a view's (#1154).
