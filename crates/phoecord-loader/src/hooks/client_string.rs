@@ -25,7 +25,7 @@ pub fn read_frame(mem: &dyn Memory, out: usize) -> Option<(usize, usize, Vec<u8>
 /// # Safety
 /// `alloc` / `dealloc` must be the client's `__rust_alloc(size, align)` and
 /// `__rust_dealloc(ptr, size, align)` (scalar arguments: the same registers in the Rust and C ABIs
-/// on Win64 and System V x86-64); `out` must be a live `String` record holding `old_cap` / `old_ptr`, owned by
+/// on Win64, System V x86-64 and AAPCS64); `out` must be a live `String` record holding `old_cap` / `old_ptr`, owned by
 /// the client code the hook runs in; `new` must not be empty.
 pub unsafe fn put_string(
     alloc: usize,

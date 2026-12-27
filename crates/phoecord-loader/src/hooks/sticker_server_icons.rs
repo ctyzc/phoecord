@@ -74,7 +74,7 @@ pub fn narrowed(mem: &dyn Memory, ptr: usize, len: usize) -> Option<(usize, usiz
 }
 
 /// [`narrowed`] on this process's memory, for a detour; the first time it says so in the log.
-#[cfg(all(native_hooks, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 pub(super) fn icon_hash(hash: *const u8, len: usize) -> (*const u8, usize) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);

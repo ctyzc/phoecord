@@ -116,7 +116,7 @@ pub mod chat_bar;
 /// A click on a `div` of PhoeCord's own (task 2.3.24).
 pub mod click;
 pub mod client_state;
-#[cfg(all(native_hooks, target_arch = "x86_64"))]
+#[cfg(native_hooks)]
 mod client_string;
 /// ShikiCodeblocks' colours in the client's own code block (P.9).
 pub mod code_block;
