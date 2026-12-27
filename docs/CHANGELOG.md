@@ -228,6 +228,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 - BetterFolders: after a switch to another account, "closeOthers" or "closeAllHomeButton" closed that account's open folders. The first look at another account's list opens and closes nothing now.
 - ForceOwnerCrown (Windows, Discord 2.0.x): the crown in the member list is Discord's own, with its "Server Owner" tooltip, instead of an emoji.
 - Discord Canary 2.0.102222 and later (Windows): the phone in every status (PlatformIndicators, `colorMobileIndicator`) is drawn in the member list again.
+- macOS: PhoeCord lets message alerts (toast and sound) through on an account the client holds them back for, as on Windows and Linux. Your notification settings, mutes and Do Not Disturb stay as they are.
 
 ## [1.6.6] - 2026-12-27
 
