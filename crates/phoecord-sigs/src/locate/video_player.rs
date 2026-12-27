@@ -35,6 +35,11 @@ use crate::{
 pub const PLAYER: &str =
     "discord_desktop_features_ui::features_ui::discord_video_player::DiscordVideoPlayer";
 
+/// An element id only the player's render gives: its play cover. macOS Canary 2.0.102242's
+/// layout function also loads the closure vtable of another component (an Orbs card), whose
+/// render has the player's shape, so the two are told apart by this.
+const PLAY_COVER: &[u8] = b"play-cover-player";
+
 /// The largest a render closure is (0x81 bytes on Stable 2.0.101989).
 const SMALL: usize = 0x100;
 
@@ -114,6 +119,12 @@ pub fn video_player_render(ix: &Index<'_>) -> Found<usize> {
             }
         });
     }
+    renders.sort_unstable();
+    renders.dedup();
+    if renders.len() > 1 {
+        let cover = ix.literal(PLAY_COVER);
+        renders.retain(|&render| cover.iter().any(|func| func.start == render));
+    }
     only(
         renders,
         &format!("the video player's render (closures {closures:x?})"),
@@ -134,43 +145,73 @@ mod tests {
     const NAME: usize = 0x8000;
     const VTABLE: usize = 0x9000;
     const EH: usize = 0xA000;
+    const COVER: usize = 0xB000;
 
     /// What [`video_player_render`] finds where the layout function loads the type name `name`
     /// and one closure's vtable, and the closure calls function 2 with a copy of the player.
     fn found(name: &str) -> Found<usize> {
+        build(name, false, false)
+    }
+
+    /// [`found`] with a second component's closure, calling function 3, beside the player's;
+    /// with `cover`, function 2 loads the play cover's id.
+    fn found_beside(name: &str, cover: bool) -> Found<usize> {
+        build(name, true, cover)
+    }
+
+    fn build(name: &str, beside: bool, cover: bool) -> Found<usize> {
         let at = |index: usize| TEXT + STEP * index;
         let rel = |body: &mut Vec<u8>, index: usize, op: &[u8], to: usize| {
             body.extend(op);
             let end = at(index) + body.len() + 4;
             body.extend((to as i32 - end as i32).to_le_bytes());
         };
+        // A closure in function `index` that hands frame slots to function `render`.
+        let closure = |index: usize, render: usize| {
+            let mut body = vec![
+                0x48, 0x83, 0xEC, 0x48, // sub rsp, 0x48
+                0x48, 0x8D, 0x7C, 0x24, 0x08, // lea rdi, [rsp + 8]
+                0x48, 0x8D, 0x74, 0x24, 0x20, // lea rsi, [rsp + 0x20]
+            ];
+            rel(&mut body, index, &[0xE8], at(render));
+            body.extend([0x48, 0x83, 0xC4, 0x48]); // add rsp, 0x48
+            body
+        };
         let mut layout = Vec::new();
         rel(&mut layout, 0, &[0x48, 0x8D, 0x3D], NAME); // lea rdi, [name]
         rel(&mut layout, 0, &[0x48, 0x8D, 0x35], VTABLE); // lea rsi, [vtable]
-        let mut closure = vec![
-            0x48, 0x83, 0xEC, 0x48, // sub rsp, 0x48
-            0x48, 0x8D, 0x7C, 0x24, 0x08, // lea rdi, [rsp + 8]
-            0x48, 0x8D, 0x74, 0x24, 0x20, // lea rsi, [rsp + 0x20]
-        ];
-        rel(&mut closure, 1, &[0xE8], at(2));
-        closure.extend([0x48, 0x83, 0xC4, 0x48]); // add rsp, 0x48
+        if beside {
+            rel(&mut layout, 0, &[0x48, 0x8D, 0x15], VTABLE + 0x28); // lea rdx, [vtable 2]
+        }
+        let mut render = Vec::new();
+        if cover {
+            rel(&mut render, 2, &[0x48, 0x8D, 0x3D], COVER); // lea rdi, [cover]
+        }
         let mut code = Vec::new();
-        for mut body in [layout, closure, Vec::new()] {
+        for mut body in [
+            layout,
+            closure(1, 2),
+            render,
+            closure(3, 5),
+            Vec::new(),
+            Vec::new(),
+        ] {
             body.push(0xC3);
             body.resize(STEP, 0xCC);
             code.extend(body);
         }
         // The names before and after it in the pool run into it.
         let pool = format!("{name}discord_desktop_kit_view::Other");
-        let vtable = [0, 8, 8, 0, at(1)]
+        let vtables = [0, 8, 8, 0, at(1), 0, 8, 8, 0, at(3)]
             .iter()
             .flat_map(|word: &usize| word.to_le_bytes())
             .collect::<Vec<_>>();
-        let funcs = [0, 1, 2].map(|index| (at(index), at(index) + STEP, None));
+        let funcs = [0, 1, 2, 3, 4, 5].map(|index| (at(index), at(index) + STEP, None));
         let mut image = test_image::image(Format::Elf, code);
         for (addr, bytes) in [
             (NAME, pool.into_bytes()),
-            (VTABLE, vtable),
+            (COVER, PLAY_COVER.to_vec()),
+            (VTABLE, vtables),
             (EH, test_eh_frame(EH, &funcs)),
         ] {
             image.segments.push(Segment {
@@ -183,6 +224,13 @@ mod tests {
         image.eh_frame_hdr = Some(EH);
         let ix = Index::new(&image, Isa::X86_64 { win64: false });
         video_player_render(&ix).map(|render| render - TEXT)
+    }
+
+    #[test]
+    fn another_components_render_is_told_apart_by_the_play_cover() {
+        assert_eq!(found_beside(PLAYER, true), Ok(2 * STEP));
+        // With no play cover to tell them apart, neither is taken.
+        assert!(found_beside(PLAYER, false).is_err());
     }
 
     #[test]
