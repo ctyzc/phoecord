@@ -232,8 +232,8 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
     })
 }
 
-/// The builder every row of the list calls once, handing it the id it also stores the address of:
-/// a callee of every formatter, called by nothing else, whose first argument is read from a frame
+/// The builder the rows of the list call once, handing it the id they also store the address of:
+/// a callee shared by the most formatters (at least two), called by nothing else, whose first argument is read from a frame
 /// slot the row also stores the slot's address from (into the environments of its name closures).
 /// arm64 only.
 fn slot_builder(ix: &Index<'_>, formatters: &[Func<'_>]) -> Found<usize> {
@@ -275,27 +275,32 @@ fn slot_builder(ix: &Index<'_>, formatters: &[Func<'_>]) -> Found<usize> {
             .map(|run| run[0])
             .collect::<Vec<_>>()
     };
-    let mut common: Option<Vec<usize>> = None;
+    // Not every formatter need call it: 2.0.102170 has a fourth row that builds its name
+    // another way. Count the formatters calling each candidate, keep those nothing else calls,
+    // and take the one most of them share.
+    let mut shared: Vec<(usize, usize)> = Vec::new();
     for row in formatters {
-        let mine = candidates(row);
-        common = Some(match common {
-            None => mine,
-            Some(common) => common
-                .into_iter()
-                .filter(|target| mine.contains(target))
-                .collect(),
-        });
+        for target in candidates(row) {
+            match shared.iter_mut().find(|(seen, _)| *seen == target) {
+                Some((_, count)) => *count += 1,
+                None => shared.push((target, 1)),
+            }
+        }
     }
-    let common = common.unwrap_or_default();
-    let only = common
+    shared.retain(|&(target, count)| {
+        count >= 2
+            && ix
+                .func(target)
+                .is_ok_and(|func| func.flat_call_sites().len() == count)
+    });
+    let most = shared.iter().map(|&(_, count)| count).max().unwrap_or(0);
+    let only = shared
         .into_iter()
-        .filter(|&target| {
-            ix.func(target)
-                .is_ok_and(|func| func.flat_call_sites().len() == formatters.len())
-        })
+        .filter(|&(_, count)| count == most)
+        .map(|(target, _)| target)
         .collect::<Vec<_>>();
     match only[..] {
-        [builder] if formatters.len() >= 2 => Ok(builder),
+        [builder] => Ok(builder),
         _ => Err(format!(
             "member name builder by slot matched {} times",
             only.len()
