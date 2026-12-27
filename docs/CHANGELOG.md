@@ -6,6 +6,7 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ### Added
 
+- macOS: another picture for a banner, an avatar or a decoration (USRBG, Decor, EditUsers), StickerServerIcons and AlwaysAnimate's picture addresses can be tried with `PHOECORD_MAC_TRY=picture_urls`. Without the variable they stay off on a Mac, as before. Found in the files of Stable 2.0.102170, not tried live.
 - Updates: where GitHub does not open, PhoeCord takes the update from phoecord.dev. The signature and the hash are checked as before. The download page has links for the same case. Who is on an older version has to install this one by hand once.
 - macOS: CtrlEnterSend can be tried with `PHOECORD_MAC_TRY=ctrl_enter_send`: Enter starts a new line in the message box and Ctrl+Enter sends (#1657). Without the variable it stays off on a Mac, as before. Found in the files of Stable 2.0.102170 and Canary 2.0.102275, not tried live.
 - macOS: VolumeBooster can be tried with `PHOECORD_MAC_TRY=volume_booster`: a person's and a stream's volume goes above 200 %, in the client's limits and sliders and in its media engine (#1657). Without the variable it stays off on a Mac, as before. If Discord runs the engine as a process of its own, the sliders go higher but the sound stays at 200 %. Found in the files of Stable 2.0.102170 and Canary 2.0.102275, not tried live.

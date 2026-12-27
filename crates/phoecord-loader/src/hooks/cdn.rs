@@ -64,6 +64,10 @@
 //! hovered, so its banner stayed still. AlwaysAnimate's fourth tweak (`hooks::tweaks`,
 //! `locate::animate::hover_patch`) makes the policy's hover gate ignore that flag.
 //!
+//! **macOS arm64.** The same builders with the same arguments (read statically on Stable
+//! 2.0.102170); the `String`'s slot comes in `x8`, so each detour goes in behind a stub
+//! (`macos::call::sret_entry`) and calls the client through a thunk. Not run live yet.
+//!
 //! **EditUsers.** With the `edit_users` plugin on at start the avatar builder is detoured too, and
 //! the avatar and banner set for a user go before every other picture of theirs. The avatar
 //! builder also makes Discord's default avatar (a null hash), so a user without one is covered.
