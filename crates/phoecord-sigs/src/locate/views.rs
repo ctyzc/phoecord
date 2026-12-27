@@ -338,19 +338,17 @@ pub fn views(ix: &Index<'_>) -> Found<Views> {
 }
 
 /// The render a view's `call_mut` wrapper calls: a callee past [`RENDER_MIN`] bytes whose
-/// output slot (its first argument, a frame address) is the element (second argument) of the
+/// output slot (`out`, a frame address) is the element (`element`) of the
 /// very next call, a small `into_any_element` (`Div`'s, `into_any`, or another element type's).
 /// Other closures of the same code make the long call too, but hand its result to no
 /// `into_any_element`.
-fn wrapped_render(
+pub(super) fn wrapped_render(
     ix: &Index<'_>,
     wrapper: &Func<'_>,
     into_any: usize,
+    (out, element): (Reg, Reg),
     render_min: usize,
 ) -> Option<usize> {
-    let (Some(out), Some(element)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-        return None;
-    };
     let steps = wrapper.steps();
     // The frame address last put in `reg` before step `at`.
     let slot = |at: usize, reg: Reg| {
@@ -626,7 +624,12 @@ fn render_candidates(
                 if wrapper.size() > WRAPPER || borrows < 2 {
                     continue;
                 }
-                if let Some(render) = wrapped_render(ix, &wrapper, into_any, render_min) {
+                if let Some(render) = ix
+                    .isa
+                    .arg(0)
+                    .zip(ix.isa.arg(1))
+                    .and_then(|regs| wrapped_render(ix, &wrapper, into_any, regs, render_min))
+                {
                     found.push((render, plain(ix, &wrapper, render_min)));
                 }
             }
