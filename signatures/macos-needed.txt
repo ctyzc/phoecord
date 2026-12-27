@@ -158,6 +158,7 @@ plugin server_tooltip
 plugin folder_grid
 plugin hover_bar
 plugin build_expiry
+plugin alert_hold
 plugin element_ids
 plugin element_rules
 plugin name_font
