@@ -88,6 +88,14 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
         size.filter(|size| handed_on && (interactivity..interactivity + 0x400).contains(size))
     };
 
+    // Apple's arm64 returns through `x8`, apart from the arguments, so a move of
+    // the `Img` shows as `memcpy(dest, src)`: written out, or at the end of a
+    // setter small enough for `flat_steps` to show in place of its call (Canary
+    // 2.0.102242).
+    let moves = (ix.image.format == crate::image::Format::MachO)
+        .then(|| Some((isa.arg(0)?, isa.arg(1)?)))
+        .flatten();
+
     let mut votes = HashMap::<usize, usize>::new();
     let mut boxes = HashMap::<usize, usize>::new();
     for caller in callers {
@@ -129,6 +137,14 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
             let Op::Call(callee) = step.op else {
                 return;
             };
+            if let Some((dest, src)) = moves
+                && let (Val::Stack(to), Val::Stack(from)) =
+                    (regs[usize::from(dest)], regs[usize::from(src)])
+                && held.contains(&from)
+            {
+                held.push(to);
+                return;
+            }
             match (regs[usize::from(out)], regs[usize::from(ptr)]) {
                 (Val::Stack(slot), _) if callee == new => held.push(slot),
                 (Val::Stack(slot), Val::Stack(from)) if held.contains(&from) => held.push(slot),
