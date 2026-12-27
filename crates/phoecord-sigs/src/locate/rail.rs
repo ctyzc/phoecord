@@ -266,6 +266,12 @@ fn compared_to_one(steps: &[Step], tag: Reg) -> bool {
         if step.op == (Op::Cmp { reg: tag, value: 1 }) {
             return true;
         }
+        // arm64 tests an `Option`'s tag with `cbz`/`cbnz` (None or not) or `tbz`/`tbnz` bit 0.
+        if let Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, bit: 0, .. }) = step.native
+            && rt == tag
+        {
+            return true;
+        }
         if step.writes & 1 << tag != 0 || flow::calls(step) {
             return false;
         }
