@@ -10,7 +10,8 @@
 //! `member_header` and `voice_colours` (RoleColorEverywhere's role headers and voice users),
 //! `dm_name` (UserVoiceShow's badge in the DM list), `send_limit` (SplitLargeMessages' way past the
 //! length check), `format_bar` (FormattingBar's buttons), `phones` (PlatformIndicators' phone in
-//! every status) and `voice_marks` (the hint and the click of UserVoiceShow's badge).
+//! every status), `voice_marks` (the hint and the click of UserVoiceShow's badge) and `picture_urls`
+//! (on macOS, the picture URL hook).
 
 /// The environment variable.
 pub const VAR: &str = "PHOECORD_SKIP";
@@ -29,11 +30,12 @@ pub fn skipped(part: &str) -> bool {
 /// stay out there until a live test, which names them in [`TRY`]; one that passed it leaves this
 /// list.
 #[cfg(any(target_os = "macos", test))]
-const NOT_RUN_ON_MAC: [&str; 9] = [
+const NOT_RUN_ON_MAC: [&str; 10] = [
     "call_timer_stack",
     "ctrl_enter_send",
     "expand_roles",
     "force_owner_crown",
+    "picture_urls",
     "pictures",
     "pin_dms",
     "radial_status",
@@ -81,6 +83,8 @@ mod tests {
         assert!(held_back("ctrl_enter_send", "ctrl_enter_send").is_none());
         assert!(held_back("force_owner_crown", "").is_some());
         assert!(held_back("force_owner_crown", "force_owner_crown").is_none());
+        assert!(held_back("picture_urls", "pictures").is_some());
+        assert!(held_back("picture_urls", "picture_urls").is_none());
         assert!(held_back("pictures", "").is_some());
         assert!(held_back("pictures", "pictures").is_none());
         assert!(held_back("pin_dms", "").is_some());

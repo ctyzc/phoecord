@@ -518,6 +518,8 @@ fn worker(gate_only: bool, launched: Option<Launched>) {
     };
     let ui = install_ui(&log, &scan, header, header + image_len);
     crate::macos::volume::install(&log, &scan, header);
+    // In a window of its own: the pictures do not depend on any on-screen hook.
+    let ui = install_picture_urls(&log, &scan, header) || ui;
     report_to_proxy(
         &log,
         &Report {
@@ -744,6 +746,24 @@ fn prepare_no_accidental_calls(
             false
         }
     }
+}
+
+/// The picture URL hook (USRBG, Decor, EditUsers' pictures, StickerServerIcons, AlwaysAnimate),
+/// if a plugin that needs it is on. Out until a live test (`skip::not_run_on_mac`). Whether it
+/// went in.
+fn install_picture_urls(log: &Logger, scan: &crate::found::Scan<'_>, base: usize) -> bool {
+    use crate::hooks::{cdn, skip};
+    use phoecord_transport::config::{Config, Paths};
+    if skip::skipped("patches")
+        || !Config::load(&Paths::resolve().config).is_ok_and(|cfg| cdn::wanted(&cfg))
+    {
+        return false;
+    }
+    if let Some(why) = skip::not_run_on_mac("picture_urls") {
+        log.log(&format!("{}: off ({why})", cdn::ID));
+        return false;
+    }
+    crate::worker::install_picture_hook(log, scan, base)
 }
 
 /// CtrlEnterSend, if the user switched it on, from the structural `ctrl_enter` target (#1657).
