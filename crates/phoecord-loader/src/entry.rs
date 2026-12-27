@@ -4224,47 +4224,6 @@ fn install_picture_hook(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::hooks::cdn;
-        use phoecord_plugins::picture_overrides::shared_pictures;
-        use phoecord_transport::config::{Config, Paths};
-        let paths = Paths::resolve();
-        if !paths.config.is_file() {
-            return false;
-        }
-        // An unreadable config is already reported by the patches before this one.
-        let Ok(cfg) = Config::load(&paths.config) else {
-            return false;
-        };
-        if !cdn::wanted(&cfg) {
-            return false;
-        }
-        let model = shared_pictures();
-        // A switched-off `[plugins.picture_hook]` keeps its pictures out even when USRBG or
-        // Decor installs the hook (`fill` checks it too).
-        let filled = if cfg.is_enabled(cdn::ID) {
-            cdn::fill(&cfg, &model)
-        } else {
-            cdn::Filled::default()
-        };
-        if filled.refused > 0 {
-            log.log(&format!(
-                "{}: {} entries refused (a banner needs a user id, every picture an https URL)",
-                cdn::ID,
-                filled.refused
-            ));
-        }
-        // EditUsers' pictures are in the settings; its observer copy follows them from here on.
-        crate::hooks::row_ui::start_edits(&cfg);
-        // USRBG and Decor fill the model later, from their databases. AlwaysAnimate (P.46)
-        // needs the hook without any picture to swap.
-        let animate = cfg.is_enabled(cdn::ANIMATE_PLUGIN);
-        let swap = !model.is_empty() || cdn::plugins_on(&cfg);
-        // StickerServerIcons needs the server icon's detour alone.
-        let icons = cfg.is_enabled(cdn::ICONS_PLUGIN);
-        if !swap && !animate && !icons {
-            log.log(&format!("{}: off (no pictures to show)", cdn::ID));
-            return false;
-        }
         let scan = crate::hooks::found::Scan {
             sigs,
             text,
@@ -4273,80 +4232,10 @@ fn install_picture_hook(
             structural: structural(),
             build: v.file_version.as_deref().unwrap_or(""),
         };
-        let allocator = match scan.allocator() {
-            Ok(found) => found,
-            Err(e) => {
-                log.log(&format!("{}: off ({e})", cdn::ID));
-                return false;
-            }
-        };
         // SAFETY: a null module name returns the host exe's base, mapped for the life of the
         // process.
         let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        let shims = (
-            base + allocator.rva as usize,
-            base + allocator.target.dealloc_rva as usize,
-        );
-        let hook_log: crate::hooks::guard::LogFn =
-            std::sync::Arc::new(|l: &str| Logger::from_env().log(l));
-        if !cdn::attach(shims, model.clone(), hook_log) {
-            return false;
-        }
-        cdn::set_modes(animate, swap, icons);
-        let Ok(mut set) = crate::hook::global().lock() else {
-            log.log(&format!("{}: off (hook set poisoned)", cdn::ID));
-            return false;
-        };
-        let before = set.len();
-        let mut on = Vec::new();
-        for builder in cdn::builders(swap, cfg.is_enabled(cdn::EDIT_USERS), animate, icons) {
-            let name = builder.name();
-            let prepared = match builder.locate(&scan) {
-                // SAFETY: `attach` has the client's allocator; the target is the unique match
-                // of this builder's locator in this image.
-                Ok(rva) => unsafe { cdn::prepare(&mut set, builder, base + rva as usize) }
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            match prepared {
-                Ok(()) => on.push(builder),
-                Err(e) => log.log(&format!("{}: {name} off ({e})", cdn::ID)),
-            }
-        }
-        if on.is_empty() {
-            return false;
-        }
-        match set.install_since(before) {
-            Ok(()) => {
-                let names: Vec<&str> = on.iter().map(|b| b.name()).collect();
-                log.log(&format!("{}: hooked ({})", cdn::ID, names.join(", ")));
-                // Each kind on its own: a plugin whose builder missed must not edit the client's
-                // data for a picture nobody swaps.
-                if swap {
-                    cdn::mark_hooked(&model, &on);
-                    // On a proxy launch USRBG and Decor run in the proxy: their pictures come over
-                    // the pipe (#978). The proxy also learns this way that EditUsers' banners can
-                    // be shown.
-                    let banner = on.contains(&cdn::Builder::UserBanner)
-                        && (cfg.is_enabled("usrbg") || cfg.is_enabled(cdn::EDIT_USERS));
-                    // Both: 2.0.x asks by product number, and Decor's stand-in one would show a
-                    // broken picture where nobody swaps it.
-                    let decoration = on.contains(&cdn::Builder::Decoration)
-                        && on.contains(&cdn::Builder::Product)
-                        && cfg.is_enabled("decor");
-                    if (banner || decoration) && crate::worker::in_process().is_none() {
-                        crate::hooks::picture_feed::start(banner, decoration, &|l: &str| {
-                            log.log(l)
-                        });
-                    }
-                }
-                true
-            }
-            Err(e) => {
-                log.log(&format!("{}: not installed ({e})", cdn::ID));
-                false
-            }
-        }
+        crate::worker::install_picture_hook(log, &scan, base)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

@@ -301,7 +301,6 @@ mod install {
     use super::{Builder, OPTIONS, animated, read_asset};
     use crate::hook::{HookError, HookSet};
     use crate::hooks::ProcessMemory;
-    use crate::hooks::abi::Memory;
     use crate::hooks::client_string::{put_string, read_frame};
     use crate::hooks::guard::{Breaker, LogFn};
     use crate::hooks::sticker_server_icons::{GuildIconFn, icon_hash};
@@ -860,36 +859,6 @@ mod install {
             let null = std::ptr::null();
             // SAFETY: the stand-in only writes the record.
             taken(|out| unsafe { f(out, null, asset.as_ptr(), len, 5 as *const u8) })
-        }
-
-        #[inline(never)]
-        unsafe extern "C-unwind" fn guild_icon_stand_in(
-            out: *mut usize,
-            _config: *const u8,
-            guild: u64,
-            _hash: *const u8,
-            hash_len: usize,
-            options: *const u8,
-            lossless: u8,
-        ) -> *mut usize {
-            // SAFETY: the test passes a live 12-byte record.
-            let animate = unsafe { *options.add(super::super::ANIMATE_AT) };
-            let text = format!("cdn/icon/{guild}/{hash_len}/{animate}/{lossless}");
-            build(out, black_box(&text))
-        }
-
-        #[inline(never)]
-        unsafe extern "C-unwind" fn guild_banner_stand_in(
-            out: *mut usize,
-            _config: *const u8,
-            guild: u64,
-            _hash: *const u8,
-            hash_len: usize,
-            scale: f32,
-            animated: u8,
-        ) -> *mut usize {
-            let text = format!("cdn/guild-banner/{guild}/{hash_len}/{scale}/{animated}");
-            build(out, black_box(&text))
         }
 
         /// The server icon and banner detours pass every argument, the stack ones included, and
