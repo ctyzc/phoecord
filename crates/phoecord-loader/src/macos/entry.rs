@@ -583,12 +583,17 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
     };
     let calls = prepare_no_accidental_calls(log, &mut set, scan, base);
     let voice = prepare_voice_join(log, &mut set, scan, base);
+    #[cfg(target_arch = "aarch64")]
+    let members = crate::worker::prepare_macos_members(log, &mut set, scan, base);
+    #[cfg(not(target_arch = "aarch64"))]
+    let members = false;
     if views.is_empty()
         && settings.is_none()
         && theme.is_none()
         && menus.is_none()
         && !calls
         && voice.is_none()
+        && !members
     {
         log.log("UI hooks: none went in; the client runs untouched");
         return false;
@@ -610,6 +615,9 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
             }
             if calls {
                 log.log("no_accidental_calls: the DM header's call buttons are left out");
+            }
+            if members {
+                log.log("member nodes: on");
             }
             if let Some(joins) = voice {
                 log.log(&format!(

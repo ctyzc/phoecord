@@ -811,6 +811,118 @@ fn prepare_mac_panel_stack(
     }
 }
 
+/// macOS: the marks after names in the member list (2.0.x), and the server list's open server,
+/// which the crown, the timeout mark and the staff tags are drawn for. Prepared in `set`, which
+/// the caller installs. Only when a plugin drawing there is on. Whether the marks went in.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn prepare_macos_members(
+    log: &Logger,
+    set: &mut crate::hook::HookSet,
+    scan: &crate::hooks::found::Scan<'_>,
+    base: usize,
+) -> bool {
+    use crate::hooks::{member_nodes, open_server};
+    use phoecord_plugins::staff_tags;
+    use phoecord_transport::config::{Config, Paths};
+    let config = Config::load(&Paths::resolve().config).unwrap_or_default();
+    let flag = |plugin, key| config.is_enabled(plugin) && plugin_flag(&config, plugin, key, true);
+    let flags = member_nodes::RowFlags {
+        crown: config.is_enabled("force_owner_crown"),
+        timeouts: config.is_enabled("show_hidden_things"),
+        platforms: flag("platform_indicators", "list"),
+        voice: flag("user_voice_show", "showInMemberList"),
+        staff: config.is_enabled(staff_tags::PLUGIN_ID),
+    };
+    if flags == member_nodes::RowFlags::default() || crate::hooks::skip::skipped("member_nodes") {
+        return false;
+    }
+    let nodes = match crate::structural::layouts().map(|l| &l.member_nodes) {
+        Some(Ok(nodes)) if nodes.stack_args == 0 => nodes,
+        Some(Ok(_)) => {
+            log.log("member nodes: not on this build (the name builder reads stack arguments)");
+            return false;
+        }
+        Some(Err(e)) => {
+            log.log(&format!("member nodes: not on this build ({e})"));
+            return false;
+        }
+        None => return false,
+    };
+    let at = |rva: usize| base + rva;
+    let fns = member_nodes::NodeFns {
+        child_node: at(nodes.child_node),
+        node_new: at(nodes.node_new),
+        text_color: at(nodes.text_color),
+        push_text: at(nodes.push_text),
+        // The node's style has not been read on arm64: a staff tag keeps its width.
+        style: None,
+        svg: nodes.svg.map(|svg| member_nodes::SvgFns {
+            // Its return slot goes in `x8`.
+            new: crate::macos::call::x86_shaped(at(svg.new)),
+            push: at(svg.push),
+            color: svg.color,
+            size: svg.size,
+        }),
+    };
+    let sites: Vec<usize> = nodes.sites.iter().copied().map(at).collect();
+    let adds: Vec<usize> = nodes.adds.iter().copied().map(at).collect();
+    let hook_log: crate::hooks::guard::LogFn =
+        std::sync::Arc::new(|l: &str| Logger::from_env().log(l));
+    let before = set.len();
+    // SAFETY: every address is from `phoecord-sigs`' member row and message header locators on
+    // this image: the name builder, the calls of it and of the adds of its node, and the client's
+    // node functions.
+    let done = unsafe {
+        member_nodes::prepare(
+            set,
+            at(nodes.builder),
+            &sites,
+            &adds,
+            fns,
+            flags,
+            hook_log.clone(),
+        )
+    };
+    match done {
+        Ok(n) => log.log(&format!(
+            "member nodes: prepared ({n} adds; crown: {}, timeouts: {}, platforms: {}, voice: {}, \
+             staff tags: {})",
+            flags.crown, flags.timeouts, flags.platforms, flags.voice, flags.staff
+        )),
+        Err(e) => {
+            // None of them is live yet.
+            let _ = set.roll_back(before);
+            log.log(&format!("member nodes: off ({e})"));
+            return false;
+        }
+    }
+    if !(flags.crown || flags.timeouts || flags.staff) || crate::hooks::skip::skipped("open_server")
+    {
+        return true;
+    }
+    match scan.structural.map(|s| &s.targets.open_server) {
+        Some(Ok(target)) => {
+            open_server::configure(target.field, hook_log);
+            // SAFETY: the structural locator's match for the server list's entry function in
+            // this image; no other hook on macOS takes it.
+            match unsafe { open_server::prepare(set, at(target.item)) } {
+                Ok(()) => log.log(&format!(
+                    "open server: prepared (the server list's entries, Rail +{:#x})",
+                    target.field
+                )),
+                Err(e) => log.log(&format!(
+                    "open server: off ({e}); the member list's crown and timeouts are hidden"
+                )),
+            }
+        }
+        Some(Err(e)) => log.log(&format!(
+            "open server: off ({e}); the member list's crown and timeouts are hidden"
+        )),
+        None => log.log("open server: off (no structural locators)"),
+    }
+    true
+}
+
 /// The view wraps on macOS (P.89), prepared in `set`: the surfaces whose client functions are all
 /// reached the arm64 way so far. The overlay (PhoeCord's toasts) for now; the others need the
 /// element styling, frame requests or call shapes not read on arm64 yet, and are added as they
