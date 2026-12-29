@@ -138,7 +138,7 @@ mod tests {
         if shift == 0 {
             0xD280_0000 | part << 5 | rd
         } else {
-            0xF280_0000 | shift / 16 << 21 | part << 5 | rd
+            0xF280_0000 | (shift / 16) << 21 | part << 5 | rd
         }
     }
 
