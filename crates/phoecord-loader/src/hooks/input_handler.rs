@@ -1396,6 +1396,8 @@ mod tests {
         let (app, window, view) = (w.app(), w.window(), w.view());
         let mut r = w.reader(Mode::Composer);
         r.prepare(&w.mem, view, app, &log);
+        assert_eq!(r.fetch(&w.mem, app, window, &log), Draft::Nothing);
+        r.prepare(&w.mem, view, app, &log);
         assert_eq!(
             r.fetch(&w.mem, app, window, &log),
             Draft::Text("hello".into())
