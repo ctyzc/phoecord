@@ -1280,3 +1280,25 @@ fn the_picture_tray_scroll_and_toolbar_targets_are_found_on_the_given_builds() {
         assert!(matches!(scroll, Some((_, Ok(_)))), "{name}: {scroll:x?}");
     }
 }
+
+/// macOS arm64: `RichTextState`'s type id, which the draft reader is given there
+/// (`PHOECORD_PHOENIX_MACHO` names the `Discord` executables inside the app bundles).
+#[test]
+fn the_rich_text_type_id_is_found_on_the_given_macos_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_MACHO") else {
+        eprintln!("PHOECORD_PHOENIX_MACHO is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        let ix = Index::new(parsed.image(), Isa::Aarch64);
+        let id = phoecord_sigs::locate::rich_text::rich_text_type_id(&ix)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        eprintln!(
+            "{name}: RichTextState's type id {:#x}, {:#x}",
+            id.low, id.high
+        );
+    }
+}
