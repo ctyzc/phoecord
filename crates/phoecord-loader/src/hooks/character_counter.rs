@@ -425,6 +425,31 @@ impl<M> CharacterCounterHook<M> {
     }
 }
 
+/// The account's tier as the proxy last said it (`tier.get`), for the client where the plugin
+/// that sees the `READY` runs there (macOS). Never waits: `None` until the first answer. A proxy
+/// that does not know the message drops the connection, which keeps the last answer.
+#[cfg(target_os = "macos")]
+pub fn proxy_tier() -> Option<i64> {
+    use crate::hooks::ask::{self, Asked};
+    use crate::ipc::Msg;
+    const STALE: Duration = Duration::from_secs(30);
+    const RETRY: Duration = Duration::from_secs(5);
+    static ASKED: std::sync::OnceLock<Option<Arc<Asked<(), i64>>>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let fetch = |()| {
+                let name = crate::pipe::current_pipe_name().ok()?;
+                match crate::pipe::request(&name, &Msg::TierGet { id: 1 }).ok()? {
+                    Msg::TierValue { tier, .. } => Some(tier),
+                    _ => None,
+                }
+            };
+            ask::spawn("phoecord-tier", STALE, RETRY, fetch).ok()
+        })
+        .as_ref()?
+        .get((), std::time::Instant::now())
+}
+
 /// What the hook reads: whether `colorEffects` is on and the account's tier.
 pub struct Settings {
     pub effects: bool,

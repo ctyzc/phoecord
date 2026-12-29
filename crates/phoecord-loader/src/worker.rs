@@ -4770,6 +4770,23 @@ pub fn chat_bar_surface(
     }
 }
 
+/// The account's real tier, for CharacterCounter's limit: what the built-in plugin in this
+/// process saw of the account on screen.
+#[cfg(not(target_os = "macos"))]
+fn counter_tier() -> Box<dyn Fn() -> Option<i64> + Send + Sync> {
+    let own = phoecord_plugins::character_counter::shared_tiers();
+    Box::new(move || {
+        let account = crate::hooks::shown_account::among(&own.accounts())?;
+        phoecord_plugins::character_counter::real_tier(&own, account)
+    })
+}
+
+/// As above, where the plugin runs in the proxy, which is asked.
+#[cfg(target_os = "macos")]
+fn counter_tier() -> Box<dyn Fn() -> Option<i64> + Send + Sync> {
+    Box::new(crate::hooks::character_counter::proxy_tier)
+}
+
 /// CharacterCounter on the composer (P.29): registered only when `[plugins.character_counter]`
 /// is enabled at start (off by default), `PHOECORD_DRAFT_READER` is not `off`, and the functions
 /// it draws with are found. The draft is read from memory only (`input_handler::DraftReader`):
@@ -4863,13 +4880,9 @@ pub fn character_counter_surface(
     };
     let out: crate::hooks::guard::LogFn =
         std::sync::Arc::new(|line: &str| Logger::from_env().log(line));
-    let own = phoecord_plugins::character_counter::shared_tiers();
     let settings = character_counter::Settings {
         effects,
-        tier: Box::new(move || {
-            let account = crate::hooks::shown_account::among(&own.accounts())?;
-            phoecord_plugins::character_counter::real_tier(&own, account)
-        }),
+        tier: counter_tier(),
         enabled: Box::new(|| {
             crate::start::engine()
                 .map(|e| e.cfg().is_enabled(ID))
