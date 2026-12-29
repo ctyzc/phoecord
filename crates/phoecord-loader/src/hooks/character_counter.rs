@@ -437,10 +437,21 @@ pub fn proxy_tier() -> Option<i64> {
     static ASKED: std::sync::OnceLock<Option<Arc<Asked<(), i64>>>> = std::sync::OnceLock::new();
     ASKED
         .get_or_init(|| {
-            let fetch = |()| {
+            // -1 until an answer: a line in the log for the first and for each change.
+            let said = std::sync::atomic::AtomicI64::new(-1);
+            let fetch = move |()| {
                 let name = crate::pipe::current_pipe_name().ok()?;
                 match crate::pipe::request(&name, &Msg::TierGet { id: 1 }).ok()? {
-                    Msg::TierValue { tier, .. } => Some(tier),
+                    Msg::TierValue { tier, .. } => {
+                        if let Some(tier) = tier
+                            && said.swap(tier, Ordering::AcqRel) != tier
+                        {
+                            crate::log::Logger::from_env().log(&format!(
+                                "character counter: the account's tier is {tier} (from the proxy)"
+                            ));
+                        }
+                        Some(tier)
+                    }
                     _ => None,
                 }
             };
