@@ -272,9 +272,15 @@ impl Voice {
     /// The badge after `user`'s name, if they are in voice (VoiceIndicator: the member list and
     /// the DM list on Discord 2.0.x).
     pub fn badge_of(&self, user: u64) -> Option<Badge> {
+        self.quiet_of_in_voice(user).map(Badge::of)
+    }
+
+    /// How `user` is silenced (`Some(None)`: not at all), if they are in voice: what
+    /// [`Badge::of`] takes, for a surface in another process.
+    pub fn quiet_of_in_voice(&self, user: u64) -> Option<Option<Quiet>> {
         let state = self.0.lock();
         state.voice.channel_of(user)?;
-        Some(Badge::of(state.voice.quiet_of(user)))
+        Some(state.voice.quiet_of(user))
     }
 
     /// The icon of the other user of the one-to-one DM `channel`, if they are in voice.
