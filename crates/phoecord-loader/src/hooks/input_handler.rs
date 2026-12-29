@@ -887,6 +887,24 @@ impl DraftReader {
                 match rich_text(mem, state) {
                     Ok(text) => Draft::Text(text),
                     Err(why) => {
+                        // Once, with the words around the offsets Windows has (+0x38 pointer, +0x40
+                        // length), so a build whose state lays the text out otherwise can be read.
+                        let mut words = [0u8; 0x60];
+                        let around = if mem.read(state, &mut words) {
+                            (0..words.len() / 8)
+                                .map(|i| format!("{:#x}", word_at(&words, i * 8)))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        } else {
+                            "unreadable".to_owned()
+                        };
+                        self.once(
+                            log,
+                            format!(
+                                "the editor's text is unreadable at +{RICH_TEXT:#x}/+{RICH_LEN:#x} \
+                                 ({why:?}); state {state:#x} holds {around}"
+                            ),
+                        );
                         self.some(
                             log,
                             "bad text",
@@ -1369,6 +1387,31 @@ mod tests {
         let mut other = w.reader(Mode::Composer).with_rich_id(OTHER_ID);
         other.prepare(&w.mem, view, app, &log);
         assert_eq!(other.fetch(&w.mem, app, window, &log), Draft::Nothing);
+    }
+
+    #[test]
+    fn a_state_whose_text_is_unreadable_is_logged_once_with_its_words() {
+        let mut w = World::new();
+        let (log, lines) = log();
+        let (app, window, view) = (w.app(), w.window(), w.view());
+        let mut r = w.reader(Mode::Composer);
+        r.prepare(&w.mem, view, app, &log);
+        assert_eq!(
+            r.fetch(&w.mem, app, window, &log),
+            Draft::Text("hello".into())
+        );
+        put(&mut w.editor[..], RICH_TEXT, 0x10);
+        put(&mut w.editor[..], RICH_LEN, 3);
+        for _ in 0..3 {
+            assert_eq!(r.fetch(&w.mem, app, window, &log), Draft::Keep);
+        }
+        let lines = lines.lock().unwrap();
+        let once = lines
+            .iter()
+            .filter(|l| l.contains("text is unreadable at +0x38/+0x40"))
+            .collect::<Vec<_>>();
+        assert_eq!(once.len(), 1, "{lines:?}");
+        assert!(once[0].contains("BadPointer(16)") && once[0].contains("0x10 0x3"));
     }
 
     #[test]
