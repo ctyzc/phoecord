@@ -844,6 +844,13 @@ pub fn prepare_macos_views(
     let row = mac_message_rows(&mut hooks, scan, base, log);
     member_count_surface(&mut hooks, scan, base, log);
     chat_bar_surface(&mut hooks, scan, base, log);
+    // The button row's render on arm64 is `(&mut self, row, &mut Window, &mut Context)`, with
+    // the return slot in `x8`: its window and context are one later than a view's.
+    #[cfg(target_arch = "aarch64")]
+    view_wrap::set_args(crate::found::View::ComposerButtons, 3, 4);
+    // After the chat bar, as everywhere: the count takes the lead in the chat bar's row. Where
+    // the composer view's own render is not located the button row's drives it.
+    character_counter_surface(&mut hooks, scan, base, log);
     // The roles section's builder on arm64 reads eight register arguments and six stack words
     // (the window the last, the app before it), so it goes through the wide stubs.
     view_wrap::set_args(crate::found::View::ProfileRoles, 14, 13);
@@ -4889,9 +4896,9 @@ pub fn character_counter_surface(
                 .unwrap_or(true)
         }),
     };
-    // SAFETY: the functions are the client's own, and the hook goes on `ComposerView`'s render
-    // only.
-    let hook = unsafe {
+    // SAFETY: the functions are the client's own, and the hook goes on `ComposerView`'s render,
+    // or runs for it in the button row's below.
+    let hook = std::sync::Arc::new(unsafe {
         character_counter::CharacterCounterHook::new(
             crate::hooks::ProcessMemory,
             builders,
@@ -4901,11 +4908,22 @@ pub fn character_counter_surface(
             settings,
             out.clone(),
         )
-    };
+    });
     // The count is drawn in the client's button row, left of the buttons, where that row is hooked.
     // SAFETY: the builders and frames are the client's own; the hook goes on that row's render.
     let row = unsafe {
         character_counter::CounterRow::new(crate::hooks::ProcessMemory, builders, out.clone())
+    };
+    // Where `ComposerView`'s render is not located (arm64), the button row's render, which has
+    // the composer view as its state, works the count out as well.
+    let composer = scan.view_render(crate::found::View::Composer).is_ok();
+    let row = if composer {
+        row
+    } else {
+        log.log(
+            "character counter: the composer's render is not located, the button row drives the count",
+        );
+        row.driving(hook.clone())
     };
     hooks.add(crate::found::View::ComposerButtons, row);
     // In the chat bar's row the count goes first, so the two do not lie over each other.
@@ -4915,7 +4933,9 @@ pub fn character_counter_surface(
         "character counter: on, the draft is read from memory only ({mode:?})"
     ));
     character_counter::spawn_fetch(hook.fetcher(), crate::hooks::ProcessMemory, out);
-    hooks.add(crate::found::View::Composer, hook);
+    if composer {
+        hooks.add(crate::found::View::Composer, hook);
+    }
 }
 
 /// PreviewMessage's draft (P.41): registered only when `[plugins.preview_message]` is on at start
