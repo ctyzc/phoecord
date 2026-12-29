@@ -489,6 +489,29 @@ fn the_member_nodes_have_their_icon_leaf_on_the_given_builds() {
     }
 }
 
+/// The member list's marks on macOS arm64: the name builder, its adds, the node functions with the
+/// icon leaf, and the server list's entry function that says which server is open.
+#[test]
+fn the_member_nodes_and_the_open_server_are_found_on_the_given_macos_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_MACHO") else {
+        eprintln!("PHOECORD_PHOENIX_MACHO is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.desktop_isa(), Some(Isa::Aarch64), "{name}");
+        let ix = Index::new(parsed.image(), Isa::Aarch64);
+        let nodes = phoecord_sigs::table::views::member_nodes(&ix, &|at| at)
+            .unwrap_or_else(|why| panic!("{name}: {why}"));
+        assert_eq!(nodes.stack_args, 0, "{name}");
+        assert!(!nodes.sites.is_empty() && !nodes.adds.is_empty(), "{name}");
+        assert!(nodes.svg.is_some(), "{name}: no node SVG leaf");
+        phoecord_sigs::locate::rail::open_server(&ix).unwrap_or_else(|why| panic!("{name}: {why}"));
+    }
+}
+
 /// IrcColors and the header marks on Discord 2.0.x: wherever a build's message headers are UI
 /// nodes, each name call is a `call rel32` (what the hook points elsewhere), and the text
 /// functions and a name colour producer are found with them.
