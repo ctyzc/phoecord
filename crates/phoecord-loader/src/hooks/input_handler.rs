@@ -222,7 +222,8 @@ pub fn entities_of(
 }
 
 /// The 16-byte type id an `Any` vtable's `type_id` returns, and where it is loaded from, read
-/// from the function's bytes (it must be one of the [`TYPE_ID_FNS`] shapes, all of it in the image).
+/// from the function's bytes (it must be one of the [`TYPE_ID_FNS`] shapes, or the arm64 one of
+/// `arm64_type_id`, all of it in the image).
 pub fn type_id_of(
     mem: &dyn Memory,
     image: &Range<usize>,
@@ -234,6 +235,10 @@ pub fn type_id_of(
     let f = mem
         .word(vtable + ANY_TYPE_ID)
         .filter(|f| image.contains(f))?;
+    #[cfg(any(target_arch = "aarch64", test))]
+    if let Some(found) = arm64_type_id(mem, image, f) {
+        return Some(found);
+    }
     let mut code = [0u8; TYPE_ID_FNS[0].len()];
     if !mem.read(f, &mut code) {
         return None;
@@ -248,6 +253,40 @@ pub fn type_id_of(
     }
     let disp = i32::from_le_bytes(code[TYPE_ID_DISP..TYPE_ID_DISP + 4].try_into().unwrap());
     let at = (f + TYPE_ID_RIP).checked_add_signed(disp as isize)?;
+    if !image.contains(&at) {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    mem.read(at, &mut id).then_some((at, id))
+}
+
+/// macOS arm64's `type_id`: `adrp xN, page; add xN, xN, #off; ldr q0, [xN]; str q0, [x8]; ret`
+/// (2.0.101321 at image+0x63065ac, 2.0.101652 at image+0x95a8ed0, 2.0.102170 at image+0xa1f74e8,
+/// Canary 2.0.102242 at image+0xafc17e8: the 16 bytes come back through the return slot in x8). The id is not followed by the type's name there.
+#[cfg(any(target_arch = "aarch64", test))]
+fn arm64_type_id(mem: &dyn Memory, image: &Range<usize>, f: usize) -> Option<(usize, [u8; 16])> {
+    const STR_Q0_X8: u32 = 0x3d80_0100;
+    const RET: u32 = 0xd65f_03c0;
+    let mut code = [0u8; 20];
+    if !mem.read(f, &mut code) {
+        return None;
+    }
+    let word = |n: usize| u32::from_le_bytes(code[n * 4..n * 4 + 4].try_into().unwrap());
+    let (adrp, add, load) = (word(0), word(1), word(2));
+    let reg = adrp & 0x1f;
+    if adrp & 0x9f00_0000 != 0x9000_0000
+        || add & 0xffc0_03ff != 0x9100_0000 | reg << 5 | reg
+        || load != 0x3dc0_0000 | reg << 5
+        || word(3) != STR_Q0_X8
+        || word(4) != RET
+    {
+        return None;
+    }
+    // `immhi:immlo` pages from this page, sign-extended from 21 bits.
+    let pages = ((adrp >> 5 & 0x7_ffff) << 2 | adrp >> 29 & 3) as i64;
+    let pages = (pages << 43) >> 43;
+    let page = ((f & !0xfff) as i64).checked_add(pages << 12)? as usize;
+    let at = page.checked_add((add >> 10 & 0xfff) as usize)?;
     if !image.contains(&at) {
         return None;
     }
@@ -562,6 +601,9 @@ pub struct DraftReader {
     image: Range<usize>,
     /// `RichTextState`'s type id, once a vtable's `type_id` loaded it with the name after it.
     rich: Option<[u8; 16]>,
+    /// Whether `rich` was given (the locator found it) rather than read from a `type_id`: a
+    /// vtable whose `type_id` does not decode then goes by the entity reference's id alone.
+    seeded: bool,
     /// Vtables already judged: whether they are `RichTextState`'s.
     vtables: HashMap<usize, bool>,
     editor: Option<Editor>,
@@ -598,6 +640,7 @@ impl DraftReader {
             mode,
             image,
             rich: None,
+            seeded: false,
             vtables: HashMap::new(),
             editor: None,
             pending: None,
@@ -612,6 +655,15 @@ impl DraftReader {
             logged: HashSet::new(),
             lines: HashMap::new(),
         }
+    }
+
+    /// The reader with `RichTextState`'s type id known, as the locator found it on arm64, where
+    /// the id is not followed by the type's name: the name check is not needed.
+    #[must_use]
+    pub fn with_rich_id(mut self, id: [u8; 16]) -> Self {
+        self.rich = Some(id);
+        self.seeded = true;
+        self
     }
 
     /// For the log: the editor and where its handler was found.
@@ -653,6 +705,9 @@ impl DraftReader {
                 self.rich = Some(id);
                 true
             }
+            // A `type_id` of a shape not decoded, with the id known (macOS): the entity reference
+            // the caller compares with the id says what the state is.
+            None => self.seeded,
             _ => false,
         };
         if self.vtables.len() < 4096 {
@@ -1018,6 +1073,27 @@ mod tests {
         put_bytes(image, f, &code);
     }
 
+    /// The arm64 `type_id` at `f` loading the 16 bytes at `x` (offsets in the image):
+    /// `adrp x9, page; add x9, x9, #off; ldr q0, [x9]; str q0, [x8]; ret`.
+    fn arm64_type_id_fn(image: &mut [u64], f: usize, x: usize) {
+        let base = image.as_ptr() as usize;
+        let (f, x) = (base + f, base + x);
+        let pages = ((x >> 12) as i64 - (f >> 12) as i64) as u32;
+        let adrp = 0x9000_0009 | (pages & 3) << 29 | (pages >> 2 & 0x7_ffff) << 5;
+        let words = [
+            adrp,
+            0x9100_0129 | ((x & 0xfff) as u32) << 10,
+            0x3dc0_0120,
+            0x3d80_0100,
+            0xd65f_03c0,
+        ];
+        let code = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>();
+        put_bytes(image, f - base, &code);
+    }
+
     /// A client: an image with two `Any` vtables (a RichTextState and another type) and a
     /// handler vtable; an app whose entity map has the composer's editor (index 1), a context
     /// menu's editor (index 2) and the chat input view that holds the composer's editor
@@ -1241,6 +1317,58 @@ mod tests {
         assert_eq!(type_id_of(&w.mem, &img, w.view()), None);
         put_bytes(&mut w.image[..], 0x400, &[0x55]);
         assert_eq!(type_id_of(&w.mem, &img, img.start + 0x100), None);
+    }
+
+    #[test]
+    fn the_arm64_type_id_function_is_read_without_the_name_after_the_id() {
+        let mut w = World::new();
+        let img = w.image();
+        // The id kept apart from any name: a page away from the function, at an odd offset.
+        arm64_type_id_fn(&mut w.image[..], 0x400, 0x6c8);
+        put_bytes(&mut w.image[..], 0x6c8, &RICH_ID);
+        put_bytes(&mut w.image[..], 0x6d8, &[0; 40]);
+        let (at, id) = type_id_of(&w.mem, &img, img.start + 0x100).unwrap();
+        assert_eq!((at - img.start, id), (0x6c8, RICH_ID));
+        assert!(!names_rich_text_state(&w.mem, at));
+        // A function that returns something else, or loads from outside the image.
+        put_bytes(&mut w.image[..], 0x40c, &0xd503_201f_u32.to_le_bytes());
+        assert_eq!(type_id_of(&w.mem, &img, img.start + 0x100), None);
+        arm64_type_id_fn(&mut w.image[..], 0x400, 0x6c8);
+        put_bytes(&mut w.image[..], 0x404, &0x9100_0129_u32.to_le_bytes());
+        put_bytes(&mut w.image[..], 0x400, &0xb000_0009_u32.to_le_bytes());
+        assert_eq!(type_id_of(&w.mem, &img, img.start + 0x100), None);
+    }
+
+    #[test]
+    fn a_reader_given_the_id_needs_no_name_and_takes_an_undecoded_type_id_function() {
+        let mut w = World::new();
+        let (log, _) = log();
+        let (app, window, view) = (w.app(), w.window(), w.view());
+        // The name is gone from the image and the function is a shape that is not read.
+        put_bytes(&mut w.image[..], 0x610, &[0; 60]);
+        let mut named = w.reader(Mode::Composer);
+        named.prepare(&w.mem, view, app, &log);
+        assert_eq!(named.fetch(&w.mem, app, window, &log), Draft::Nothing);
+        let mut r = w.reader(Mode::Composer).with_rich_id(RICH_ID);
+        assert_eq!(r.fetch(&w.mem, app, window, &log), Draft::Nothing);
+        r.prepare(&w.mem, view, app, &log);
+        assert_eq!(
+            r.fetch(&w.mem, app, window, &log),
+            Draft::Text("hello".into())
+        );
+        put_bytes(&mut w.image[..], 0x400, &[0x55, 0, 0, 0]);
+        let mut r = w.reader(Mode::Composer).with_rich_id(RICH_ID);
+        r.prepare(&w.mem, view, app, &log);
+        assert_eq!(r.fetch(&w.mem, app, window, &log), Draft::Nothing);
+        r.prepare(&w.mem, view, app, &log);
+        assert_eq!(
+            r.fetch(&w.mem, app, window, &log),
+            Draft::Text("hello".into())
+        );
+        // An editor of another type, by its reference, is still refused.
+        let mut other = w.reader(Mode::Composer).with_rich_id(OTHER_ID);
+        other.prepare(&w.mem, view, app, &log);
+        assert_eq!(other.fetch(&w.mem, app, window, &log), Draft::Nothing);
     }
 
     #[test]
