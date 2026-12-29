@@ -46,6 +46,8 @@
 //! | `names.value` | proxy → loader | `id`, `facts` (`phoecord_plugins::names::Fact`: accounts, servers with roles and owner, members, users), `more` (another `names.value` with this `id` follows) |
 //! | `members.get` | loader → proxy | `id`, `guild` |
 //! | `members.value` | proxy → loader | `id`, `guild`, `members?`, `online?` (MemberCount's counts of a server) |
+//! | `member.get` | loader → proxy | `id`, `guild` (0 while no server is known), `user` |
+//! | `member.value` | proxy → loader | `id`, `row` (what the plugins know of one member list row, macOS) |
 //! | `plugins.list` | proxy → loader | `id`, `plugins` ([`PluginInfo`]), `more` (another `plugins.list` with this `id` follows) |
 //! | `pictures.sub` | loader → proxy | `banner`, `decoration` (that detour of the picture URL hook is in); the proxy keeps this connection and pushes `pictures.push` lines on it until it closes |
 //! | `pictures.push` | proxy → loader | `reset?`, `banners` (pairs of user id and URL, put), `remove` (user ids that no longer have one); see [`pictures_lines`] |
@@ -297,6 +299,14 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         online: Option<u64>,
     },
+    /// Ask what the plugins know of `user`'s member list row on server `guild` (0 while the open
+    /// server is not known), where the loader draws the marks and the plugins run in the proxy
+    /// (macOS).
+    #[serde(rename = "member.get")]
+    MemberGet { id: u64, guild: u64, user: u64 },
+    /// The proxy's answer to `member.get`.
+    #[serde(rename = "member.value")]
+    MemberValue { id: u64, row: WireRow },
     /// Ask how long you have been in the voice call (CallTimer), where the loader cannot read
     /// the gateway itself and the plugin runs in the proxy (macOS).
     #[serde(rename = "call.get")]
@@ -566,6 +576,28 @@ pub enum WireReplay {
     Recording,
     /// The call ended, its last seconds can still be saved.
     Left,
+}
+
+/// What the plugins know of one member list row (`member.value`): the loader draws what the
+/// plugins that are on at its start ask for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WireRow {
+    /// Whether the server's owner is known; without it there is no crown and no staff tag.
+    pub owner_known: bool,
+    /// The user owns the server (ForceOwnerCrown).
+    pub crown: bool,
+    /// The user is timed out there (ShowHiddenThings).
+    pub timed_out: bool,
+    /// PlatformIndicators: `client_status` platforms with their status, both Discord's words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<(String, String)>,
+    /// UserVoiceShow, when the user is in voice: `on`, `muted` or `deafened`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// StaffTags' tag: its text and colour (`0xRRGGBB`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<(String, u32)>,
 }
 
 /// `phoecord_plugins::spotify_controls::Links` on the wire.
@@ -1932,6 +1964,30 @@ mod tests {
         let wire = super::encode_line(&reply).unwrap();
         assert!(!String::from_utf8_lossy(&wire).contains("online"));
         assert_eq!(super::decode_line(&wire).unwrap(), reply);
+    }
+
+    #[test]
+    fn a_member_rows_facts_cross_the_pipe() {
+        use super::{Msg, WireRow, decode_line, encode_line};
+        let ask = Msg::MemberGet {
+            id: 1,
+            guild: 42,
+            user: 7,
+        };
+        assert_eq!(decode_line(&encode_line(&ask).unwrap()).unwrap(), ask);
+        let row = WireRow {
+            owner_known: true,
+            crown: true,
+            platforms: vec![("mobile".into(), "idle".into())],
+            voice: Some("muted".into()),
+            tag: Some(("[Admin]".into(), 0x00FF00)),
+            ..WireRow::default()
+        };
+        for row in [row, WireRow::default()] {
+            let reply = Msg::MemberValue { id: 1, row };
+            let wire = encode_line(&reply).unwrap();
+            assert_eq!(decode_line(&wire).unwrap(), reply);
+        }
     }
 
     #[test]
