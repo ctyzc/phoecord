@@ -173,7 +173,7 @@ pub fn inline_text(text: &str) -> [u8; 24] {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use install::{Decorate, Explain, NodeFns, SvgFns, prepare};
+pub use install::{Decorate, Explain, prepare};
 
 /// What the plugins know about one member row, for the log of the first rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,22 +252,27 @@ pub fn explain_row(user: u64, facts: RowFacts) -> String {
     why.join(", ")
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod install {
-    use super::{ICON_SIZE, LEAF, Piece, inline_text};
-    use crate::hook::HookError;
-    use crate::hooks::guard::{Breaker, LogFn};
-    use std::cell::Cell;
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub use draw::{NodeFns, SvgFns};
 
-    /// `builder(user_id, ..) -> node`: four registers and up to four stack words are passed on;
-    /// the spare ones are the caller's own stack, which the builder never reads.
-    type BuilderFn =
-        unsafe extern "C" fn(u64, usize, usize, usize, usize, usize, usize, usize) -> *mut c_void;
-    /// `add(row, &parts) -> row`.
-    type AddFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use draw::Drawer;
+
+/// The marks drawn as the client's own nodes: what both builds' hooks append with.
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod draw {
+    use super::{ICON_SIZE, LEAF, Piece, inline_text};
+    use std::ffi::c_void;
+
     type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type NodeNewFn = unsafe extern "C" fn() -> *mut c_void;
     type TextColorFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
@@ -282,12 +287,6 @@ mod install {
     /// Room for the client to build a node SVG leaf in.
     #[repr(C, align(16))]
     struct Leaf([u8; LEAF]);
-
-    /// What to draw after a member's name, from the user id.
-    pub type Decorate = Box<dyn Fn(u64) -> Vec<Piece> + Send + Sync>;
-    /// Why a member's row gets what it gets (the server, its owner, a timeout), for the log of the
-    /// first rows.
-    pub type Explain = Box<dyn Fn(u64) -> String + Send + Sync>;
 
     /// The client's node functions, as absolute addresses.
     #[derive(Clone, Copy, Debug)]
@@ -319,26 +318,197 @@ mod install {
         }
     }
 
-    struct State {
-        builder: BuilderFn,
-        adds: [Option<AddFn>; ADDS],
+    #[derive(Clone, Copy)]
+    struct Svg {
+        new: SvgNewFn,
+        push: PushSvgFn,
+        color: usize,
+    }
+
+    /// The client's node functions, ready to call.
+    #[derive(Clone, Copy)]
+    pub struct Drawer {
         child_node: ChildNodeFn,
         node_new: NodeNewFn,
         text_color: TextColorFn,
         push_text: PushTextFn,
         style_mut: Option<StyleMutFn>,
         svg: Option<Svg>,
+    }
+
+    impl Drawer {
+        /// # Safety
+        /// `fns` must be the client's node functions with the signatures above; `svg.new` takes
+        /// its return slot as the first argument (on arm64 through a thunk).
+        pub unsafe fn new(fns: NodeFns) -> Drawer {
+            // SAFETY: the caller's contract for each address and signature.
+            unsafe {
+                Drawer {
+                    child_node: std::mem::transmute::<usize, ChildNodeFn>(fns.child_node),
+                    node_new: std::mem::transmute::<usize, NodeNewFn>(fns.node_new),
+                    text_color: std::mem::transmute::<usize, TextColorFn>(fns.text_color),
+                    push_text: std::mem::transmute::<usize, PushTextFn>(fns.push_text),
+                    style_mut: fns
+                        .style
+                        .map(|at| std::mem::transmute::<usize, StyleMutFn>(at)),
+                    svg: fns.svg.filter(|svg| svg.fits()).map(|svg| Svg {
+                        new: std::mem::transmute::<usize, SvgNewFn>(svg.new),
+                        push: std::mem::transmute::<usize, PushSvgFn>(svg.push),
+                        color: svg.color,
+                    }),
+                }
+            }
+        }
+
+        /// Appends `pieces` to `row` as the client's nodes; returns the row's handle.
+        ///
+        /// # Safety
+        /// `row` must be a live node handle and the call be on the render thread while the client
+        /// builds its nodes.
+        pub unsafe fn append(&self, mut row: *mut c_void, pieces: Vec<Piece>) -> *mut c_void {
+            for piece in pieces {
+                if let (Some(svg), Some(path)) = (self.svg, piece.icon) {
+                    // SAFETY: the caller's contract.
+                    let next = unsafe { push_icon(svg, row, path, piece.color) };
+                    if next.is_null() {
+                        break;
+                    }
+                    row = next;
+                    continue;
+                }
+                let boxed = self.style_mut.filter(|_| piece.gives_way);
+                // The box has a gap of its own.
+                let text = inline_text(if boxed.is_some() {
+                    piece.text.trim_start()
+                } else {
+                    &piece.text
+                });
+                // SAFETY: on the render thread inside the row renderer, where the client makes its own
+                // nodes; each call takes a live handle and returns one, and `push_text` moves 24 bytes
+                // of an inline text that owns nothing.
+                unsafe {
+                    let mut node = (self.node_new)();
+                    if node.is_null() {
+                        break;
+                    }
+                    if let Some(rgba) = piece.color {
+                        node = (self.text_color)(node, rgba);
+                        if node.is_null() {
+                            break;
+                        }
+                    }
+                    node = (self.push_text)(node, &raw const text);
+                    if node.is_null() {
+                        break;
+                    }
+                    if let Some(style_mut) = boxed {
+                        node = self.give_way(style_mut, node);
+                        if node.is_null() {
+                            break;
+                        }
+                    }
+                    let next = (self.child_node)(row, node);
+                    if next.is_null() {
+                        break;
+                    }
+                    row = next;
+                }
+            }
+            row
+        }
+
+        /// `node` in a box that gives way ([`super::giving_way`]); null when the client makes no node.
+        ///
+        /// # Safety
+        /// `style_mut` must be the client's, `node` a live node handle, and the call be on the render
+        /// thread while the client builds its nodes.
+        unsafe fn give_way(&self, style_mut: StyleMutFn, mut node: *mut c_void) -> *mut c_void {
+            // SAFETY: the caller's contract: each node's own `StyleRefinement`, of the layout the
+            // element locators check, which [`crate::hooks::style::write`] fills only where unset.
+            let write = |node: &mut *mut c_void, wanted: &crate::hooks::style::Style| unsafe {
+                let style = style_mut(node);
+                let written = !style.is_null() && crate::hooks::style::write(style, wanted);
+                written.then_some(style)
+            };
+            // SAFETY: as where the client makes its own nodes; each call takes a live handle and
+            // returns one.
+            unsafe {
+                if let Some(style) = write(&mut node, &super::whole()) {
+                    crate::hooks::style::set_nowrap(style);
+                }
+                let (mut around, mut strut) = ((self.node_new)(), (self.node_new)());
+                if around.is_null() || strut.is_null() {
+                    return std::ptr::null_mut();
+                }
+                write(&mut around, &super::giving_way());
+                write(&mut strut, &super::strut());
+                around = (self.child_node)(around, strut);
+                if around.is_null() {
+                    return around;
+                }
+                (self.child_node)(around, node)
+            }
+        }
+    }
+
+    /// Adds the bundled icon at `path`, in `rgba` (`0xRRGGBBAA`), to `row` as a node SVG leaf;
+    /// returns the row's handle.
+    ///
+    /// # Safety
+    /// `svg` must hold the client's leaf functions, `row` be a live node handle, and the call be
+    /// on the render thread while the client builds its nodes.
+    unsafe fn push_icon(
+        svg: Svg,
+        row: *mut c_void,
+        path: &'static str,
+        rgba: Option<u32>,
+    ) -> *mut c_void {
+        let mut leaf = Leaf([0; LEAF]);
+        let out = leaf.0.as_mut_ptr();
+        // SAFETY: the caller's contract; the leaf is at least the client's size and holds the
+        // colour at `color` (checked in `Drawer::new`), and `push` moves it out, so it is not dropped
+        // here.
+        unsafe {
+            (svg.new)(out, path.as_ptr(), path.len(), ICON_SIZE);
+            if let Some(rgba) = rgba {
+                out.add(svg.color).cast::<u32>().write_unaligned(1);
+                out.add(svg.color + 4).cast::<u32>().write_unaligned(rgba);
+            }
+            (svg.push)(row, out)
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod install {
+    use super::{Drawer, NodeFns, Piece};
+    use crate::hook::HookError;
+    use crate::hooks::guard::{Breaker, LogFn};
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// `builder(user_id, ..) -> node`: four registers and up to four stack words are passed on;
+    /// the spare ones are the caller's own stack, which the builder never reads.
+    type BuilderFn =
+        unsafe extern "C" fn(u64, usize, usize, usize, usize, usize, usize, usize) -> *mut c_void;
+    /// `add(row, &parts) -> row`.
+    type AddFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    /// What to draw after a member's name, from the user id.
+    pub type Decorate = Box<dyn Fn(u64) -> Vec<Piece> + Send + Sync>;
+    /// Why a member's row gets what it gets (the server, its owner, a timeout), for the log of the
+    /// first rows.
+    pub type Explain = Box<dyn Fn(u64) -> String + Send + Sync>;
+
+    struct State {
+        builder: BuilderFn,
+        adds: [Option<AddFn>; ADDS],
+        drawer: Drawer,
         decorate: Decorate,
         explain: Explain,
         log: LogFn,
         breaker: Breaker,
-    }
-
-    #[derive(Clone, Copy)]
-    struct Svg {
-        new: SvgNewFn,
-        push: PushSvgFn,
-        color: usize,
     }
 
     /// How many distinct members' rows are logged with [`Explain`].
@@ -411,18 +581,7 @@ mod install {
             State {
                 builder: std::mem::transmute::<usize, BuilderFn>(builder),
                 adds: originals,
-                child_node: std::mem::transmute::<usize, ChildNodeFn>(fns.child_node),
-                node_new: std::mem::transmute::<usize, NodeNewFn>(fns.node_new),
-                text_color: std::mem::transmute::<usize, TextColorFn>(fns.text_color),
-                push_text: std::mem::transmute::<usize, PushTextFn>(fns.push_text),
-                style_mut: fns
-                    .style
-                    .map(|at| std::mem::transmute::<usize, StyleMutFn>(at)),
-                svg: fns.svg.filter(|svg| svg.fits()).map(|svg| Svg {
-                    new: std::mem::transmute::<usize, SvgNewFn>(svg.new),
-                    push: std::mem::transmute::<usize, PushSvgFn>(svg.push),
-                    color: svg.color,
-                }),
+                drawer: Drawer::new(fns),
                 decorate,
                 explain,
                 log,
@@ -543,7 +702,7 @@ mod install {
     }
 
     /// Appends `user`'s pieces to `row` as text nodes; returns the row's handle.
-    fn append(state: &State, mut row: *mut c_void, user: u64) -> *mut c_void {
+    fn append(state: &State, row: *mut c_void, user: u64) -> *mut c_void {
         let pieces = (state.decorate)(user);
         say_row(state, user, &pieces);
         if pieces.is_empty() {
@@ -555,115 +714,8 @@ mod install {
                 pieces.len()
             )
         });
-        for piece in pieces {
-            if let (Some(svg), Some(path)) = (state.svg, piece.icon) {
-                // SAFETY: as below, on the render thread inside the row renderer.
-                let next = unsafe { push_icon(svg, row, path, piece.color) };
-                if next.is_null() {
-                    break;
-                }
-                row = next;
-                continue;
-            }
-            let boxed = state.style_mut.filter(|_| piece.gives_way);
-            // The box has a gap of its own.
-            let text = inline_text(if boxed.is_some() {
-                piece.text.trim_start()
-            } else {
-                &piece.text
-            });
-            // SAFETY: on the render thread inside the row renderer, where the client makes its own
-            // nodes; each call takes a live handle and returns one, and `push_text` moves 24 bytes
-            // of an inline text that owns nothing.
-            unsafe {
-                let mut node = (state.node_new)();
-                if node.is_null() {
-                    break;
-                }
-                if let Some(rgba) = piece.color {
-                    node = (state.text_color)(node, rgba);
-                    if node.is_null() {
-                        break;
-                    }
-                }
-                node = (state.push_text)(node, &raw const text);
-                if node.is_null() {
-                    break;
-                }
-                if let Some(style_mut) = boxed {
-                    node = give_way(state, style_mut, node);
-                    if node.is_null() {
-                        break;
-                    }
-                }
-                let next = (state.child_node)(row, node);
-                if next.is_null() {
-                    break;
-                }
-                row = next;
-            }
-        }
-        row
-    }
-
-    /// `node` in a box that gives way ([`super::giving_way`]); null when the client makes no node.
-    ///
-    /// # Safety
-    /// `style_mut` must be the client's, `node` a live node handle, and the call be on the render
-    /// thread while the client builds its nodes.
-    unsafe fn give_way(state: &State, style_mut: StyleMutFn, mut node: *mut c_void) -> *mut c_void {
-        // SAFETY: the caller's contract: each node's own `StyleRefinement`, of the layout the
-        // element locators check, which [`crate::hooks::style::write`] fills only where unset.
-        let write = |node: &mut *mut c_void, wanted: &crate::hooks::style::Style| unsafe {
-            let style = style_mut(node);
-            let written = !style.is_null() && crate::hooks::style::write(style, wanted);
-            written.then_some(style)
-        };
-        // SAFETY: as where the client makes its own nodes; each call takes a live handle and
-        // returns one.
-        unsafe {
-            if let Some(style) = write(&mut node, &super::whole()) {
-                crate::hooks::style::set_nowrap(style);
-            }
-            let (mut around, mut strut) = ((state.node_new)(), (state.node_new)());
-            if around.is_null() || strut.is_null() {
-                return std::ptr::null_mut();
-            }
-            write(&mut around, &super::giving_way());
-            write(&mut strut, &super::strut());
-            around = (state.child_node)(around, strut);
-            if around.is_null() {
-                return around;
-            }
-            (state.child_node)(around, node)
-        }
-    }
-
-    /// Adds the bundled icon at `path`, in `rgba` (`0xRRGGBBAA`), to `row` as a node SVG leaf;
-    /// returns the row's handle.
-    ///
-    /// # Safety
-    /// `svg` must hold the client's leaf functions, `row` be a live node handle, and the call be
-    /// on the render thread while the client builds its nodes.
-    unsafe fn push_icon(
-        svg: Svg,
-        row: *mut c_void,
-        path: &'static str,
-        rgba: Option<u32>,
-    ) -> *mut c_void {
-        let mut leaf = Leaf([0; LEAF]);
-        let out = leaf.0.as_mut_ptr();
-        // SAFETY: the caller's contract; the leaf is at least the client's size and holds the
-        // colour at `color` (checked in `prepare`), and `push` moves it out, so it is not dropped
-        // here.
-        unsafe {
-            (svg.new)(out, path.as_ptr(), path.len(), ICON_SIZE);
-            if let Some(rgba) = rgba {
-                out.add(svg.color).cast::<u32>().write_unaligned(1);
-                out.add(svg.color + 4).cast::<u32>().write_unaligned(rgba);
-            }
-            (svg.push)(row, out)
-        }
+        // SAFETY: on the render thread inside the row renderer, `row` being its live row.
+        unsafe { state.drawer.append(row, pieces) }
     }
 }
 
