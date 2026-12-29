@@ -186,6 +186,9 @@ pub struct CounterRow<M> {
     builders: Builders,
     log: LogFn,
     drawn: AtomicBool,
+    /// Where `ComposerView`'s render is not located (macOS arm64), the hook that works the count
+    /// out in this row's render instead.
+    host: Option<Arc<CharacterCounterHook<M>>>,
 }
 
 impl<M: Memory + Send + Sync + 'static> CounterRow<M> {
@@ -198,13 +201,26 @@ impl<M: Memory + Send + Sync + 'static> CounterRow<M> {
             builders,
             log,
             drawn: AtomicBool::new(false),
+            host: None,
         }
+    }
+
+    /// The row also works the count out ([`CharacterCounterHook::update_in_row`]): for a client
+    /// whose composer view render is not located, its hook never runs on its own. The button
+    /// row's state is then taken for the composer view.
+    #[must_use]
+    pub fn driving(mut self, hook: Arc<CharacterCounterHook<M>>) -> Self {
+        self.host = Some(hook);
+        self
     }
 }
 
 impl<M: Memory + Send + Sync + 'static> ViewHook for CounterRow<M> {
     fn after(&self, call: &RenderCall) {
         ROW_SEEN.store(now_ms().max(1), Ordering::Release);
+        if let Some(host) = &self.host {
+            host.update_in_row(call);
+        }
         // The chat bar's hook (which runs first) put the count at the head of its own row.
         if crate::hooks::chat_bar::LEAD_TAKEN.swap(false, Ordering::AcqRel) {
             return;
@@ -518,6 +534,114 @@ impl<M: Memory + Send + Sync + 'static> CharacterCounterHook<M> {
         }
     }
 
+    /// What the part of the render both hooks share works out: the entity to notify, the draft
+    /// read so far and the count of it. `None` when there is nothing to show (and then what the
+    /// button row shows is cleared). Called by [`ViewHook::after`] on `ComposerView`'s render, or,
+    /// where that render is not located (macOS arm64), by [`CounterRow`] on the button row's.
+    pub fn update(&self, call: &RenderCall) -> Option<(Counter, usize)> {
+        if self.off.load(Ordering::Acquire) || !(self.settings.enabled)() {
+            let _ = show(None);
+            return None;
+        }
+        self.ask_for_next_frame(call, REFRESH);
+        if let Some(entity) = crate::hooks::frames::entity_of(&self.memory, call.cx) {
+            COMPOSER_ENTITY.store(entity, Ordering::Release);
+            self.fetcher().set_composer(entity);
+        }
+        // The render's `&mut Context` starts with the `&mut App`.
+        let Some(app) = self.memory.word(call.cx) else {
+            self.turn_off("the render's context is not readable");
+            return None;
+        };
+        let renders = self.renders.fetch_add(1, Ordering::AcqRel) + 1;
+        if renders == 1 {
+            (self.log)("character counter: first composer render");
+            self.log_host(call, app);
+        }
+        if renders == 20 && !crate::hooks::frames::watching(now_ms()) {
+            (self.log)("character counter: the frame watch is not running, the draft is not read");
+        }
+        // Reads only: the composer view is valid during its render.
+        self.handler
+            .prepare(&self.memory, call.state, app, &self.log);
+        let Some(text) = self.handler.take_result() else {
+            // A few lines, not one a render: where it stands while nothing is read.
+            if matches!(renders, 2 | 5 | 20 | 100) {
+                (self.log)(&format!(
+                    "character counter: nothing to read yet ({}, renders {renders})",
+                    self.handler.describe()
+                ));
+            }
+            self.show_now(call, None);
+            return None;
+        };
+        if !text.is_empty() && self.reads.fetch_add(1, Ordering::AcqRel) == 0 {
+            (self.log)(&format!(
+                "character counter: first read, {} bytes ({})",
+                text.len(),
+                self.handler.describe()
+            ));
+        }
+        let Some(counter) = Counter::of(&text, (self.settings.tier)(), self.settings.effects)
+        else {
+            self.show_now(call, None);
+            return None;
+        };
+        // SplitLargeMessages: how many messages a text over the limit becomes.
+        let parts = if counter.count > counter.limit {
+            self.parts_of(&text, counter.limit)
+        } else {
+            1
+        };
+        Some((counter, parts))
+    }
+
+    /// Sets what the button row shows to `counter`.
+    fn show_in_row(&self, call: &RenderCall, counter: &Counter, parts: usize) {
+        self.show_now(
+            call,
+            Some((counter.count, counter.limit, parts, counter.tone)),
+        );
+        if !self.drawn.swap(true, Ordering::AcqRel) {
+            (self.log)("character counter: drawn (in the button row)");
+        }
+    }
+
+    /// In the button row's render, which stands for the composer's where that is not located:
+    /// works the count out and sets what the row shows.
+    pub fn update_in_row(&self, call: &RenderCall) {
+        if let Some((counter, parts)) = self.update(call) {
+            self.show_in_row(call, &counter, parts);
+        }
+    }
+
+    /// Once: what the render this hook runs in was given, to tell whether it is the composer's:
+    /// its entity, and whether the entity map holds that entity's state at `call.state`.
+    fn log_host(&self, call: &RenderCall, app: usize) {
+        let entity = crate::hooks::frames::entity_of(&self.memory, call.cx);
+        let slot = entity
+            .map(|id| crate::hooks::input_handler::entity_slot(&self.memory, app, id as usize));
+        let line = match (entity, slot) {
+            (Some(id), Some(crate::hooks::input_handler::Slot::Live { state, vtable })) => format!(
+                "entity {id:#x} lives at {state:#x} (vtable {vtable:#x}), {} the view {:#x}",
+                if state == call.state {
+                    "which is"
+                } else {
+                    "which is not"
+                },
+                call.state
+            ),
+            (Some(id), Some(other)) => {
+                format!("entity {id:#x} has no state in the map ({other:?})")
+            }
+            _ => "the context holds no entity".to_owned(),
+        };
+        (self.log)(&format!(
+            "character counter: rendered by view {:?}: state {:#x}, window {:#x}, cx {:#x}, app {app:#x}; {line}",
+            call.view, call.state, call.window, call.cx
+        ));
+    }
+
     fn ask_for_next_frame(&self, call: &RenderCall, every: Duration) {
         let Some(frames) = &self.frames else {
             return;
@@ -595,67 +719,12 @@ impl<M: Memory + Send + Sync + 'static> ViewHook for CharacterCounterHook<M> {
                 );
             }
         }
-        if self.off.load(Ordering::Acquire) || !(self.settings.enabled)() {
-            let _ = show(None);
+        let Some((counter, parts)) = self.update(call) else {
             return;
-        }
-        self.ask_for_next_frame(call, REFRESH);
-        if let Some(entity) = crate::hooks::frames::entity_of(&self.memory, call.cx) {
-            COMPOSER_ENTITY.store(entity, Ordering::Release);
-            self.fetcher().set_composer(entity);
-        }
-        // The render's `&mut Context` starts with the `&mut App`.
-        let Some(app) = self.memory.word(call.cx) else {
-            return self.turn_off("the render's context is not readable");
-        };
-        let renders = self.renders.fetch_add(1, Ordering::AcqRel) + 1;
-        if renders == 1 {
-            (self.log)("character counter: first composer render");
-        }
-        if renders == 20 && !crate::hooks::frames::watching(now_ms()) {
-            (self.log)("character counter: the frame watch is not running, the draft is not read");
-        }
-        // Reads only: the composer view is valid during its render.
-        self.handler
-            .prepare(&self.memory, call.state, app, &self.log);
-        let Some(text) = self.handler.take_result() else {
-            // A few lines, not one a render: where it stands while nothing is read.
-            if matches!(renders, 2 | 5 | 20 | 100) {
-                (self.log)(&format!(
-                    "character counter: nothing to read yet ({}, renders {renders})",
-                    self.handler.describe()
-                ));
-            }
-            self.show_now(call, None);
-            return;
-        };
-        if !text.is_empty() && self.reads.fetch_add(1, Ordering::AcqRel) == 0 {
-            (self.log)(&format!(
-                "character counter: first read, {} bytes ({})",
-                text.len(),
-                self.handler.describe()
-            ));
-        }
-        let Some(counter) = Counter::of(&text, (self.settings.tier)(), self.settings.effects)
-        else {
-            self.show_now(call, None);
-            return;
-        };
-        // SplitLargeMessages: how many messages a text over the limit becomes.
-        let parts = if counter.count > counter.limit {
-            self.parts_of(&text, counter.limit)
-        } else {
-            1
         };
         // The button row draws the count, left of the buttons, while its render runs.
         if row_active() {
-            self.show_now(
-                call,
-                Some((counter.count, counter.limit, parts, counter.tone)),
-            );
-            if !self.drawn.swap(true, Ordering::AcqRel) {
-                (self.log)("character counter: drawn (in the button row)");
-            }
+            self.show_in_row(call, &counter, parts);
             return;
         }
         show(None);
@@ -695,6 +764,14 @@ impl<M: Memory + Send + Sync + 'static> ViewHook for CharacterCounterHook<M> {
             Ok(false) => self.turn_off("the counter cannot be pinned in this client"),
             Err(e) => self.turn_off(&format!("nothing added: {e:?}")),
         }
+    }
+}
+
+/// The same hook shared with the button row, which works the count out where the composer's own
+/// render is not located ([`CounterRow::driving`]).
+impl<M: Memory + Send + Sync + 'static> ViewHook for Arc<CharacterCounterHook<M>> {
+    fn after(&self, call: &RenderCall) {
+        (**self).after(call);
     }
 }
 
@@ -827,6 +904,27 @@ mod tests {
             "2100/2000 \u{d7}2",
             "SplitLargeMessages"
         );
+    }
+
+    #[test]
+    fn a_driving_button_row_works_the_count_out() {
+        let app = Box::new([0xA99usize, 0]);
+        let mut out = [0x11u64, 0x22, 0x33, 0];
+        let (hook, lines) = hook(stand_in::BUILDERS, Some(2));
+        let hook = Arc::new(hook);
+        // SAFETY: stand-ins; nothing is registered in a client.
+        let row = unsafe { CounterRow::new(All, stand_in::BUILDERS, Arc::new(|_: &str| {})) }
+            .driving(hook.clone());
+        let c = RenderCall {
+            view: View::ComposerButtons,
+            ..call(app.as_ptr() as usize, (&raw mut out) as usize)
+        };
+        row.after(&c);
+        let all = lines.lock().unwrap().join("\n");
+        assert!(all.contains("first composer render"), "{all}");
+        hook.fetcher().store(Draft::Text("abc".into()));
+        let (counter, parts) = hook.update(&c).expect("a draft to count");
+        assert_eq!((counter.count, counter.limit, parts), (3, 4000, 1));
     }
 
     // As above: the stand-in context is read through the Windows memory check.
