@@ -30,8 +30,9 @@ pub fn skipped(part: &str) -> bool {
 /// stay out there until a live test, which names them in [`TRY`]; one that passed it leaves this
 /// list.
 #[cfg(any(target_os = "macos", test))]
-const NOT_RUN_ON_MAC: [&str; 10] = [
+const NOT_RUN_ON_MAC: [&str; 11] = [
     "call_timer_stack",
+    "character_counter",
     "ctrl_enter_send",
     "expand_roles",
     "force_owner_crown",

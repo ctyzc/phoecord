@@ -849,8 +849,12 @@ pub fn prepare_macos_views(
     #[cfg(target_arch = "aarch64")]
     view_wrap::set_args(crate::found::View::ComposerButtons, 3, 4);
     // After the chat bar, as everywhere: the count takes the lead in the chat bar's row. Where
-    // the composer view's own render is not located the button row's drives it.
-    character_counter_surface(&mut hooks, scan, base, log);
+    // the composer view's own render is not located the button row's drives it. Out until a
+    // live test (`skip::not_run_on_mac`).
+    match crate::hooks::skip::not_run_on_mac("character_counter") {
+        Some(why) => log.log(&format!("character counter: off ({why})")),
+        None => character_counter_surface(&mut hooks, scan, base, log),
+    }
     // The roles section's builder on arm64 reads eight register arguments and six stack words
     // (the window the last, the app before it), so it goes through the wide stubs.
     view_wrap::set_args(crate::found::View::ProfileRoles, 14, 13);
