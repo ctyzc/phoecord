@@ -25,10 +25,12 @@
 //! written through the client's `style_mut`, the call every node style setter starts with.
 
 use crate::hooks::style::{Align, Direction, Length, Style};
+use crate::ipc::WireRow;
 use crate::ui::name::Icon;
 use phoecord_plugins::header_marks::Mark;
-use phoecord_plugins::platform_indicators::{Indicator, Status};
+use phoecord_plugins::platform_indicators::{Indicator, Platform, Status};
 use phoecord_plugins::staff_tags::{Rank, Unknown};
+use phoecord_plugins::state::Quiet;
 use phoecord_plugins::user_voice_show::Badge;
 
 /// One thing after the name, in `color` (`0xRRGGBBAA`) or the row's own.
@@ -163,6 +165,52 @@ pub fn pieces(
         });
     }
     out
+}
+
+/// Which plugins that draw in the member list are on at start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowFlags {
+    pub crown: bool,
+    pub timeouts: bool,
+    pub platforms: bool,
+    pub voice: bool,
+    pub staff: bool,
+}
+
+/// [`pieces`] from what the proxy said of the row (`member.value`, macOS), as far as `on` asks.
+/// A word this build does not know is left out.
+pub fn row_pieces(row: &WireRow, on: RowFlags) -> Vec<Piece> {
+    let mut marks = Vec::new();
+    if on.crown && row.crown {
+        marks.push(Icon::Crown);
+    }
+    if on.timeouts && row.timed_out {
+        marks.push(Icon::Timeout);
+    }
+    let platforms: Vec<Indicator> = row
+        .platforms
+        .iter()
+        .filter(|_| on.platforms)
+        .filter_map(|(platform, status)| {
+            Some(Indicator {
+                platform: Platform::ALL.into_iter().find(|p| p.id() == platform)?,
+                status: Status::from_id(status)?,
+            })
+        })
+        .collect();
+    let quiet = row.voice.as_deref().filter(|_| on.voice);
+    let badge = quiet.and_then(|word| match word {
+        "on" => Some(Badge::of(None)),
+        "muted" => Some(Badge::of(Some(Quiet::Muted))),
+        "deafened" => Some(Badge::of(Some(Quiet::Deafened))),
+        _ => None,
+    });
+    let tag = row.tag.as_ref().filter(|_| on.staff);
+    let tag = tag.map(|(text, color)| Mark {
+        text: text.clone(),
+        color: *color,
+    });
+    pieces(badge, &marks, tag.as_ref(), &platforms)
 }
 
 /// The 24 bytes of the client's node text (a `SmolStr` held inline: its length, then the bytes),
@@ -719,10 +767,277 @@ mod install {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use mac::prepare;
+
+/// macOS arm64: the hooks are detours on the functions' entries. The builder's notes the user id
+/// and the node it returns, and the add's appends the marks once it is handed that node. The
+/// plugins run in the proxy, which tells what a row has (`member.get`).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mac {
+    use super::{Drawer, NodeFns, Piece, RowFlags, WireRow, row_pieces};
+    use crate::hook::{HookError, HookSet};
+    use crate::hooks::ask::{self, Asked};
+    use crate::hooks::guard::{Breaker, LogFn};
+    use crate::ipc::Msg;
+    use phoecord_sigs::arm64::{Insn, decode};
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// How old a row's answer gets before it is asked again, at its next draw.
+    const STALE: Duration = Duration::from_secs(3);
+    const RETRY: Duration = Duration::from_secs(1);
+    /// The most different add functions the row calls.
+    const ADDS: usize = 4;
+    /// The builder's arguments are all in registers: `(user id, x1, .. x7) -> node`.
+    type BuilderFn =
+        unsafe extern "C" fn(u64, usize, usize, usize, usize, usize, usize, usize) -> usize;
+    /// `add(row, &parts) -> row`; the other registers are passed on untouched.
+    type AddFn =
+        unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+    /// The words of `parts` searched for the node.
+    const PARTS_WORDS: usize = 8;
+    /// Snowflakes from 2015 on are far above this; anything below is not a user id.
+    const MIN_SNOWFLAKE: u64 = 1 << 40;
+
+    /// The trampolines of the hooked functions, stored before the hooks go in.
+    static BUILDER: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL_ADDS: [AtomicUsize; ADDS] = [const { AtomicUsize::new(0) }; ADDS];
+
+    struct State {
+        drawer: Drawer,
+        flags: RowFlags,
+        asked: Arc<Asked<(u64, u64), WireRow>>,
+        log: LogFn,
+        breaker: Breaker,
+    }
+
+    static STATE: OnceLock<State> = OnceLock::new();
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    const LOG_FIRST_ROW: u32 = 1;
+    const LOG_FIRST_MARK: u32 = 2;
+
+    thread_local! {
+        /// The user id the name builder last took on this thread and the node it returned, until
+        /// an add is handed that node.
+        static BUILT: Cell<(u64, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    fn once(state: &State, bit: u32, line: impl FnOnce() -> String) {
+        if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            (state.log)(&line());
+        }
+    }
+
+    /// The function the `bl` at `site` calls.
+    fn call_target(site: usize) -> Option<usize> {
+        let mut word = [0u8; 4];
+        if !crate::hooks::ProcessMemory.read(site, &mut word) {
+            return None;
+        }
+        match decode(u32::from_le_bytes(word), site) {
+            Insn::Bl { target } => Some(target),
+            _ => None,
+        }
+    }
+
+    /// Prepares in `set` (not active until it is installed) the detours on the name builder and on
+    /// each function the calls at `adds` reach. Returns how many add functions there are.
+    ///
+    /// # Safety
+    /// `builder` must be the member name builder, taking its arguments in registers, `sites`
+    /// calls of it, `adds` calls of two-argument adds of a node to a row (a row handle back), and
+    /// `fns` the client's node functions ([`Drawer::new`]).
+    pub unsafe fn prepare(
+        set: &mut HookSet,
+        builder: usize,
+        sites: &[usize],
+        adds: &[usize],
+        fns: NodeFns,
+        flags: RowFlags,
+        log: LogFn,
+    ) -> Result<usize, HookError> {
+        if let Some(&site) = sites.iter().find(|&&s| call_target(s) != Some(builder)) {
+            return Err(HookError::Detour(format!(
+                "{site:#x} does not call the name builder"
+            )));
+        }
+        let mut targets = Vec::new();
+        for &site in adds {
+            let target = call_target(site)
+                .ok_or_else(|| HookError::Detour(format!("{site:#x} is not a call")))?;
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() || targets.len() > ADDS {
+            return Err(HookError::Detour(format!(
+                "{} add functions: the hook takes 1 to {ADDS}",
+                targets.len()
+            )));
+        }
+        let asked = ask::spawn_telling(
+            "phoecord-member-rows",
+            STALE,
+            RETRY,
+            fetch,
+            |_, last: Option<WireRow>, now| {
+                // The rows were drawn without it: draw them again.
+                if last.unwrap_or_default() != now.unwrap_or_default() {
+                    crate::hooks::element_rules::refresh::want_frame();
+                }
+            },
+        )
+        .map_err(|e| HookError::Detour(format!("no thread to ask the proxy ({e})")))?;
+        // SAFETY: the caller's contract.
+        let drawer = unsafe { Drawer::new(fns) };
+        let state = State {
+            drawer,
+            flags,
+            asked,
+            log,
+            breaker: Breaker::new("member_nodes"),
+        };
+        if STATE.set(state).is_err() {
+            return Err(HookError::Detour("member nodes already prepared".into()));
+        }
+        // SAFETY: the caller's contract: the builder's arguments are all in the eight registers
+        // the detour passes on.
+        let hook = unsafe { set.add(builder as *const (), builder_detour as *const ()) }?;
+        BUILDER.store(hook.original() as usize, Ordering::Release);
+        let detours: [AddFn; ADDS] = [
+            add_detour::<0>,
+            add_detour::<1>,
+            add_detour::<2>,
+            add_detour::<3>,
+        ];
+        for ((&target, detour), original) in targets.iter().zip(detours).zip(&ORIGINAL_ADDS) {
+            // SAFETY: the caller's contract: a two-argument add, whose registers the detour
+            // passes on.
+            let hook = unsafe { set.add(target as *const (), detour as *const ()) }?;
+            original.store(hook.original() as usize, Ordering::Release);
+        }
+        Ok(targets.len())
+    }
+
+    /// The row of `(guild, user)` as the proxy has it; asked off the UI thread.
+    fn fetch((guild, user): (u64, u64)) -> Option<Option<WireRow>> {
+        let name = crate::pipe::current_pipe_name().ok()?;
+        match crate::pipe::request(&name, &Msg::MemberGet { id: 1, guild, user }).ok()? {
+            Msg::MemberValue { row, .. } => Some(Some(row)),
+            _ => None,
+        }
+    }
+
+    /// Runs the name builder and notes the user it took and the node it made.
+    unsafe extern "C" fn builder_detour(
+        user_id: u64,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+        a7: usize,
+    ) -> usize {
+        // SAFETY: the builder's trampoline, stored before the detour could run.
+        let original: BuilderFn = unsafe { std::mem::transmute(BUILDER.load(Ordering::Acquire)) };
+        // SAFETY: the client's own call, with the arguments it made it with.
+        let node = unsafe { original(user_id, a1, a2, a3, a4, a5, a6, a7) };
+        let _ = BUILT.try_with(|built| built.set((user_id, node)));
+        node
+    }
+
+    /// The user whose built name `parts` carries, taken once.
+    fn take_built(parts: usize) -> Option<u64> {
+        let (user, node) = BUILT.try_with(Cell::get).ok()?;
+        if user < MIN_SNOWFLAKE || node == 0 {
+            return None;
+        }
+        let mut words = [0u8; PARTS_WORDS * 8];
+        if !crate::hooks::ProcessMemory.read(parts, &mut words) {
+            return None;
+        }
+        let (words, _) = words.as_chunks::<8>();
+        let carries = words.contains(&node.to_le_bytes());
+        carries.then(|| {
+            BUILT.set((0, 0));
+            user
+        })
+    }
+
+    /// Runs the add, then appends PhoeCord's marks to the row if it added a built name.
+    unsafe extern "C" fn add_detour<const SITE: usize>(
+        row: usize,
+        parts: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+        a7: usize,
+    ) -> usize {
+        // Read before the add, which may move the parts' contents out.
+        let user = std::panic::catch_unwind(|| take_built(parts))
+            .ok()
+            .flatten();
+        // SAFETY: this add's trampoline, stored before the detour could run.
+        let original: AddFn =
+            unsafe { std::mem::transmute(ORIGINAL_ADDS[SITE].load(Ordering::Acquire)) };
+        // SAFETY: the client's own call, with the arguments it made it with.
+        let row = unsafe { original(row, parts, a2, a3, a4, a5, a6, a7) };
+        let (Some(user), Some(state)) = (user, STATE.get()) else {
+            return row;
+        };
+        if row == 0 {
+            return row;
+        }
+        once(state, LOG_FIRST_ROW, || {
+            "member nodes: first member row built".to_owned()
+        });
+        state
+            .breaker
+            .guard(&state.log, || row, || append(state, row, user))
+    }
+
+    /// What to draw after `user`'s name, from the proxy's last answer: nothing until there is
+    /// one.
+    fn decorate(state: &State, user: u64) -> Vec<Piece> {
+        let guild = crate::hooks::open_server::current().unwrap_or(0);
+        let Some(row) = state.asked.get((guild, user), Instant::now()) else {
+            return Vec::new();
+        };
+        // As the crown does where the loader has the names itself: ask who owns the server.
+        if guild != 0 && !row.owner_known && (state.flags.crown || state.flags.staff) {
+            crate::owner_fetch::want(guild);
+        }
+        row_pieces(&row, state.flags)
+    }
+
+    /// Appends `user`'s pieces to `row`; returns the row's handle.
+    fn append(state: &State, row: usize, user: u64) -> usize {
+        let pieces = decorate(state, user);
+        if pieces.is_empty() {
+            return row;
+        }
+        once(state, LOG_FIRST_MARK, || {
+            format!(
+                "member nodes: first marks appended ({} pieces)",
+                pieces.len()
+            )
+        });
+        // SAFETY: on the render thread inside the row renderer, `row` being the handle its add
+        // just returned.
+        unsafe { state.drawer.append(row as *mut c_void, pieces) as usize }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phoecord_plugins::platform_indicators::Platform;
 
     #[test]
     fn a_row_says_why_it_got_no_crown() {
@@ -766,6 +1081,48 @@ mod tests {
     }
 
     #[test]
+    fn the_proxys_row_is_drawn_as_far_as_the_plugins_are_on() {
+        let row = WireRow {
+            owner_known: true,
+            crown: true,
+            timed_out: true,
+            platforms: vec![
+                ("mobile".into(), "idle".into()),
+                ("toaster".into(), "online".into()),
+            ],
+            voice: Some("muted".into()),
+            tag: Some(("[Admin]".into(), 0x00FF00)),
+        };
+        assert!(row_pieces(&row, RowFlags::default()).is_empty());
+        let on = RowFlags {
+            crown: true,
+            timeouts: true,
+            platforms: true,
+            voice: true,
+            staff: true,
+        };
+        let badge = Badge::of(Some(Quiet::Muted));
+        let platform = Indicator {
+            platform: Platform::Mobile,
+            status: Status::Idle,
+        };
+        assert_eq!(
+            row_pieces(&row, on),
+            pieces(
+                Some(badge),
+                &[Icon::Crown, Icon::Timeout],
+                None,
+                &[platform]
+            )
+        );
+        let staff = RowFlags {
+            staff: true,
+            ..RowFlags::default()
+        };
+        assert_eq!(row_pieces(&row, staff)[0].text, " [Admin]");
+    }
+
+    #[test]
     fn nothing_to_show_appends_nothing() {
         assert!(pieces(None, &[], None, &[]).is_empty());
     }
@@ -803,7 +1160,6 @@ mod tests {
 
     #[test]
     fn the_voice_badge_comes_right_after_the_name() {
-        use phoecord_plugins::state::Quiet;
         let p = pieces(Some(Badge::of(None)), &[Icon::Crown], None, &[]);
         assert_eq!(p[0].text, " ");
         assert_eq!(p[1].icon, Some("icons/VoiceNormal.svg"));
