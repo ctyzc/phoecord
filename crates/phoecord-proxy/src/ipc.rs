@@ -397,6 +397,16 @@ pub fn serve_connection<R: BufRead, W: Write>(
                     break format!("write failed: {e}");
                 }
             }
+            Msg::TierGet { id } => {
+                let told = UI.get().map(|ui| ui.accounts()).unwrap_or_default();
+                let tier = shown_tier(
+                    &phoecord_plugins::character_counter::shared_tiers(),
+                    told.shown,
+                );
+                if let Err(e) = reply_to(&mut writer, &Msg::TierValue { id, tier }) {
+                    break format!("write failed: {e}");
+                }
+            }
             Msg::MembersGet { id, guild } => {
                 let counts = phoecord_plugins::member_count::shared_counts().of(guild);
                 let reply = Msg::MembersValue {
@@ -680,6 +690,7 @@ pub fn serve_connection<R: BufRead, W: Write>(
             | Msg::AccountValue { .. }
             | Msg::NamesValue { .. }
             | Msg::OwnerValue { .. }
+            | Msg::TierValue { .. }
             | Msg::MembersValue { .. }
             | Msg::FavoritesValue { .. }
             | Msg::CallValue { .. }
@@ -1508,6 +1519,24 @@ fn reactions_reply(
     }
 }
 
+/// The real tier of the account on screen, for `tier.get`: the only one known, else the one on
+/// screen (`asked`: the account that last opened a channel); `None` when nobody can say.
+fn shown_tier(
+    tiers: &phoecord_plugins::character_counter::Tiers,
+    asked: Option<u64>,
+) -> Option<i64> {
+    let known = tiers.accounts();
+    let account = if known.len() < 2 {
+        known.first().copied()
+    } else {
+        match phoecord_transport::on_screen::shown(&known, asked)[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    };
+    account.and_then(|account| phoecord_plugins::character_counter::real_tier(tiers, account))
+}
+
 fn zone_reply(id: u64, clock: Option<phoecord_plugins::timezone_db::Clock>) -> Msg {
     let clock = clock.unwrap_or_default();
     Msg::ZoneValue {
@@ -1695,6 +1724,16 @@ pub fn spawn_on(pipe_name: &str, config: PathBuf, sink: Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tier_told_is_that_of_the_account_on_screen() {
+        let tiers = phoecord_plugins::character_counter::Tiers::default();
+        assert_eq!(shown_tier(&tiers, None), None);
+        tiers.set(9_000_001, 2);
+        assert_eq!(shown_tier(&tiers, None), Some(2));
+        tiers.set(9_000_002, 0);
+        assert_eq!(shown_tier(&tiers, Some(9_000_002)), Some(0));
+    }
     use serde_json::json;
     use std::io::Cursor;
 

@@ -46,6 +46,8 @@
 //! | `account.value` | proxy → loader | `id`, `user_id?` |
 //! | `names.get` | loader → proxy | `id` |
 //! | `names.value` | proxy → loader | `id`, `facts` (`phoecord_plugins::names::Fact`: accounts, servers with roles and owner, members, users), `more` (another `names.value` with this `id` follows) |
+//! | `tier.get` | loader → proxy | `id` |
+//! | `tier.value` | proxy → loader | `id`, `tier?` |
 //! | `members.get` | loader → proxy | `id`, `guild` |
 //! | `members.value` | proxy → loader | `id`, `guild`, `members?`, `online?` (MemberCount's counts of a server) |
 //! | `favorites.get` | loader → proxy | `id` |
@@ -295,6 +297,18 @@ pub enum Msg {
         /// `roles`), for the names model; an older proxy sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Value>,
+    },
+    /// Ask for the account's Nitro tier (CharacterCounter's limit), where the plugin that sees
+    /// the `READY` runs in the proxy (macOS).
+    #[serde(rename = "tier.get")]
+    TierGet { id: u64 },
+    /// The proxy's answer to `tier.get`: the real `premium_type` of the account on screen; absent
+    /// while no `READY` has said, or with several accounts and none known to be shown.
+    #[serde(rename = "tier.value")]
+    TierValue {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<i64>,
     },
     /// Ask for MemberCount's counts of a server (the server list's tooltip, P.81): on the proxy
     /// transport the plugin runs in the proxy, which also asks Discord for the exact counts.
@@ -2002,6 +2016,20 @@ mod tests {
         ] {
             let wire = super::encode_line(&msg).unwrap();
             assert_eq!(super::decode_line(&wire).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn the_tier_crosses_the_pipe_and_an_unknown_one_is_left_out() {
+        let ask = super::Msg::TierGet { id: 1 };
+        let wire = super::encode_line(&ask).unwrap();
+        assert!(String::from_utf8_lossy(&wire).contains("\"tier.get\""));
+        assert_eq!(super::decode_line(&wire).unwrap(), ask);
+        for (tier, sent) in [(None, false), (Some(2), true)] {
+            let value = super::Msg::TierValue { id: 1, tier };
+            let wire = super::encode_line(&value).unwrap();
+            assert_eq!(String::from_utf8_lossy(&wire).contains("\"tier\""), sent);
+            assert_eq!(super::decode_line(&wire).unwrap(), value);
         }
     }
 
