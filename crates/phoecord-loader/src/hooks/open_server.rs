@@ -246,6 +246,51 @@ mod install {
     }
 }
 
+#[cfg(all(feature = "dll", target_os = "macos", target_arch = "aarch64"))]
+pub use watch::prepare;
+
+/// macOS arm64: the entry function takes the rail in `x0` and returns through `x8`, with more
+/// arguments than a Rust detour would have to know of: a stub that looks at the registers and goes
+/// on into the function, everything as it came.
+#[cfg(all(feature = "dll", target_os = "macos", target_arch = "aarch64"))]
+mod watch {
+    use phoecord_sigs::arm64::{Regs, observe_stub};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    extern "C" fn entered(_: usize, regs: &Regs) {
+        // A panic here must not unwind through the client's frame.
+        let _ = std::panic::catch_unwind(|| {
+            let [rail, ..] = regs.args();
+            super::note(&crate::hooks::ProcessMemory, rail as usize);
+        });
+    }
+
+    /// Prepares the detour on the server list's entry function (not active until the set is
+    /// installed).
+    ///
+    /// # Safety
+    /// `entry` is the server list's entry function in this process
+    /// (`phoecord_sigs::targets::OpenServer::item`), and nothing else detours it.
+    pub unsafe fn prepare(set: &mut crate::hook::HookSet, entry: usize) -> Result<(), String> {
+        // Where the stub jumps on to; kept for the life of the process, as the stub is.
+        let slot: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let stub = crate::macos::detour::place_code(&observe_stub(
+            entered as *const () as usize,
+            0,
+            slot.as_ptr() as usize,
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+        // SAFETY: forwarded from the caller's contract; the stub keeps every argument register
+        // and goes on into the original.
+        let hook =
+            unsafe { set.add(entry as *const (), stub as *const ()) }.map_err(|e| e.to_string())?;
+        // Stored before the set is installed, so the stub never runs without it.
+        slot.store(hook.original() as usize, Ordering::Release);
+        super::watched();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
