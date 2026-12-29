@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- macOS (Apple silicon), Discord 2.0.x: the member list draws PhoeCord's marks after names again: ForceOwnerCrown's crown, ShowHiddenThings' timeout mark, PlatformIndicators' icons, UserVoiceShow's voice badge and StaffTags' tag (which keeps its full width there). They appear once the proxy has answered about a row. Not seen live yet.
+
 ## [1.6.6] - 2026-12-27
 
 ### Added
