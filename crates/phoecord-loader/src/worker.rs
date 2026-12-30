@@ -1016,11 +1016,19 @@ pub fn prepare_macos_views(
             Err(e) => log.log(&format!("pin_dms: headers and pins on DM rows off ({e})")),
         }
     }
+    // Translate's button in the message toolbar, after the rows, which give it what it draws with.
+    // SAFETY: `scan` and `base` describe this running image, whose hooks are not installed yet.
+    let hover_bar = unsafe { crate::hooks::toolbar::prepare(log, set, scan, base) };
+    let mut on = if hover_bar {
+        vec!["hover_bar"]
+    } else {
+        Vec::new()
+    };
     let skip = std::env::var(crate::hooks::skip::VAR).unwrap_or_default();
     hooks.skip(|view| crate::hooks::skip::names(&skip, view.signature()));
     if hooks.is_empty() {
         log.log("view wrap: off (no surface on this build)");
-        return Vec::new();
+        return on;
     }
     let locate = |view| match (row, view) {
         (Some(render), crate::found::View::MessageRow) => Ok(base + render),
@@ -1034,7 +1042,6 @@ pub fn prepare_macos_views(
     // SAFETY: each address is the unique match of that view's render locator in this image; the
     // wrap enters it the arm64 way (`view_wrap`'s `sret_entry` stub).
     let results = unsafe { view_wrap::prepare(set, hooks, locate, &hook_log) };
-    let mut on = Vec::new();
     for (view, result) in results {
         match result {
             Ok(()) => on.push(view.signature()),

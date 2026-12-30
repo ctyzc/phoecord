@@ -709,6 +709,10 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
             if !views.is_empty() {
                 log.log(&format!("view wrap: on ({})", views.join(", ")));
             }
+            if views.contains(&"hover_bar") {
+                crate::hooks::toolbar::activate();
+                log.log("translate: button in the message toolbar, not run on a Mac before");
+            }
             // A plugin may open a window (QuestMaster's title bar button) only once the root
             // view's render is wrapped, as on Linux.
             if views.contains(&crate::hooks::found::View::App.signature()) {
