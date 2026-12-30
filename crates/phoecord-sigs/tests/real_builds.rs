@@ -1009,7 +1009,7 @@ fn the_icon_paint_and_its_color_are_found_on_the_given_builds() {
 }
 
 /// NotificationVolume (P.103): the sound commands' sender and layout are found on each given
-/// build, Windows or Linux, and every field lies inside a command.
+/// build, and every field lies inside a command.
 #[test]
 fn the_sound_commands_are_found_on_the_given_builds() {
     let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_EXE") else {

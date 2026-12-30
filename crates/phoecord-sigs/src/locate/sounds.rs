@@ -16,6 +16,9 @@
 //!   that is the function's own volume argument.
 //! - `Ring` is built in the function that picks `call_ringing` or `call_calling`: its tag, the
 //!   `&'static str` name (null for silence) and the only float.
+//!
+//! On macOS arm64 the functions and both commands are the same (Stable 2.0.102170, Canary
+//! 2.0.102275); the volume argument is `s0`, and `format!` writes through `x8`.
 
 use std::collections::HashMap;
 
@@ -23,8 +26,9 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register}
 
 use crate::{
     Found,
+    arm64::{self, Insn},
     index::{
-        Func, Index, Isa, Op, Reg, Step,
+        Func, Index, Isa, Native, Op, Reg, Step, Value,
         flow::{self, Val},
     },
 };
@@ -76,8 +80,8 @@ const THUNK: usize = 0x80;
 
 /// Locates [`SoundCommands`].
 pub fn sound_commands(ix: &Index<'_>) -> Found<SoundCommands> {
-    if !matches!(ix.isa, Isa::X86_64 { .. }) {
-        return Err("only x86-64 is supported".to_owned());
+    if !matches!(ix.isa, Isa::X86_64 { .. } | Isa::Aarch64) {
+        return Err("only x86-64 and arm64 are supported".to_owned());
     }
     let notify = ix
         .literal(b"notification sound: playing")
@@ -126,7 +130,7 @@ pub fn sound_commands(ix: &Index<'_>) -> Found<SoundCommands> {
     })
 }
 
-/// What an SSE register or a stack slot is known to hold.
+/// What a float register or a stack slot is known to hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Held {
     #[default]
@@ -209,25 +213,45 @@ fn sent(ix: &Index<'_>, func: &Func<'_>) -> Vec<Sent> {
     let steps = func.steps();
     let volume = match ix.isa {
         // The volume is the fourth argument.
-        Isa::X86_64 { win64: true } => Register::XMM3,
-        _ => Register::XMM0,
+        Isa::X86_64 { win64: true } => 3,
+        _ => 0,
     };
     let mut floats = Floats::new(volume);
     let mut stores = HashMap::<isize, Stored>::new();
+    let mut masks = Masks::default();
     let mut found = Vec::new();
     flow::walk(ix.isa, &steps, |index, step, regs| {
         floats.step(ix, step, regs, &mut stores);
-        if let Op::Store {
-            value,
-            base,
-            offset,
-            size: 8,
-        } = step.op
-            && let Val::Stack(at) = regs[usize::from(base)]
-        {
-            let stored = flow::imm_of(value, regs).map_or(Stored::Word, Stored::Imm);
-            stores.insert(at + offset, stored);
+        let stored = |value| {
+            flow::imm_of(value, regs)
+                .or_else(|| masks.of(value))
+                .map_or(Stored::Word, Stored::Imm)
+        };
+        match step.op {
+            Op::Store {
+                value,
+                base,
+                offset,
+                size: 8,
+            } => {
+                if let Val::Stack(at) = regs[usize::from(base)] {
+                    stores.insert(at + offset, stored(value));
+                }
+            }
+            Op::StorePair {
+                values: [first, second],
+                base,
+                offset,
+                size: 8,
+            } => {
+                if let Val::Stack(at) = regs[usize::from(base)] {
+                    stores.insert(at + offset, stored(Value::Reg(first)));
+                    stores.insert(at + offset + 8, stored(Value::Reg(second)));
+                }
+            }
+            _ => {}
         }
+        masks.step(step);
         if !flow::calls(step) || flow::probes_stack(ix.isa, &steps, index) {
             return;
         }
@@ -247,7 +271,8 @@ fn sent(ix: &Index<'_>, func: &Func<'_>) -> Vec<Sent> {
             fields.sort_unstable_by_key(|&(at, _)| at);
             found.push(Sent { send, tag, fields });
         }
-        let names = match (arg(0), arg(1)) {
+        let slot = |reg: Option<Reg>| reg.map_or(Val::Unknown, |reg| regs[usize::from(reg)]);
+        let names = match (slot(ix.isa.slot()), slot(ix.isa.slot_arg(0))) {
             (Val::Stack(out), Val::Addr(format))
                 if ix.image.read(format, SOUND_NAME.len()) == Some(SOUND_NAME) =>
             {
@@ -261,32 +286,62 @@ fn sent(ix: &Index<'_>, func: &Func<'_>) -> Vec<Sent> {
     found
 }
 
-/// The SSE registers and the stack slots they are spilled to, as far as the plugins' two fields
+/// The arm64 registers holding a constant that [`Op`] leaves out, [`arm64::mov_mask`]'s, on the
+/// straight line since it was set.
+#[derive(Default)]
+struct Masks(HashMap<Reg, u64>);
+
+impl Masks {
+    fn of(&self, value: Value) -> Option<u64> {
+        match value {
+            Value::Reg(reg) => self.0.get(&reg).copied(),
+            Value::Imm(_) => None,
+        }
+    }
+
+    fn step(&mut self, step: &Step) {
+        let Native::Arm64(insn) = step.native else {
+            return;
+        };
+        if flow::calls(step) || matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Ret) {
+            self.0.clear();
+        }
+        self.0.retain(|&reg, _| step.writes & 1 << reg == 0);
+        self.0.extend(arm64::mov_mask(insn));
+    }
+}
+
+/// The float registers and the stack slots they are spilled to, as far as the plugins' two fields
 /// need them.
 struct Floats {
-    regs: [Held; 16],
+    regs: [Held; 32],
     slots: HashMap<isize, Held>,
 }
 
 impl Floats {
-    fn new(volume: Register) -> Self {
-        let mut regs = [Held::Unknown; 16];
-        regs[volume.number()] = Held::Volume;
+    fn new(volume: usize) -> Self {
+        let mut regs = [Held::Unknown; 32];
+        regs[volume] = Held::Volume;
         Self {
             regs,
             slots: HashMap::new(),
         }
     }
 
-    /// A call keeps `xmm6` to `xmm15` on Win64 and none on System V; `names` is the slot it wrote
-    /// the sound's name to.
+    /// A call keeps `xmm6` to `xmm15` on Win64, the low halves of `v8` to `v15` on arm64 and none
+    /// on System V; `names` is the slot it wrote the sound's name to.
     fn call(&mut self, isa: Isa, names: Option<isize>) {
-        let kept = if isa == (Isa::X86_64 { win64: true }) {
-            6
-        } else {
-            16
+        let kept = match isa {
+            Isa::X86_64 { win64: true } => 6..16,
+            Isa::Aarch64 => 8..16,
+            _ => 0..0,
         };
-        self.regs[..kept].fill(Held::Unknown);
+        for (reg, held) in self.regs.iter_mut().enumerate() {
+            // Half of a name's block is no name.
+            if !kept.contains(&reg) || isa == Isa::Aarch64 && *held != Held::Volume {
+                *held = Held::Unknown;
+            }
+        }
         self.slots.retain(|_, held| *held == Held::Volume);
         if let Some(out) = names {
             self.slots.insert(out, Held::Name);
@@ -304,6 +359,9 @@ impl Floats {
             && let Val::Stack(at) = regs[usize::from(base)]
         {
             self.slots.remove(&(at + offset));
+        }
+        if let Native::Arm64(insn) = step.native {
+            return self.step_arm64(insn, regs, stores);
         }
         let Some(insn) = decode(ix, step) else {
             return;
@@ -357,6 +415,53 @@ impl Floats {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Floats {
+    fn step_arm64(&mut self, insn: Insn, regs: &flow::Regs, stores: &mut HashMap<isize, Stored>) {
+        let Insn::Other(word) = insn else {
+            return;
+        };
+        let reg = |from: u32| (word >> from & 0x1F) as usize;
+        if let Some(access) = arm64::float_access(insn) {
+            let slot = |n: usize| match regs[usize::from(access.base)] {
+                Val::Stack(at) => Some(at + access.offset + (n * access.size).cast_signed()),
+                _ => None,
+            };
+            let (first, second) = access.regs;
+            for (n, reg) in [Some(first), second].into_iter().flatten().enumerate() {
+                let reg = usize::from(reg);
+                if access.load {
+                    self.regs[reg] = slot(n)
+                        .filter(|_| access.size != 8)
+                        .and_then(|at| self.slots.get(&at).copied())
+                        .unwrap_or_default();
+                } else if let Some(at) = slot(n) {
+                    let held = self.regs[reg];
+                    self.slots.insert(at, held);
+                    match access.size {
+                        4 => stores.insert(at, Stored::Float(held)),
+                        16 => stores.insert(at, Stored::Block(held)),
+                        _ => None,
+                    };
+                }
+            }
+            return;
+        }
+        // `mov vd.16b, vn.16b` (`orr` of one register) and `fmov sd, sn`.
+        let copies = word & 0xFFE0_FC00 == 0x4EA0_1C00 && reg(5) == reg(16)
+            || word & 0xFFFF_FC00 == 0x1E20_4000;
+        if copies {
+            self.regs[reg(0)] = self.regs[reg(5)];
+        } else if word >> 25 & 0x7 == 0x7 {
+            // Any other float or vector operation.
+            self.regs[reg(0)] = Held::Unknown;
+        } else if word >> 25 & 0x5 == 0x4 && word & 1 << 26 != 0 {
+            // Another vector load or store, one or two registers.
+            self.regs[reg(0)] = Held::Unknown;
+            self.regs[reg(10)] = Held::Unknown;
         }
     }
 }
@@ -443,5 +548,54 @@ mod tests {
         let mut apart = fields;
         apart[1].0 = 0x20;
         assert_eq!(ring(&tone(apart)), None);
+    }
+
+    /// macOS: the name `format!` wrote through `x8`, the volume that came in `s0` and was kept in
+    /// `s8` over the call, and a tag that only `orr` can set.
+    #[test]
+    fn a_one_shot_command_is_read_on_arm64() {
+        use crate::index::test_image::{BASE, arm64};
+        let code = |volume: u32| {
+            let mut words = vec![
+                0xD102_43FF,          // sub sp, sp, #0x90
+                0x4EA0_1C08,          // mov v8.16b, v0.16b
+                0x1000_0000,          // adr x0, "\x07sounds/{}"
+                0x9100_43E8,          // add x8, sp, #0x10
+                0x97FF_FFFC,          // bl
+                0x3DC0_07E0,          // ldr q0, [sp, #0x10]
+                0x3C85_83E0,          // stur q0, [sp, #0x58]
+                0xBD00_8BE0 | volume, // str s<volume>, [sp, #0x88]
+                0xB241_07E8,          // mov x8, #0x8000000000000001
+                0xF900_23E8,          // str x8, [sp, #0x40]
+                0x9101_03E0,          // add x0, sp, #0x40
+                0x97FF_FFF5,          // bl
+                0xD65F_03C0,          // ret
+            ];
+            words[2] |= (words.len() as u32 - 2) << 5;
+            let mut text = SOUND_NAME.to_vec();
+            text.resize(12, 0);
+            words.extend(
+                text.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&bytes| u32::from_le_bytes(bytes)),
+            );
+            words
+        };
+        let read = |volume| {
+            arm64(&code(volume), |ix| {
+                let func = ix.func(BASE).unwrap();
+                sent(ix, &func).iter().filter_map(play).collect::<Vec<_>>()
+            })
+        };
+        let expected = Play {
+            tag: PLAY,
+            name: 0x18,
+            volume: 0x48,
+        };
+        assert_eq!(read(8), [(BASE, expected)]);
+        // `s1` is not the volume, and `s0` is not after a call.
+        assert_eq!(read(1), []);
+        assert_eq!(read(0), []);
     }
 }
