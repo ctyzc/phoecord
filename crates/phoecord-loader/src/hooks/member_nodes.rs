@@ -30,9 +30,10 @@
 //! written through the client's `style_mut`, the call every node style setter starts with.
 
 use crate::hooks::style::{Align, Direction, Length, Style};
+use crate::ipc::WireRow;
 use crate::ui::name::Icon;
 use phoecord_plugins::header_marks::Mark;
-use phoecord_plugins::platform_indicators::{Indicator, Status};
+use phoecord_plugins::platform_indicators::{Indicator, Platform, Status};
 use phoecord_plugins::staff_tags::{Rank, Unknown};
 use phoecord_plugins::user_voice_show::Badge;
 
@@ -181,6 +182,45 @@ pub fn pieces(
         });
     }
     out
+}
+
+/// Which of the marks a macOS member row draws from the proxy's answer (`member.value`). The
+/// crown is not among them: the client draws its own there (ForceOwnerCrown).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowFlags {
+    pub timeouts: bool,
+    pub platforms: bool,
+    pub staff: bool,
+}
+
+/// [`pieces`] from the voice `badge` and what the proxy said of the row, as far as `on` asks. A
+/// platform or status this build does not know is left out. `crowned`: the client draws its crown
+/// on the owner's row, which then gets no tag, as on Windows.
+pub fn row_pieces(row: &WireRow, on: RowFlags, badge: Option<Badge>, crowned: bool) -> Vec<Piece> {
+    let marks: &[Icon] = if on.timeouts && row.timed_out {
+        &[Icon::Timeout]
+    } else {
+        &[]
+    };
+    let platforms: Vec<Indicator> = row
+        .platforms
+        .iter()
+        .filter(|_| on.platforms)
+        .filter_map(|(platform, status)| {
+            Some(Indicator {
+                platform: Platform::ALL.into_iter().find(|p| p.id() == platform)?,
+                status: Status::from_id(status)?,
+            })
+        })
+        .collect();
+    let tag = row.tag.as_ref();
+    let tag = tag.filter(|_| on.staff && !(crowned && row.owner));
+    let tag = tag.map(|(text, color)| Mark {
+        text: text.clone(),
+        color: *color,
+    });
+    let badge = badge.map(|badge| (badge, None));
+    pieces(badge, marks, tag.as_ref(), &platforms)
 }
 
 /// The 24 bytes of the client's node text (a `SmolStr` held inline: its length, then the bytes),
@@ -817,7 +857,6 @@ mod install {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phoecord_plugins::platform_indicators::Platform;
 
     /// Stand-ins for the client's functions in their arm64 shapes, noting what they are given.
     #[cfg(target_os = "macos")]
@@ -1004,6 +1043,53 @@ mod tests {
         assert_eq!(
             explain_row(7, off),
             "crown off, timeouts off, 2 platform(s)"
+        );
+    }
+
+    #[test]
+    fn the_proxys_row_is_drawn_as_far_as_the_plugins_are_on() {
+        let row = WireRow {
+            owner: true,
+            timed_out: true,
+            platforms: vec![
+                ("mobile".into(), "idle".into()),
+                ("toaster".into(), "online".into()),
+            ],
+            tag: Some(("[Admin]".into(), 0x00FF00)),
+        };
+        assert!(row_pieces(&row, RowFlags::default(), None, false).is_empty());
+        let on = RowFlags {
+            timeouts: true,
+            platforms: true,
+            staff: true,
+        };
+        let platform = Indicator {
+            platform: Platform::Mobile,
+            status: Status::Idle,
+        };
+        let tag = Mark {
+            text: "[Admin]".into(),
+            color: 0x00FF00,
+        };
+        let badge = Badge::of(None);
+        assert_eq!(
+            row_pieces(&row, on, Some(badge), false),
+            pieces(
+                Some((badge, None)),
+                &[Icon::Timeout],
+                Some(&tag),
+                &[platform]
+            )
+        );
+        let none = WireRow::default();
+        assert_eq!(
+            row_pieces(&none, on, Some(badge), false),
+            pieces(Some((badge, None)), &[], None, &[])
+        );
+        // The client's crown on the owner's row stands for the tag.
+        assert_eq!(
+            row_pieces(&row, on, None, true),
+            pieces(None, &[Icon::Timeout], None, &[platform])
         );
     }
 

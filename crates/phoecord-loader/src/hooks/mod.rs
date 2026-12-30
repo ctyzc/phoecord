@@ -289,6 +289,9 @@ pub mod media_buttons;
 pub mod media_gain;
 /// MessageLogger's red over a deleted message's media (Vencord parity).
 pub mod media_tint;
+/// What the proxy knows of a member list row, for the marks on macOS.
+#[cfg(all(feature = "dll", target_os = "macos"))]
+pub mod member_facts;
 /// The member list's marks on Discord 2.0.x, whose rows are UI nodes.
 #[cfg(feature = "dll")]
 pub mod member_nodes;

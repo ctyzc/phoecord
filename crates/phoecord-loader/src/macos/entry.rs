@@ -634,7 +634,7 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
     let enter = prepare_ctrl_enter_send(log, &mut set, scan, base);
     let pins = prepare_pin_dms(log, &mut set, scan, base);
     let crown = prepare_owner_crown(log, &mut set, scan, base);
-    let badges = prepare_voice_badges(log, &mut set, scan, base);
+    let members = prepare_member_rows(log, &mut set, scan, base, crown.is_some());
     let rows = views.contains(&crate::hooks::found::View::MessageRow.signature());
     let colours = prepare_name_colours(log, &mut set, scan, base, rows);
     let gifs = prepare_gif_picker(log, &mut set, scan, base);
@@ -657,7 +657,7 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
         && !enter
         && pins.is_none()
         && crown.is_none()
-        && !badges
+        && !members.any()
         && colours.is_none()
         && !gifs
         && quotes.is_none()
@@ -748,10 +748,18 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
                     crate::hooks::gif_picker_start::ID
                 ));
             }
-            if badges {
+            if members.voice {
                 crate::hooks::voice_feed::start();
                 log.log(&format!(
                     "{VOICE}: voice badges in the member list, not run on a Mac before"
+                ));
+            }
+            if members.marks != Default::default() {
+                let marks = members.marks;
+                log.log(&format!(
+                    "{MARKS}: marks in the member list (timeouts: {}, platforms: {}, staff tags: \
+                     {}), not run on a Mac before",
+                    marks.timeouts, marks.platforms, marks.staff
                 ));
             }
             // The plugins run in the proxy: the rows draw its MessageLogger's marks
@@ -1074,44 +1082,92 @@ fn prepare_name_colours(
 
 /// UserVoiceShow's id, also its name in `skip::NOT_RUN_ON_MAC`.
 const VOICE: &str = "user_voice_show";
+/// The name in `skip::NOT_RUN_ON_MAC` of the marks after a name besides the voice badge:
+/// ShowHiddenThings' timeout mark, PlatformIndicators' platforms and StaffTags' tag.
+const MARKS: &str = "member_marks";
 
-/// Prepares the hooks that put UserVoiceShow's badge after the name of who is in voice in the
-/// member list (`hooks::member_nodes`), when the plugin and its `showInMemberList` are on at start.
-/// Whether they were prepared; who is in voice then has to be asked for (`hooks::voice_feed`).
-fn prepare_voice_badges(
+/// What the member list's rows were prepared to draw.
+#[derive(Clone, Copy, Default)]
+struct MemberRows {
+    /// UserVoiceShow's badge; who is in voice then has to be asked for (`hooks::voice_feed`).
+    voice: bool,
+    /// The other marks, drawn from the proxy's answers (`hooks::member_facts`).
+    marks: crate::hooks::member_nodes::RowFlags,
+}
+
+impl MemberRows {
+    fn any(self) -> bool {
+        self.voice || self.marks != Default::default()
+    }
+}
+
+/// Prepares the hooks that put PhoeCord's marks after a name in the member list
+/// (`hooks::member_nodes`), for the plugins drawing there that are on at start: UserVoiceShow's
+/// badge and the [`MARKS`], one set of detours for all of them. The timeout mark and the staff tag
+/// also need the open server, so the server list is read for them if nothing reads it yet.
+/// `crowned`: ForceOwnerCrown's hooks are in, so the owner's row gets no tag.
+fn prepare_member_rows(
     log: &Logger,
     set: &mut crate::hook::HookSet,
     scan: &crate::found::Scan<'_>,
     base: usize,
-) -> bool {
-    use crate::hooks::member_nodes::{self, NodeFns, SvgFns};
-    use crate::hooks::{skip, voice_feed::IN_VOICE};
+    crowned: bool,
+) -> MemberRows {
+    use crate::hooks::member_nodes::{self, NodeFns, RowFlags, SvgFns};
+    use crate::hooks::{member_facts, open_server, skip, voice_feed::IN_VOICE};
+    use phoecord_plugins::staff_tags;
     use phoecord_transport::config::{Config, Paths};
-    if skip::skipped("patches")
-        || !Config::load(&Paths::resolve().config).is_ok_and(|cfg| {
-            cfg.is_enabled(VOICE)
-                && crate::worker::plugin_flag(&cfg, VOICE, "showInMemberList", true)
-        })
-    {
-        return false;
+    let none = MemberRows::default();
+    if skip::skipped("patches") {
+        return none;
     }
-    let off = |why: &str| {
-        log.log(&format!("{VOICE}: no badges in the member list ({why})"));
-        false
+    let Ok(config) = Config::load(&Paths::resolve().config) else {
+        return none;
     };
-    if let Some(why) = skip::not_run_on_mac(VOICE) {
-        return off(&why);
+    let flag = |plugin, key| {
+        config.is_enabled(plugin) && crate::worker::plugin_flag(&config, plugin, key, true)
+    };
+    let off = |part: &str, why: &str| {
+        log.log(&format!("{part}: nothing in the member list ({why})"));
+    };
+    let held = |part: &str| {
+        let why = skip::not_run_on_mac(part);
+        why.inspect(|why| off(part, why)).is_some()
+    };
+    let mut rows = MemberRows {
+        voice: flag(VOICE, "showInMemberList"),
+        marks: RowFlags {
+            timeouts: config.is_enabled("show_hidden_things"),
+            platforms: flag("platform_indicators", "list"),
+            staff: config.is_enabled(staff_tags::PLUGIN_ID),
+        },
+    };
+    rows.voice = rows.voice && !held(VOICE);
+    if rows.marks != RowFlags::default() && held(MARKS) {
+        rows.marks = RowFlags::default();
     }
+    if !rows.any() {
+        return none;
+    }
+    let parts = match (rows.voice, rows.marks != RowFlags::default()) {
+        (true, true) => format!("{VOICE} and {MARKS}"),
+        (true, false) => VOICE.to_owned(),
+        _ => MARKS.to_owned(),
+    };
+    let fail = |why: &str| {
+        off(&parts, why);
+        none
+    };
     let nodes = match scan.structural.map(|s| &s.targets.layouts.member_nodes) {
         Some(Ok(nodes)) => nodes,
-        Some(Err(e)) => return off(e),
-        None => return off("no structural locators on this build"),
+        Some(Err(e)) => return fail(e),
+        None => return fail("no structural locators on this build"),
     };
     if nodes.stack_args > 0 {
-        return off("the name builder takes stack arguments");
+        return fail("the name builder takes stack arguments");
     }
     if nodes.add_funcs.is_empty() {
-        return off("the functions adding a name to its row cannot be hooked");
+        return fail("the functions adding a name to its row cannot be hooked");
     }
     let builders: Vec<usize> = std::iter::once(&nodes.builder)
         .chain(&nodes.copies)
@@ -1131,6 +1187,16 @@ fn prepare_voice_badges(
             size: svg.size,
         }),
     };
+    let asked = if rows.marks == RowFlags::default() {
+        None
+    } else {
+        match member_facts::start() {
+            Ok(asked) => Some(asked),
+            Err(e) => return fail(&format!("no thread to ask the proxy: {e}")),
+        }
+    };
+    let MemberRows { voice, marks } = rows;
+    let badge = move |user| IN_VOICE.badge_of(user).filter(|_| voice);
     let before = set.len();
     // SAFETY: each address is the structural locators' answer for this image, at `base`.
     let prepared = unsafe {
@@ -1139,24 +1205,52 @@ fn prepare_voice_badges(
             &builders,
             &adds,
             fns,
-            Box::new(|user| {
-                let badge = IN_VOICE.badge_of(user).map(|badge| (badge, None));
-                member_nodes::pieces(badge, &[], None, &[])
+            Box::new(move |user| {
+                // Nothing but the badge until the proxy's first answer.
+                let guild = open_server::current().unwrap_or(0);
+                let row = asked
+                    .as_ref()
+                    .and_then(|asked| asked.get((guild, user), Instant::now()))
+                    .unwrap_or_default();
+                member_nodes::row_pieces(&row, marks, badge(user), crowned)
             }),
-            Box::new(|user| {
-                let known = IN_VOICE.badge_of(user).is_some();
-                if known { "in voice" } else { "not in voice" }.to_owned()
+            Box::new(move |user| {
+                let voice = if badge(user).is_some() {
+                    "in voice"
+                } else {
+                    "no voice badge"
+                };
+                match open_server::current() {
+                    Some(guild) => format!("{voice}, server {guild}"),
+                    None => format!("{voice}, no open server known"),
+                }
             }),
             std::sync::Arc::new(|line: &str| Logger::from_env().log(line)),
         )
     };
-    match prepared {
-        Ok(()) => true,
-        Err(e) => {
-            let _ = set.roll_back(before);
-            off(&e.to_string())
+    if let Err(e) = prepared {
+        let _ = set.roll_back(before);
+        return fail(&e.to_string());
+    }
+    // ForceOwnerCrown may read the server list already.
+    if (marks.timeouts || marks.staff) && !skip::skipped("open_server") && !open_server::reading() {
+        let mut read = || -> Result<(), String> {
+            let targets = &scan.structural.ok_or("no structural locators")?.targets;
+            let open = targets.open_server.as_ref().map_err(Clone::clone)?;
+            open_server::configure(
+                open.field,
+                std::sync::Arc::new(|line: &str| Logger::from_env().log(line)),
+            );
+            // SAFETY: the structural locator's answer for this image, at `base`.
+            unsafe { open_server::prepare(set, base + open.item) }
+        };
+        if let Err(e) = read() {
+            log.log(&format!(
+                "{MARKS}: no timeout mark or staff tag, the open server is not read ({e})"
+            ));
         }
     }
+    rows
 }
 
 /// BetterGifPicker, if the user switched it on (#1657): the detour that opens the GIF picker on the
