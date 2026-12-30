@@ -21,6 +21,8 @@
 //! four: `allowed` becomes a check of the range, which is shorter, and the new list takes the rest
 //! of its bytes.
 //!
+//! macOS arm64 has the same functions with their numbers in the instructions: [`arm64`].
+//!
 //! No memory of ours is needed: every new address is one in the client's image. Each of the two
 //! is all or nothing.
 
@@ -32,6 +34,8 @@ use crate::{
     locate::CodePatch,
     pattern::Pattern,
 };
+
+mod arm64;
 
 /// The speeds of the client's video slider.
 pub const NATIVE_VIDEO: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -200,11 +204,14 @@ fn constant(ix: &Index<'_>, value: f32) -> Found<usize> {
 fn x86(ix: &Index<'_>) -> Found<()> {
     matches!(ix.isa, Isa::X86_64 { .. })
         .then_some(())
-        .ok_or_else(|| "read on x86-64 only".to_owned())
+        .ok_or_else(|| "read on x86-64 and arm64 only".to_owned())
 }
 
 /// The patches that give the video slider the speeds of [`VIDEO`].
 pub fn video(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+    if ix.isa == Isa::Aarch64 {
+        return arm64::video(ix);
+    }
     x86(ix)?;
     let snap = crate::one("nearest video speed", &ix.image.scan(SNAP))?;
     let first_end = snap + SNAP_FIRST_END;
@@ -345,6 +352,9 @@ fn range_check(at: usize, list: usize) -> Found<[u8; CHECK_LEN]> {
 
 /// The patches that give the voice message button the speeds of [`VOICE`].
 pub fn voice(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+    if ix.isa == Isa::Aarch64 {
+        return arm64::voice(ix);
+    }
     x86(ix)?;
     let allowed = crate::one("voice message speeds", &ix.image.scan(VOICE_PAIR))?;
     let native = bytes_of(&NATIVE_VOICE);
