@@ -264,3 +264,10 @@ table link_protocol_trusted
 table avatar_crop_zoom_slider_call
 avatar viewer
 plugin avatar_viewer
+autocomplete builder
+playback speed
+plugin video_speed
+plugin voice_speed
+plugin sounds
+plugin autocomplete
+plugin quick_switcher
