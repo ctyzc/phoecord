@@ -432,6 +432,12 @@ pub fn serve_connection<R: BufRead, W: Write>(
                     break format!("write failed: {e}");
                 }
             }
+            Msg::MemberGet { id, guild, user } => {
+                let row = member_row((guild != 0).then_some(guild), user);
+                if let Err(e) = reply_to(&mut writer, &Msg::MemberValue { id, row }) {
+                    break format!("write failed: {e}");
+                }
+            }
             Msg::CallGet { id } => {
                 let call = phoecord_plugins::call_timer::shared_call();
                 let reply = Msg::CallValue {
@@ -699,6 +705,7 @@ pub fn serve_connection<R: BufRead, W: Write>(
             | Msg::NamesValue { .. }
             | Msg::OwnerValue { .. }
             | Msg::MembersValue { .. }
+            | Msg::MemberValue { .. }
             | Msg::TypingValue { .. }
             | Msg::FavoritesValue { .. }
             | Msg::CallValue { .. }
@@ -1722,6 +1729,34 @@ fn reactions_reply(
     }
 }
 
+/// What the plugins know of `user`'s member list row on server `guild` (`None` while the loader
+/// does not know the open server): the loader draws from it what Windows reads out of its own
+/// plugin state.
+fn member_row(guild: Option<u64>, user: u64) -> ipc::WireRow {
+    use phoecord_plugins::names::shared_names;
+    use phoecord_plugins::{platform_indicators, show_hidden_things, staff_tags};
+    let platforms = platform_indicators::shared_presences()
+        .indicators(user)
+        .into_iter()
+        .map(|i| (i.platform.id().to_owned(), i.status.id().to_owned()))
+        .collect();
+    let mut row = ipc::WireRow {
+        platforms,
+        ..ipc::WireRow::default()
+    };
+    let Some(guild) = guild else {
+        return row;
+    };
+    let names = shared_names();
+    row.owner = names.owner(guild) == Some(user);
+    row.timed_out = show_hidden_things::shared_hidden().timed_out(guild, user);
+    let options = staff_tags::shared_options().options();
+    let place = staff_tags::Place::MemberList;
+    row.tag = staff_tags::mark(&names, &options, place, Some(guild), user)
+        .map(|mark| (mark.text, mark.color));
+    row
+}
+
 fn zone_reply(id: u64, clock: Option<phoecord_plugins::timezone_db::Clock>) -> Msg {
     let clock = clock.unwrap_or_default();
     Msg::ZoneValue {
@@ -1939,6 +1974,29 @@ mod tests {
             .collect();
         let logged = logged.lock().unwrap().clone();
         (end, logged, replies)
+    }
+
+    #[test]
+    fn a_member_row_says_what_the_plugins_know() {
+        const GUILD: u64 = 100_000_000_000_000_431;
+        const OWNER: u64 = 200_000_000_000_000_431;
+        let json = format!(r#"{{"id":"{GUILD}","owner_id":"{OWNER}"}}"#);
+        let payload = phoecord_core::Val::from_json(serde_json::from_str(&json).unwrap());
+        phoecord_plugins::names::shared_names().observe("GUILD_CREATE", &payload);
+        // The owner is staff; a user never seen may be a bot and gets no tag.
+        assert_eq!(super::member_row(Some(GUILD), OWNER).tag, None);
+        phoecord_plugins::names::shared_names().learn(&[phoecord_plugins::names::Fact::User {
+            id: OWNER,
+            username: "o".into(),
+            global_name: None,
+            avatar: None,
+            bot: false,
+        }]);
+        let owner = super::member_row(Some(GUILD), OWNER);
+        assert!(owner.owner && owner.tag.is_some() && !owner.timed_out);
+        assert!(!super::member_row(Some(GUILD), OWNER + 1).owner);
+        // Without a server nothing that needs one is said.
+        assert_eq!(super::member_row(None, OWNER), ipc::WireRow::default());
     }
 
     #[test]

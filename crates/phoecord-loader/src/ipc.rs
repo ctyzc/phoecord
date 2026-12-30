@@ -52,6 +52,8 @@
 //! | `typing.value` | proxy → loader | `id`, `parts?` ([`WireTyping`]; absent when a typer is not known) |
 //! | `favorites.get` | loader → proxy | `id` |
 //! | `favorites.value` | proxy → loader | `id`, `emojis?` (the account's favourite emoji, for FavoriteEmojiFirst) |
+//! | `member.get` | loader → proxy | `id`, `guild` (0 while no server is known), `user` |
+//! | `member.value` | proxy → loader | `id`, `row` (PhoeCord's marks on one member list row, macOS) |
 //! | `plugins.list` | proxy → loader | `id`, `plugins` ([`PluginInfo`]), `more` (another `plugins.list` with this `id` follows) |
 //! | `pictures.sub` | loader → proxy | `banner`, `decoration` (that detour of the picture URL hook is in), `profile?` (the profile surface draws profile backgrounds); the proxy keeps this connection and pushes `pictures.push` lines on it until it closes |
 //! | `pictures.push` | proxy → loader | `reset?`, `banners` (pairs of user id and URL, put), `remove` (user ids that no longer have one), `decorations?`, `remove_decorations?`, `profiles?` (pairs of a user's key and URL), `remove_profiles?` (keys); see [`pictures_lines`] and [`profile_lines`] |
@@ -346,6 +348,14 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emojis: Option<Vec<String>>,
     },
+    /// Ask what the plugins know of `user`'s member list row on server `guild` (0 while the open
+    /// server is not known), where the loader draws the marks and the plugins run in the proxy
+    /// (macOS).
+    #[serde(rename = "member.get")]
+    MemberGet { id: u64, guild: u64, user: u64 },
+    /// The proxy's answer to `member.get`.
+    #[serde(rename = "member.value")]
+    MemberValue { id: u64, row: WireRow },
     /// Ask how long you have been in the voice call (CallTimer), where the loader cannot read
     /// the gateway itself and the plugin runs in the proxy (macOS).
     #[serde(rename = "call.get")]
@@ -700,6 +710,24 @@ pub enum WireReplay {
     Recording,
     /// The call ended, its last seconds can still be saved.
     Left,
+}
+
+/// What the plugins know of one member list row (`member.value`): the loader draws what the
+/// plugins that are on at its start ask for. Who is in voice comes by `voice.push`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WireRow {
+    /// The user owns the server: where the client's crown is on (ForceOwnerCrown), the row gets
+    /// no staff tag beside it.
+    pub owner: bool,
+    /// The user is timed out on that server (ShowHiddenThings).
+    pub timed_out: bool,
+    /// PlatformIndicators: `client_status` platforms with their status, both Discord's words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<(String, String)>,
+    /// StaffTags' tag: its text and colour (`0xRRGGBB`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<(String, u32)>,
 }
 
 /// `phoecord_plugins::spotify_controls::Links` on the wire.
@@ -2260,6 +2288,28 @@ mod tests {
             let wire = super::encode_line(&msg).unwrap();
             assert!(!String::from_utf8_lossy(&wire).contains("null"));
             assert_eq!(super::decode_line(&wire).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn a_member_rows_facts_cross_the_pipe() {
+        use super::{Msg, WireRow, decode_line, encode_line};
+        let ask = Msg::MemberGet {
+            id: 1,
+            guild: 42,
+            user: 7,
+        };
+        assert_eq!(decode_line(&encode_line(&ask).unwrap()).unwrap(), ask);
+        let row = WireRow {
+            owner: true,
+            timed_out: true,
+            platforms: vec![("mobile".into(), "idle".into())],
+            tag: Some(("[Admin]".into(), 0x00FF00)),
+        };
+        for row in [row, WireRow::default()] {
+            let reply = Msg::MemberValue { id: 1, row };
+            let wire = encode_line(&reply).unwrap();
+            assert_eq!(decode_line(&wire).unwrap(), reply);
         }
     }
 
