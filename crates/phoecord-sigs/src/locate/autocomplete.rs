@@ -16,22 +16,28 @@
 //! Where the build still has the `AutocompleteItem` serde serializer, its `kind`, `emoji`
 //! variant and `id` must agree with what the helper's code says.
 
+mod arm64;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use crate::{
     Found,
-    index::{Func, Index, Op},
+    index::{Func, Index, Isa, Op},
     locate::serde_layout,
     one,
 };
+
+/// The characters the builder tells apart.
+const TRIGGERS: [u8; 3] = *b"#:@";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
     /// The composer's autocomplete builder, which calls [`Autocomplete::collect`].
     pub build: usize,
-    /// The collect step: `collect(out, iter)` with the matches' `vec::IntoIter` second.
+    /// The collect step: `collect(out, iter)` with the matches' `vec::IntoIter` second, on arm64
+    /// `x0` as `out` is `x8`.
     pub collect: usize,
     /// The iterator's read cursor, a pointer to the next match.
     pub ptr: usize,
@@ -74,7 +80,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
         let Ok(collect) = ix.func(at) else {
             continue;
         };
-        let Some(looped) = into_iter_loop(ix, collect.start, collect.size()) else {
+        let Some(looped) = collect_loop(ix, &collect) else {
             continue;
         };
         let mut converters = collect.calls();
@@ -84,13 +90,19 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
             let Ok(convert) = ix.func(convert) else {
                 continue;
             };
-            let mut helpers = convert.calls();
+            let mut helpers = match ix.isa {
+                Isa::Aarch64 => arm64::called(&convert),
+                _ => convert.calls(),
+            };
             helpers.sort_unstable();
             helpers.dedup();
             found.extend(
                 helpers
                     .into_iter()
-                    .filter_map(|helper| emoji_id(ix, helper))
+                    .filter_map(|helper| match ix.isa {
+                        Isa::Aarch64 => arm64::emoji_id(ix, helper),
+                        _ => emoji_id(ix, helper),
+                    })
                     .map(|item| (collect.start, looped, item)),
             );
         }
@@ -100,7 +112,10 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
     // Each trigger has its own collect step (`#` channels, `:` emoji): the emoji one is the
     // first reached from the builder's test for `:`.
     let starts = found.iter().map(|&(c, ..)| c).collect::<BTreeSet<_>>();
-    let emoji = reached_on(ix, &build, b':', &starts)?;
+    let emoji = match ix.isa {
+        Isa::Aarch64 => arm64::reached_on(&build, b':', &starts)?,
+        _ => reached_on(ix, &build, b':', &starts)?,
+    };
     let (collect, looped, item) = match found
         .iter()
         .filter(|&&(c, ..)| c == emoji)
@@ -132,6 +147,13 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
     })
 }
 
+fn collect_loop(ix: &Index<'_>, collect: &Func<'_>) -> Option<Loop> {
+    match ix.isa {
+        Isa::Aarch64 => arm64::into_iter_loop(collect),
+        _ => into_iter_loop(ix, collect.start, collect.size()),
+    }
+}
+
 fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
     let candidates = ix
         .source("autocomplete_query.rs")
@@ -145,7 +167,7 @@ fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
                     _ => None,
                 })
                 .collect();
-            b"#:@"
+            TRIGGERS
                 .iter()
                 .all(|&c| triggers.contains(&u64::from(c)))
                 .then_some(func.start)
@@ -165,7 +187,6 @@ fn reached_on(
     trigger: u8,
     starts: &BTreeSet<usize>,
 ) -> Found<usize> {
-    const TRIGGERS: [u8; 3] = *b"#:@";
     let code = decode(ix, build.start, build.size(), 1 << 16);
     let calls = build.calls_at().into_iter().collect::<BTreeMap<_, _>>();
     let at = code
@@ -234,6 +255,10 @@ fn reached_on(
             };
         }
     }
+    one_reached(reached, trigger)
+}
+
+fn one_reached(reached: BTreeSet<usize>, trigger: u8) -> Found<usize> {
     match reached.into_iter().collect::<Vec<_>>()[..] {
         [one] => Ok(one),
         ref other => Err(format!(
@@ -361,6 +386,11 @@ fn into_iter_loop(ix: &Index<'_>, start: usize, len: usize) -> Option<Loop> {
             }
         }
     }
+    one_loop(loops)
+}
+
+/// The one loop of `loops`, if its stride and fields can be a `vec::IntoIter`'s.
+fn one_loop(mut loops: Vec<Loop>) -> Option<Loop> {
     loops.sort_unstable_by_key(|l| (l.ptr, l.end, l.stride));
     loops.dedup();
     match loops[..] {
