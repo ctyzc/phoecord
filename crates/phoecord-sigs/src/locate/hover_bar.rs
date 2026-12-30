@@ -8,8 +8,10 @@
 //! a node handle.
 //!
 //! The locator anchors on the exact string literals `"hover-bar"` and `"hover-bar-more"`; the
-//! rest is read from the call graph of those two functions. x86-64 only: the node ABI is checked
-//! apart for Win64 and System V, and without it nothing is put into the bar.
+//! rest is read from the call graph of those two functions. The node ABI is checked apart for Win64,
+//! System V and macOS arm64 ([`arm64`]), and without it nothing is put into the bar.
+
+mod arm64;
 
 use super::favorite_media::{
     self,
@@ -43,7 +45,7 @@ pub struct HoverBar {
     #[serde(default)]
     pub component: Option<[usize; 3]>,
     /// Keyed GPUI component constructor that boxes the fallback node it is given, and the
-    /// consuming node push (System V).
+    /// consuming node push (System V and macOS arm64, where it returns through `x8`).
     #[serde(default)]
     pub node_component: Option<[usize; 2]>,
     /// `fn(state, row, animate) -> Node`: the hover bar builder.
@@ -92,7 +94,13 @@ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
     let wrap_func = ix.func(wrap)?;
     let more_func = ix.func(more)?;
     let wrap_calls = wrap_func.calls();
-    let more_calls = more_func.calls_at();
+    let mut more_calls = more_func.calls_at();
+    if ix.isa == Isa::Aarch64 {
+        // The cleanup macOS keeps behind the return would end in a panic, not in `append`.
+        let steps = more_func.steps();
+        let ret = steps.iter().rfind(|s| s.op == Op::Ret).map(|s| s.at);
+        more_calls.retain(|&(site, _)| ret.is_none_or(|ret| site < ret));
+    }
 
     // The builder is the caller of `wrap` that calls the More button builder.
     let build = wrap_func
@@ -130,7 +138,11 @@ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
         .get(button_pos + 1)
         .map(|&(_, callee)| callee)
         .ok_or("the Div::id call is missing")?;
-    let (mount, component, node_component) = if ix.isa == (Isa::X86_64 { win64: false }) {
+    let (mount, component, node_component) = if ix.isa == Isa::Aarch64 {
+        let mount = arm64::mount(ix, build, wrap, append, set_id);
+        let component = mount.and_then(|m| arm64::component(ix, append, m[1]));
+        (mount, None, component)
+    } else if ix.isa == (Isa::X86_64 { win64: false }) {
         let mount = sysv_mount(ix, build, wrap, append, set_id);
         let component = mount.and_then(|m| sysv_component(ix, append, m[1]));
         (mount, None, component)
