@@ -2569,7 +2569,8 @@ mod tests {
                 0x9400_0000 | (MADE - 10),
                 0x9400_0000 | (MADE - 11),
             ];
-            words.resize(MADE as usize, 0xD503_201F);
+            // Longer than an outlined stub, whose instructions would be read as the caller's.
+            words.resize(MADE as usize + 8, 0xD503_201F);
             words.push(0xD65F_03C0);
             arm64_functions(&words, &[0, MADE as usize], |ix| sets_a_byte(ix, BASE))
         };
