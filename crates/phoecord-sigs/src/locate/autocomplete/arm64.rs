@@ -357,11 +357,11 @@ mod tests {
             0x7100_EB9F, // cmp w28, #0x3a
             0x5400_0080, // b.eq the `:` arm
             RET,
-            0x9400_0000 | u32::from(B) - 5, // the `#` arm
+            0x9400_0000 | (u32::from(B) - 5), // the `#` arm
             RET,
             0x1400_0002, // the `:` arm
             0xD420_0020, // brk #1
-            0x9400_0000 | u32::from(A) - 9,
+            0x9400_0000 | (u32::from(A) - 9),
             RET,
             NOP,
         ];
