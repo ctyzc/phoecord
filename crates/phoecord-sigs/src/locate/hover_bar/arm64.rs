@@ -102,9 +102,9 @@ fn moved(head: &[Step]) -> impl Fn(Reg) -> Option<Reg> {
             Op::Move { dst, src } => Some((dst, held[usize::from(src)])),
             _ => None,
         };
-        for reg in 0..31 {
+        for (reg, value) in held.iter_mut().enumerate().take(31) {
             if step.writes & 1 << reg != 0 {
-                held[reg] = None;
+                *value = None;
             }
         }
         if let Some((dst, value)) = from {
@@ -346,4 +346,146 @@ fn marks_name(func: &Func<'_>) -> bool {
             )
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::test_image::{BASE, arm64_functions};
+
+    const NOP: u32 = 0xD503_201F;
+    const RET: u32 = 0xD65F_03C0;
+    /// The word where the called function starts, longer than an outlined stub.
+    const CALLED: usize = 64;
+
+    /// `read` on the function of `words`, whose word `at`, if any, calls another function.
+    fn on<T>(words: &[u32], at: Option<usize>, read: impl Fn(&Func<'_>) -> T) -> T {
+        let mut code = words.to_vec();
+        if let Some(at) = at {
+            code[at] = 0x9400_0000 | u32::try_from(CALLED - at).unwrap();
+        }
+        code.resize(CALLED + 8, NOP);
+        code.push(RET);
+        arm64_functions(&code, &[0, CALLED], |ix| read(&ix.func(BASE).unwrap()))
+    }
+
+    /// Stable 2.0.102170's constructor, its call of the key's at word 11.
+    const MAKE: [u32; 31] = [
+        0xD101_83FF, // sub sp, sp, #0x60
+        0xA903_57F6, // stp x22, x21, [sp, #0x30]
+        0xA904_4FF4, // stp x20, x19, [sp, #0x40]
+        0xA905_7BFD, // stp x29, x30, [sp, #0x50]
+        0x9101_43FD, // add x29, sp, #0x50
+        0xAA04_03F4, // mov x20, x4
+        0xAA03_03F6, // mov x22, x3
+        0xAA02_03F3, // mov x19, x2
+        0xAA08_03F5, // mov x21, x8
+        0xA900_8FE2, // stp x2, x3, [sp, #8]
+        0x9100_63E8, // add x8, sp, #0x18
+        NOP,         // bl
+        0x9104_A2A8, // add x8, x21, #0x128
+        0xF940_17E9, // ldr x9, [sp, #0x28]
+        0xF900_9EA9, // str x9, [x21, #0x138]
+        0x3CC1_83E0, // ldur q0, [sp, #0x18]
+        0x3D80_0100, // str q0, [x8]
+        NOP,
+        0xA900_4EBF, // stp xzr, x19, [x21]
+        0xF900_0AB6, // str x22, [x21, #0x10]
+        0x5280_00A8, // mov w8, #5
+        0xA902_D2A8, // stp x8, x20, [x21, #0x28]
+        0x5280_1FE8, // mov w8, #0xff
+        0x3905_02A8, // strb w8, [x21, #0x140]
+        0x5280_0108, // mov w8, #8
+        0xA915_FEA8, // stp x8, xzr, [x21, #0x158]
+        0xA945_7BFD, // ldp x29, x30, [sp, #0x50]
+        0xA944_4FF4, // ldp x20, x19, [sp, #0x40]
+        0xA943_57F6, // ldp x22, x21, [sp, #0x30]
+        0x9101_83FF, // add sp, sp, #0x60
+        RET,
+    ];
+
+    #[test]
+    fn a_component_is_made_of_a_closure_and_a_node() {
+        let makes = |change: Option<(usize, u32)>| {
+            let mut words = MAKE;
+            if let Some((at, word)) = change {
+                words[at] = word;
+            }
+            on(&words, Some(11), |f| makes_component(f, BASE + 4 * CALLED))
+        };
+        assert!(makes(None));
+        // Another fallback than a node, the third argument in the vtable's place, and a key that
+        // is not the first argument.
+        assert!(!makes(Some((20, 0x5280_00C8)))); // mov w8, #6
+        assert!(!makes(Some((6, 0xAA02_03F6)))); // mov x22, x2
+        assert!(!makes(Some((10, 0xAA02_03E0)))); // mov x0, x2
+        assert!(!on(&MAKE, None, |f| makes_component(f, BASE)));
+    }
+
+    #[test]
+    fn a_child_is_32_bytes_in_the_list_at_b0() {
+        let grows = |end: u32, child: u32| {
+            on(
+                &[
+                    end,         // ldr x8, [x22, #at]!
+                    0xD100_82D4, // sub x20, x22, #0x20
+                    child,
+                    RET,
+                ],
+                None,
+                grows_the_list,
+            )
+        };
+        assert!(grows(0xF84D_0EC8, 0x8B09_1508)); // #0xd0, add x8, x8, x9, lsl #5
+        assert!(!grows(0xF84D_0EC8, 0x8B09_1108)); // lsl #4
+        assert!(!grows(0xF84C_0EC8, 0x8B09_1508)); // #0xc0
+    }
+
+    #[test]
+    fn an_id_is_set_in_place_or_moved_whole() {
+        // Stable 2.0.102170: the two words where the style has them.
+        let direct = |store: u32| {
+            let words = [
+                0xAA02_03F3, // mov x19, x2
+                0xAA01_03F4, // mov x20, x1
+                NOP,         // bl
+                store,
+                RET,
+            ];
+            on(&words, Some(2), sets_id)
+        };
+        assert!(direct(0xA907_4C14)); // stp x20, x19, [x0, #0x70]
+        assert!(!direct(0xA907_5013)); // stp x19, x20, [x0, #0x70]
+        assert!(!direct(0xA908_4C14)); // #0x80
+        // Canary 2.0.102275: a tagged id, moved to +0xa0.
+        let tagged = |to: u32| {
+            let words = [
+                0x5280_0308,            // mov w8, #0x18
+                0x3900_43E8,            // strb w8, [sp, #0x10]
+                0xA901_8BE1,            // stp x1, x2, [sp, #0x18]
+                NOP,                    // bl
+                0x9100_0260 | to << 10, // add x0, x19, #to
+                RET,
+            ];
+            on(&words, Some(3), sets_id)
+        };
+        assert!(tagged(0xa0));
+        assert!(tagged(0x60));
+        assert!(!tagged(0x70));
+    }
+
+    #[test]
+    fn a_moved_argument_is_followed_until_it_is_written() {
+        let words = [
+            0xAA02_03F3, // mov x19, x2
+            0xAA13_03F4, // mov x20, x19
+            0x5280_00B3, // mov w19, #5
+            RET,
+        ];
+        on(&words, None, |f| {
+            let steps = f.steps();
+            let held = moved(&steps);
+            assert_eq!((held(20), held(19), held(1)), (Some(2), None, Some(1)));
+        });
+    }
 }
