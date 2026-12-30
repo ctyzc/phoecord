@@ -17,7 +17,10 @@
 //!
 //! Read on Windows x86-64, and on Linux x86-64 from 2.0.101989 to 2.0.102198: the same functions
 //! and the same layout, with the frame at `rsp` instead of `rbp` and System V's argument registers
-//! ([`Abi`]). Elsewhere the locator misses.
+//! ([`Abi`]). macOS arm64 has the same functions and the same layout in other instructions
+//! ([`arm64`]).
+
+mod arm64;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +38,8 @@ use crate::{
 /// `drop_row` are addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuickSwitcher {
-    /// `search(out, client, text, text_len, ..)`: writes the result into `out`.
+    /// `search(out, client, text, text_len, ..)`: writes the result into `out`, which arm64 passes
+    /// in `x8`.
     pub search: usize,
     /// `drop_row(row)`: frees what a row that is no heading owns.
     pub drop_row: usize,
@@ -98,25 +102,83 @@ const SYSV: Abi = Abi {
     size: Register::EDX,
 };
 
+/// A function's code, as the parts below read it.
+enum Read {
+    X86(Abi, Vec<Instruction>),
+    Arm64(arm64::Code),
+}
+
+impl Read {
+    fn of(ix: &Index<'_>, func: &Func<'_>) -> Self {
+        match ix.isa {
+            Isa::Aarch64 => Self::Arm64(arm64::read(func)),
+            Isa::X86_64 { win64: false } => Self::X86(SYSV, decode(ix, func)),
+            _ => Self::X86(WIN64, decode(ix, func)),
+        }
+    }
+
+    fn compares(&self, value: u64) -> bool {
+        match self {
+            Self::X86(_, code) => code.iter().any(|ins| compares(ins) == Some(value)),
+            Self::Arm64(code) => code.compares(value),
+        }
+    }
+
+    fn result(&self) -> Option<Out> {
+        match self {
+            Self::X86(abi, code) => result(*abi, code),
+            Self::Arm64(code) => arm64::result(code),
+        }
+    }
+
+    fn kind_field(&self, row_size: usize) -> Option<usize> {
+        match self {
+            Self::X86(abi, code) => kind_field(*abi, code, row_size),
+            Self::Arm64(code) => arm64::kind_field(code, row_size),
+        }
+    }
+
+    fn channel_row(&self, row_size: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::X86(abi, code) => channel_row(*abi, code, row_size),
+            Self::Arm64(code) => arm64::channel_row(code, row_size),
+        }
+    }
+
+    fn user_row_layout(&self, row_size: usize, kind: usize) -> Found<(usize, u8)> {
+        match self {
+            Self::X86(abi, code) => user_row_layout(*abi, code, row_size, kind),
+            Self::Arm64(code) => arm64::user_row_layout(code, row_size, kind),
+        }
+    }
+
+    fn drops_row(&self, row_size: usize) -> bool {
+        match self {
+            Self::X86(_, code) => drops_row(code, row_size),
+            Self::Arm64(code) => arm64::drops_row(code, row_size),
+        }
+    }
+
+    fn looped(&self, callee: usize, row_size: usize) -> bool {
+        match self {
+            Self::X86(abi, code) => looped(*abi, code, callee, row_size),
+            Self::Arm64(code) => arm64::looped(code, callee, row_size),
+        }
+    }
+}
+
 pub fn quick_switcher(ix: &Index<'_>) -> Found<QuickSwitcher> {
-    let abi = if ix.isa == (Isa::X86_64 { win64: false }) {
-        SYSV
-    } else {
-        WIN64
-    };
     let parse = ix
         .source("quick_switcher.rs")
         .filter(|func| {
-            let code = decode(ix, func);
-            b"!$*"
-                .iter()
-                .all(|&c| code.iter().any(|ins| compares(ins) == Some(u64::from(c))))
+            let code = Read::of(ix, func);
+            b"!$*".iter().all(|&c| code.compares(u64::from(c)))
         })
         .one("quick switcher text parser")?;
     let searches = parse
         .callers()
         .into_iter()
-        .filter_map(|func| result(abi, &decode(ix, &func)).map(|out| (func, out)))
+        .filter_map(|func| Read::of(ix, &func).result().map(|out| (func, out)))
         .collect::<Vec<_>>();
     let (search, out) = one("quick switcher search", &searches)?;
     super::floats::no_floats(ix, search.start)?;
@@ -126,28 +188,28 @@ pub fn quick_switcher(ix: &Index<'_>) -> Found<QuickSwitcher> {
     let callees = callees
         .into_iter()
         .filter_map(|at| ix.func(at).ok())
-        .map(|func| (func.start, decode(ix, &func)))
+        .map(|func| (func.start, Read::of(ix, &func)))
         .collect::<Vec<_>>();
     let kinds = callees
         .iter()
-        .filter_map(|(_, code)| kind_field(abi, code, out.row_size))
+        .filter_map(|(_, code)| code.kind_field(out.row_size))
         .collect();
     let kind = only(kinds, "quick switcher row kind")?;
     let made = callees
         .iter()
-        .filter_map(|(_, code)| channel_row(abi, code, out.row_size))
+        .filter_map(|(_, code)| code.channel_row(out.row_size))
         // A server's row maker writes a `Some` too, its server's; what it calls makes no row.
         .filter_map(|(channel, user_row)| {
-            let user_row = decode(ix, &ix.func(user_row).ok()?);
-            let (user_id, user) = user_row_layout(abi, &user_row, out.row_size, kind).ok()?;
+            let user_row = Read::of(ix, &ix.func(user_row).ok()?);
+            let (user_id, user) = user_row.user_row_layout(out.row_size, kind).ok()?;
             Some((channel, user_id, user))
         })
         .collect();
     let (channel, user_id, user) = only(made, "quick switcher channel row")?;
-    let own = decode(ix, &search);
+    let own = Read::of(ix, &search);
     let drops = callees
         .iter()
-        .filter(|(at, code)| drops_row(code, out.row_size) && looped(abi, &own, *at, out.row_size))
+        .filter(|(at, code)| code.drops_row(out.row_size) && own.looped(*at, out.row_size))
         .map(|&(at, _)| at)
         .collect::<Vec<_>>();
     let drop_row = one("quick switcher row drop", &drops)?;
