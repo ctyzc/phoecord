@@ -527,6 +527,27 @@ pub const fn float_access(insn: Insn) -> Option<FloatAccess> {
     })
 }
 
+/// `(rd, value)` of `orr xd, xzr, #value`, how a 64-bit constant that is one run of ones is set,
+/// around the ends included: an enum's tag `1 << 63 | 1`.
+#[must_use]
+pub const fn mov_mask(insn: Insn) -> Option<(Reg, u64)> {
+    let Insn::Other(word) = insn else {
+        return None;
+    };
+    // N 1, the form of a run over all 64 bits; `imms` is its length less one.
+    if word & 0xFFC0_03E0 != 0xB240_03E0 {
+        return None;
+    }
+    let (rotate, ones) = ((word >> 16) & 0x3F, ((word >> 10) & 0x3F) + 1);
+    if ones == 64 {
+        return None;
+    }
+    Some((
+        (word & 0x1F) as Reg,
+        ((1u64 << ones) - 1).rotate_right(rotate),
+    ))
+}
+
 /// The instructions of `code` at `pc`, one per word.
 pub fn decode_all(code: &[u8], pc: usize) -> impl Iterator<Item = (usize, Insn)> + '_ {
     code.as_chunks::<4>()
@@ -1527,6 +1548,17 @@ mod tests {
                 target: 0x10000 - 0x30A8,
             }
         );
+    }
+
+    #[test]
+    fn a_constant_that_is_a_run_of_ones_is_read() {
+        let value = |word| mov_mask(decode(word, 0));
+        // `mov x8, #-0x7fffffffffffffff`, `mov x8, #-0x7ffffffffffffffd`, `mov x9, #0xff`.
+        assert_eq!(value(0xB241_07E8), Some((8, 1 << 63 | 1)));
+        assert_eq!(value(0xB241_0BE8), Some((8, 1 << 63 | 3)));
+        assert_eq!(value(0xB240_1FE9), Some((9, 0xFF)));
+        // `orr x8, x9, #1` keeps what `x9` holds.
+        assert_eq!(value(0xB240_0128), None);
     }
 
     #[test]
