@@ -1,4 +1,4 @@
-//! The message toolbar's actions live in a Leyline tree (Windows and Linux x86-64). Insert a renderable component
+//! The message toolbar's actions live in a Leyline tree (Windows and Linux x86-64, macOS arm64). Insert a renderable component
 //! while the row is owned by its builder. Its closure and the resulting GPUI
 //! click listener each own a copy of the exact message/channel pair.
 use super::{
@@ -189,6 +189,30 @@ static RENDERER: Renderer = Renderer {
     calls: [render; 3],
 };
 
+/// The closure's vtable as the client calls it. macOS arm64 hands the element's slot in `x8`, so
+/// [`render`] is entered through a stub there. `None` when no page can be mapped for it.
+fn renderer() -> Option<&'static Renderer> {
+    #[cfg(target_os = "macos")]
+    {
+        static ENTERED: OnceLock<Option<Renderer>> = OnceLock::new();
+        ENTERED
+            .get_or_init(|| {
+                let stub = crate::macos::call::sret_entry(render as Render as usize).ok()?;
+                // SAFETY: the stub takes the client's call and passes it on in `Render`'s shape.
+                let render = unsafe { std::mem::transmute::<usize, Render>(stub) };
+                Some(Renderer {
+                    drop_in_place: RENDERER.drop_in_place,
+                    size: RENDERER.size,
+                    align: RENDERER.align,
+                    calls: [render; 3],
+                })
+            })
+            .as_ref()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Some(&RENDERER)
+}
+
 unsafe extern "C-unwind" fn render(
     out: *mut [usize; 4],
     data: *const Binding,
@@ -257,7 +281,7 @@ type Wrap = unsafe extern "C-unwind" fn(usize, f32) -> usize;
 struct Component([std::mem::MaybeUninit<u8>; 0x168]);
 #[repr(C, align(16))]
 struct Fallback([std::mem::MaybeUninit<u8>; 0x100]);
-/// Win64 only: System V's constructor takes the node and boxes it itself.
+/// Win64 only: System V's and macOS' constructor takes the node and boxes it itself.
 type BoxNode = unsafe extern "C-unwind" fn(*mut Fallback, usize) -> *mut Fallback;
 type Make = unsafe extern "C-unwind" fn(
     *mut Component,
@@ -274,6 +298,7 @@ struct Client {
     new: unsafe extern "C-unwind" fn() -> usize,
     make: Make,
     boxer: Option<BoxNode>,
+    renderer: &'static Renderer,
     push: Push,
     alloc: super::click::Alloc,
     labels: [String; 2],
@@ -389,7 +414,7 @@ unsafe fn insert(client: &Client, content: usize, b: Binding) -> Option<(usize, 
             KEY.as_ptr(),
             KEY.len(),
             slot,
-            &RENDERER,
+            client.renderer,
             node,
         );
         Some(((client.push)(content, element.as_mut_ptr()), slot))
@@ -436,8 +461,13 @@ pub unsafe fn prepare(
     if super::skip::skipped("hover_bar") {
         return false;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(why) = super::skip::not_run_on_mac("hover_bar") {
+        log.log(&format!("translate: toolbar off ({why})"));
+        return false;
+    }
     // Linux: on by default (seen live on 2.0.102170); `PHOECORD_HOVER_BAR=0` keeps the row's own button.
-    if !cfg!(windows)
+    if cfg!(target_os = "linux")
         && std::env::var(LINUX_SWITCH).is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false"))
     {
         log.log(&format!(
@@ -472,6 +502,15 @@ pub unsafe fn prepare(
     if !crate::worker::row_settings(&config).translate_button {
         return false;
     }
+    let Some(renderer) = renderer() else {
+        log.log("translate: toolbar setup refused (no page for the button's renderer)");
+        return false;
+    };
+    // The constructor returns the component through `x8` on macOS arm64.
+    #[cfg(target_os = "macos")]
+    let make = crate::macos::call::x86_shaped(base + make);
+    #[cfg(not(target_os = "macos"))]
+    let make = base + make;
     let tr = phoecord_i18n::Localizer::new(&crate::ui::settings::language(&config));
     let before = set.len();
     let mut add = || -> Result<(), String> {
@@ -492,8 +531,9 @@ pub unsafe fn prepare(
                     new: std::mem::transmute::<usize, unsafe extern "C-unwind" fn() -> usize>(
                         base + new,
                     ),
-                    make: std::mem::transmute::<usize, Make>(base + make),
+                    make: std::mem::transmute::<usize, Make>(make),
                     boxer: boxer.map(|boxer| std::mem::transmute::<usize, BoxNode>(base + boxer)),
+                    renderer,
                     push: std::mem::transmute::<usize, Push>(base + push),
                     alloc: builders.clicks.unwrap().alloc,
                     labels: [
@@ -630,7 +670,7 @@ mod tests {
         }
     }
 
-    /// Win64's constructor gets the boxed fallback, System V's the node itself; the row's new
+    /// Win64's constructor gets the boxed fallback, System V's and macOS' the node; the row's new
     /// owner is what the push returned.
     #[test]
     fn the_fallback_goes_to_the_constructor_as_each_abi_takes_it() {
@@ -690,6 +730,7 @@ mod tests {
                 new,
                 make,
                 boxer,
+                renderer: &RENDERER,
                 push,
                 alloc,
                 labels: [String::new(), String::new()],
