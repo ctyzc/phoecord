@@ -319,7 +319,8 @@ fn patch_const(
 ///
 /// AlwaysAnimate's three getters and hover gate, NoAnimations' two message-fade call sites (a `bl` that becomes
 /// `mov w0, #1`), ShowAllRoles' read and `csel`, NoOnboardingDelay's two durations,
-/// ShowAllMessageButtons' `bic` and MutedServersActivityBadge's branch are located on arm64 so far;
+/// ShowAllMessageButtons' `bic`, MutedServersActivityBadge's branch and MediaPlaybackSpeed's two
+/// controls are located on arm64 so far;
 /// any other switch's patches are `Err` on this build and it is logged off and skipped, so porting a
 /// locator later turns its switch on here with no change. Every site of a switch is checked for
 /// its shipped bytes before any is written, so a switch whose sites have moved is left whole.
@@ -346,6 +347,8 @@ fn patch_tweaks(log: &Logger, base: usize, targets: &phoecord_sigs::targets::Tar
             tweaks::Switch::MessageButtons => "message_buttons",
             tweaks::Switch::MutedBadge => "muted_badge",
             tweaks::Switch::AnimateHover => "animate_hover",
+            tweaks::Switch::VideoSpeed => "video_speed",
+            tweaks::Switch::VoiceSpeed => "voice_speed",
             _ => "",
         };
         if let Some(why) = crate::hooks::skip::not_run_on_mac(part) {
@@ -438,7 +441,9 @@ fn apply_tweak(base: usize, patch: &phoecord_sigs::targets::Patch) -> Result<(),
     // w0, #1` over the `bl`, the answer its caller branches on, with the call's clobbers skipped.
     // At an onboarding wait it is another constant in the same register, in the hover bar's flags
     // a `mvn` of one of the two registers the `bic` read, and at a muted server's badge a `b` to
-    // where the `tbz` there went.
+    // where the `tbz` there went. MediaPlaybackSpeed's are a constant or a mask in the same
+    // register, words of two lists of floats, and the voice button's check, whole, as
+    // `playback_speed::voice` builds it.
     unsafe { crate::macos::detour::patch_code(at, want) }
         .map_err(|e| format!("rva {:#x}: {e:?}", patch.site))?;
     let mut back = [0u8; 8];
